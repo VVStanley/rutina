@@ -73,11 +73,13 @@ networks:
 
 - `make help` показывает доступные команды.
 - `make fmt` запускает Ruff и `ktlintFormat`.
-- `make check` проверяет форматирование, Ruff, mypy, `ktlintCheck`, Android Lint и актуальность списка ролей Android по OpenAPI.
-- `make generate-android-account-role` обновляет Kotlin-перечисление `AccountRole` из локальной схемы OpenAPI. Сервер и база для генерации не нужны.
+- `make check` проверяет форматирование, Ruff, mypy, `ktlintCheck`, Android Lint и актуальность общих перечислений Android по OpenAPI.
+- `make generate-android-api-enums` обновляет Kotlin-перечисления `AccountRole` и `ErrorCode` из локальной схемы OpenAPI. Для обновления только ролей доступна команда `make generate-android-account-role`. Сервер и база для генерации не нужны.
 - `make test` запускает модульные тесты Python и Kotlin и интеграционные тесты Python. `make test-db` запускает интеграционные тесты в одноразовом Compose-проекте с PostgreSQL без опубликованных портов.
 
 Тестовая серия использует `applicationId` `app.rutina.test`. Семейная серия зарезервирована под `app.rutina` с отдельным ключом. Для первой тестовой сборки один раз создайте ключ в приватном каталоге вне репозитория и сохраните его резервную копию. Путь и пароль установите в переменных `RUTINA_TEST_KEYSTORE` и `RUTINA_TEST_KEYSTORE_PASSWORD`. Для существующей тестовой серии используйте прежний ключ.
+
+Начиная с шага 1.3 во всех тестовых APK показывайте установленную версию приложения (`versionName` из конфигурации сборки) мелким читаемым текстом в одном и том же углу каждого экрана, включая экран входа. После обновления APK поверх предыдущего сверяйте подпись с версией новой сборки. В релизных сборках подпись скрыта.
 
 ```bash
 keytool -genkeypair -storetype PKCS12 -keystore "$RUTINA_TEST_KEYSTORE" \

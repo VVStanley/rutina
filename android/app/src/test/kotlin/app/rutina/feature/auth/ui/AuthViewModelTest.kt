@@ -49,6 +49,16 @@ class AuthViewModelTest {
         }
 
     @Test
+    fun inactiveAccountReturnsToLoginWithAccessSuspendedMessage() =
+        runTest {
+            val viewModel =
+                AuthViewModel(checkSession = { AuthOutcome.INACTIVE_ACCOUNT }, signIn = { _, _ -> error("unexpected login") })
+
+            runCurrent()
+            assertEquals(AuthState.Form(message = AuthOutcome.INACTIVE_ACCOUNT), viewModel.state.value)
+        }
+
+    @Test
     fun pendingLoginIgnoresDoubleSubmitAndRejectionAllowsAnotherAttempt() =
         runTest {
             val firstResult = CompletableDeferred<AuthOutcome>()

@@ -1,6 +1,7 @@
 package app.rutina.feature.auth.data
 
 import app.rutina.core.network.ApiClient
+import app.rutina.core.network.ErrorCode
 import org.json.JSONException
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -32,13 +33,13 @@ internal enum class AuthApiError(
     val status: Int,
     val wireCode: String,
 ) {
-    INVALID_CREDENTIALS(HttpURLConnection.HTTP_UNAUTHORIZED, "auth_invalid_credentials"),
-    INVALID_SESSION(HttpURLConnection.HTTP_UNAUTHORIZED, "auth_invalid_session"),
-    INACTIVE_ACCOUNT(HttpURLConnection.HTTP_FORBIDDEN, "auth_inactive_account"),
-    INVALID_REQUEST(HTTP_UNPROCESSABLE_CONTENT, "invalid_request"),
-    RATE_LIMITED(HTTP_TOO_MANY_REQUESTS, "auth_rate_limited"),
-    INTERNAL_ERROR(HttpURLConnection.HTTP_INTERNAL_ERROR, "internal_error"),
-    DATABASE_UNAVAILABLE(HttpURLConnection.HTTP_UNAVAILABLE, "database_unavailable"),
+    INVALID_CREDENTIALS(HttpURLConnection.HTTP_UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS.wireName),
+    INVALID_SESSION(HttpURLConnection.HTTP_UNAUTHORIZED, ErrorCode.AUTH_INVALID_SESSION.wireName),
+    INACTIVE_ACCOUNT(HttpURLConnection.HTTP_FORBIDDEN, ErrorCode.AUTH_INACTIVE_ACCOUNT.wireName),
+    INVALID_REQUEST(HTTP_UNPROCESSABLE_CONTENT, ErrorCode.INVALID_REQUEST.wireName),
+    RATE_LIMITED(HTTP_TOO_MANY_REQUESTS, ErrorCode.AUTH_RATE_LIMITED.wireName),
+    INTERNAL_ERROR(HttpURLConnection.HTTP_INTERNAL_ERROR, ErrorCode.INTERNAL_ERROR.wireName),
+    DATABASE_UNAVAILABLE(HttpURLConnection.HTTP_UNAVAILABLE, ErrorCode.DATABASE_UNAVAILABLE.wireName),
 }
 
 internal sealed interface AuthApiResult<out Data> {
@@ -102,13 +103,20 @@ internal class AuthApiClient(
                     if (data == null) AuthApiResult.UnexpectedResponse else AuthApiResult.Success(data)
                 } else {
                     val code = readJson(connection.errorStream)?.opt("code") as? String
-                    val error = AuthApiError.entries.find { it.status == status && it.wireCode == code }
-                    if (error == null) AuthApiResult.UnexpectedResponse else AuthApiResult.Rejected(error)
+                    classifyAuthError(status, code)
                 }
             }
         } catch (_: IOException) {
             AuthApiResult.Unavailable
         }
+}
+
+internal fun classifyAuthError(
+    status: Int,
+    wireCode: String?,
+): AuthApiResult<Nothing> {
+    val error = AuthApiError.entries.find { it.status == status && it.wireCode == wireCode }
+    return if (error == null) AuthApiResult.UnexpectedResponse else AuthApiResult.Rejected(error)
 }
 
 private fun readJson(stream: InputStream?): JSONObject? {
@@ -122,9 +130,14 @@ private fun readJson(stream: InputStream?): JSONObject? {
     }
 }
 
-private fun parseLoginResponse(body: JSONObject): LoginResponse? {
-    val accountId = body.readId("account_id") ?: return null
-    val token = (body.opt("token") as? String)?.takeIf { it.matches(TOKEN_PATTERN) } ?: return null
+private fun parseLoginResponse(body: JSONObject): LoginResponse? =
+    validateLoginResponse(body.readInteger("account_id"), body.opt("token") as? String)
+
+internal fun validateLoginResponse(
+    accountId: Long?,
+    token: String?,
+): LoginResponse? {
+    if (accountId == null || accountId <= 0 || token == null || !token.matches(TOKEN_PATTERN)) return null
     return LoginResponse(accountId, token)
 }
 
@@ -145,9 +158,11 @@ private fun parseSessionResponse(body: JSONObject): SessionResponse? {
 internal const val TOKEN_LENGTH = 43
 internal val TOKEN_PATTERN = Regex("[A-Za-z0-9_-]{$TOKEN_LENGTH}")
 
-private fun JSONObject.readId(field: String): Long? =
+private fun JSONObject.readId(field: String): Long? = readInteger(field)?.takeIf { it > 0 }
+
+private fun JSONObject.readInteger(field: String): Long? =
     when (val value = opt(field)) {
-        is Int -> value.toLong().takeIf { it > 0 }
-        is Long -> value.takeIf { it > 0 }
+        is Int -> value.toLong()
+        is Long -> value
         else -> null
     }

@@ -10,6 +10,7 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
+import java.nio.file.Path
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import javax.crypto.AEADBadTagException
@@ -36,9 +37,15 @@ internal data class LocalSession(
 }
 
 internal class SessionStore(
-    context: Context,
+    private val file: Path,
+    private val readKey: () -> SecretKey?,
+    private val createKey: () -> SecretKey,
 ) {
-    private val file = File(context.noBackupFilesDir, FILE_NAME).toPath()
+    constructor(context: Context) : this(
+        File(context.noBackupFilesDir, FILE_NAME).toPath(),
+        ::readAndroidKey,
+        ::createAndroidKey,
+    )
 
     @Synchronized
     fun read(): LocalSession {
@@ -121,19 +128,19 @@ internal class SessionStore(
     }
 
     private fun bindingBytes(accountId: Long): ByteArray = ByteBuffer.allocate(Long.SIZE_BYTES).putLong(accountId).array()
+}
 
-    private fun readKey(): SecretKey? = KeyStore.getInstance(KEY_STORE).apply { load(null) }.getKey(KEY_ALIAS, null) as? SecretKey
+private fun readAndroidKey(): SecretKey? = KeyStore.getInstance(KEY_STORE).apply { load(null) }.getKey(KEY_ALIAS, null) as? SecretKey
 
-    private fun createKey(): SecretKey {
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEY_STORE)
-        generator.init(
-            KeyGenParameterSpec
-                .Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setKeySize(KEY_SIZE_BITS)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .build(),
-        )
-        return generator.generateKey()
-    }
+private fun createAndroidKey(): SecretKey {
+    val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEY_STORE)
+    generator.init(
+        KeyGenParameterSpec
+            .Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setKeySize(KEY_SIZE_BITS)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .build(),
+    )
+    return generator.generateKey()
 }

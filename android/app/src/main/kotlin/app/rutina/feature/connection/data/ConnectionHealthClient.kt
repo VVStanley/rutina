@@ -4,6 +4,7 @@ import android.util.JsonReader
 import android.util.JsonToken
 import android.util.MalformedJsonException
 import app.rutina.core.network.ApiClient
+import app.rutina.core.network.ErrorCode
 import java.io.EOFException
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -24,8 +25,8 @@ enum class HealthApiError(
     val statusCode: Int,
     val wireCode: String,
 ) {
-    DATABASE_UNAVAILABLE(HttpURLConnection.HTTP_UNAVAILABLE, "database_unavailable"),
-    INTERNAL_ERROR(HttpURLConnection.HTTP_INTERNAL_ERROR, "internal_error"),
+    DATABASE_UNAVAILABLE(HttpURLConnection.HTTP_UNAVAILABLE, ErrorCode.DATABASE_UNAVAILABLE.wireName),
+    INTERNAL_ERROR(HttpURLConnection.HTTP_INTERNAL_ERROR, ErrorCode.INTERNAL_ERROR.wireName),
 }
 
 internal fun classifyHealthError(

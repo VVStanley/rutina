@@ -1,4 +1,4 @@
-// Generated from OpenAPI by make generate-android-account-role.
+// Generated from OpenAPI by make generate-android-api-enums.
 package app.rutina.feature.auth.data
 
 internal enum class AccountRole(

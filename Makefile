@@ -4,9 +4,9 @@ COMPOSE := docker compose --project-name rutina-local -f compose.yaml -f compose
 	$(if $(wildcard compose.local.network.yaml),-f compose.local.network.yaml)
 GRADLE := android/gradlew -p android
 PYTHON := uv run --project server --locked
-ANDROID_ROLE_GENERATOR := PYTHONPATH=server/src $(PYTHON) python server/scripts/generate_android_account_role.py
+ANDROID_ENUM_GENERATOR := PYTHONPATH=server/src $(PYTHON) python server/scripts/generate_android_api_enums.py
 
-.PHONY: help up down status logs migrate-local demo-local generate-android-account-role fmt check test test-db apk
+.PHONY: help up down status logs migrate-local demo-local generate-android-api-enums generate-android-account-role fmt check test test-db apk
 
 help:
 	@printf '%s\n' \
@@ -16,9 +16,9 @@ help:
 	  'make logs     Показать последние журналы локальных сервисов' \
 	  'make migrate-local  Применить миграции к локальной PostgreSQL' \
 	  'make demo-local     Подготовить вымышленные аккаунты в локальной PostgreSQL' \
-	  'make generate-android-account-role  Обновить список ролей Android из OpenAPI' \
+	  'make generate-android-api-enums  Обновить роли и коды ошибок Android из OpenAPI' \
 	  'make fmt      Отформатировать Python и Kotlin' \
-	  'make check    Проверить код и актуальность списка ролей Android' \
+	  'make check    Проверить код и актуальность перечислений API Android' \
 	  'make test     Запустить тесты Python и Kotlin, включая отдельную БД' \
 	  'make test-db  Запустить интеграционные тесты на одноразовой PostgreSQL' \
 	  'make apk      Собрать подписанный тестовый APK'
@@ -41,8 +41,11 @@ migrate-local:
 demo-local:
 	$(COMPOSE) exec -T -e PYTHONPATH=src api python -m rutina.features.auth.demo_data
 
+generate-android-api-enums:
+	$(ANDROID_ENUM_GENERATOR)
+
 generate-android-account-role:
-	$(ANDROID_ROLE_GENERATOR)
+	$(ANDROID_ENUM_GENERATOR) AccountRole
 
 fmt:
 	$(PYTHON) ruff format server
@@ -52,7 +55,7 @@ check:
 	$(PYTHON) ruff format --check server
 	$(PYTHON) ruff check server
 	$(PYTHON) mypy --config-file server/pyproject.toml server/src server/migrations server/scripts server/tests
-	$(ANDROID_ROLE_GENERATOR) --check
+	$(ANDROID_ENUM_GENERATOR) --check
 	$(GRADLE) :app:ktlintCheck :app:lintDebug
 
 test:

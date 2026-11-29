@@ -22,15 +22,19 @@ internal enum class AuthOutcome {
 }
 
 internal class AuthRepository(
-    private val api: AuthApiClient,
+    private val requestLogin: suspend (String, String) -> AuthApiResult<LoginResponse>,
+    private val requestSession: suspend (String) -> AuthApiResult<SessionResponse>,
     private val store: SessionStore,
+    private val logError: (String) -> Unit,
 ) {
+    constructor(api: AuthApiClient, store: SessionStore) : this(api::login, api::session, store, { Log.e(LOG_TAG, it) })
+
     suspend fun signIn(
         email: String,
         password: String,
     ): AuthOutcome =
         withSessionStorage("sign_in") {
-            when (val response = api.login(email, password)) {
+            when (val response = requestLogin(email, password)) {
                 is AuthApiResult.Success -> {
                     if (store.save(response.data)) AuthOutcome.SIGNED_IN else AuthOutcome.DIFFERENT_ACCOUNT
                 }
@@ -53,7 +57,7 @@ internal class AuthRepository(
         withSessionStorage("check_session") {
             val session = store.read()
             val token = session.token ?: return@withSessionStorage AuthOutcome.NO_SESSION
-            when (val response = api.session(token)) {
+            when (val response = requestSession(token)) {
                 is AuthApiResult.Success -> {
                     if (response.data.accountId == session.accountId) {
                         AuthOutcome.SIGNED_IN
@@ -92,14 +96,14 @@ internal class AuthRepository(
                 storageFailure(operation, error)
             }
         }
-}
 
-private fun storageFailure(
-    operation: String,
-    error: Exception,
-): AuthOutcome {
-    Log.e(LOG_TAG, "event=auth_storage_failed operation=$operation exception_type=${error.javaClass.simpleName}")
-    return AuthOutcome.UNEXPECTED_FAILURE
+    private fun storageFailure(
+        operation: String,
+        error: Exception,
+    ): AuthOutcome {
+        logError("event=auth_storage_failed operation=$operation exception_type=${error.javaClass.simpleName}")
+        return AuthOutcome.UNEXPECTED_FAILURE
+    }
 }
 
 private fun AuthApiError.toOutcome(): AuthOutcome =

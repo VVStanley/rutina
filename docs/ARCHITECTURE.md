@@ -61,7 +61,7 @@ rutina/
 │   │   │   └── queries/           # запросы по областям: health.py, purchases.py и другие
 │   │   └── features/              # health, затем auth, homes, purchases
 │   ├── migrations/                # Alembic с шага 1.2
-│   ├── scripts/                   # генерация ролей Android из OpenAPI
+│   ├── scripts/                   # генерация общих перечислений Android из OpenAPI
 │   └── tests/                     # unit, integration, общие фикстуры
 ├── android/
 │   ├── gradle/                    # Wrapper и libs.versions.toml
