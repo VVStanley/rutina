@@ -3,15 +3,10 @@ package app.rutina.feature.connection.data
 import android.util.JsonReader
 import android.util.JsonToken
 import android.util.MalformedJsonException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import app.rutina.core.network.ApiClient
 import java.io.EOFException
 import java.io.IOException
 import java.net.HttpURLConnection
-import java.net.URI
-
-private const val CONNECTION_TIMEOUT_MILLIS = 5000
-private const val READ_TIMEOUT_MILLIS = 5000
 
 sealed interface HealthResult {
     data object Connected : HealthResult
@@ -44,38 +39,29 @@ internal fun classifyHealthError(
 class ConnectionHealthClient(
     apiBaseUrl: String,
 ) {
-    private val healthUrl = URI("$apiBaseUrl/health").toURL()
+    private val api = ApiClient(apiBaseUrl)
 
     suspend fun check(): HealthResult =
-        withContext(Dispatchers.IO) {
-            try {
-                val connection = healthUrl.openConnection() as HttpURLConnection
-                try {
-                    connection.connectTimeout = CONNECTION_TIMEOUT_MILLIS
-                    connection.readTimeout = READ_TIMEOUT_MILLIS
-                    connection.instanceFollowRedirects = false
-                    connection.useCaches = false
-                    val statusCode = connection.responseCode
-                    if (statusCode == HttpURLConnection.HTTP_NO_CONTENT) {
-                        HealthResult.Connected
-                    } else {
-                        val contentType = connection.contentType?.substringBefore(';')?.trim()
-                        val code =
-                            if (contentType.equals("application/json", ignoreCase = true) &&
-                                HealthApiError.entries.any { it.statusCode == statusCode }
-                            ) {
-                                readErrorCode(connection)
-                            } else {
-                                null
-                            }
-                        classifyHealthError(statusCode, code)
-                    }
-                } finally {
-                    connection.disconnect()
+        try {
+            api.request("/health") { connection ->
+                val statusCode = connection.responseCode
+                if (statusCode == HttpURLConnection.HTTP_NO_CONTENT) {
+                    HealthResult.Connected
+                } else {
+                    val contentType = connection.contentType?.substringBefore(';')?.trim()
+                    val code =
+                        if (contentType.equals("application/json", ignoreCase = true) &&
+                            HealthApiError.entries.any { it.statusCode == statusCode }
+                        ) {
+                            readErrorCode(connection)
+                        } else {
+                            null
+                        }
+                    classifyHealthError(statusCode, code)
                 }
-            } catch (_: IOException) {
-                HealthResult.ServerUnreachable
             }
+        } catch (_: IOException) {
+            HealthResult.ServerUnreachable
         }
 
     private fun readErrorCode(connection: HttpURLConnection): String? {

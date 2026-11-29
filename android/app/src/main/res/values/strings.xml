@@ -6,4 +6,21 @@
     <string name="connection_success">Connected to the server.</string>
     <string name="connection_unavailable">Cannot reach the server. Check your Wi-Fi and try again.</string>
     <string name="connection_api_error">The server returned an error. Try again.</string>
+    <string name="auth_title">Sign in</string>
+    <string name="auth_email">Email</string>
+    <string name="auth_password">Password</string>
+    <string name="auth_sign_in">Sign in</string>
+    <string name="auth_signing_in">Signing in…</string>
+    <string name="auth_signed_in">Signed in</string>
+    <string name="auth_checking_session">Checking your session…</string>
+    <string name="auth_retry">Retry</string>
+    <string name="auth_invalid_credentials">Check your email and password.</string>
+    <string name="auth_invalid_session">Your session is no longer valid. Sign in again.</string>
+    <string name="auth_inactive_account">Access to your home is suspended. Contact your home administrator.</string>
+    <string name="auth_rate_limited">Too many attempts. Try again later.</string>
+    <string name="auth_different_account">Sign in with the account previously used on this phone.</string>
+    <string name="auth_sign_in_offline">Connect to the server to sign in.</string>
+    <string name="auth_sign_in_failed">Could not sign in. Try again.</string>
+    <string name="auth_check_offline">Could not verify your session. Check your connection to the server.</string>
+    <string name="auth_check_failed">Could not verify your session. Try again.</string>
 </resources>

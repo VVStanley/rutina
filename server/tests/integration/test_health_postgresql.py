@@ -9,7 +9,7 @@ from rutina.main import create_app
 
 
 @pytest.mark.integration
-def test_health_with_empty_postgresql(caplog: pytest.LogCaptureFixture) -> None:
+def test_health_with_postgresql(caplog: pytest.LogCaptureFixture) -> None:
     settings = Settings(_env_file=None)
     assert settings.environment == Environment.TEST
 

@@ -2,8 +2,13 @@ from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from rutina.config import Settings
+from rutina.errors import AppError, ErrorCode
 
 DATABASE_TIMEOUT_SECONDS = 3
+
+
+class DatabaseUnavailableError(AppError):
+    code = ErrorCode.DATABASE_UNAVAILABLE
 
 
 def build_engine(settings: Settings) -> AsyncEngine:

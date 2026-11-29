@@ -10,11 +10,25 @@ from rutina.errors import AppError, ErrorCode, ErrorResponse
 REQUEST_ID_HEADER = "X-Request-ID"
 logger = logging.getLogger(__name__)
 
-APP_ERROR_STATUS = {ErrorCode.DATABASE_UNAVAILABLE: status.HTTP_503_SERVICE_UNAVAILABLE}
+APP_ERROR_STATUS = {
+    ErrorCode.DATABASE_UNAVAILABLE: status.HTTP_503_SERVICE_UNAVAILABLE,
+    ErrorCode.AUTH_INVALID_CREDENTIALS: status.HTTP_401_UNAUTHORIZED,
+    ErrorCode.AUTH_INVALID_SESSION: status.HTTP_401_UNAUTHORIZED,
+    ErrorCode.AUTH_INACTIVE_ACCOUNT: status.HTTP_403_FORBIDDEN,
+    ErrorCode.AUTH_HOME_FORBIDDEN: status.HTTP_403_FORBIDDEN,
+    ErrorCode.AUTH_RATE_LIMITED: status.HTTP_429_TOO_MANY_REQUESTS,
+}
 
 
 def configure_logging() -> None:
     logging.basicConfig(level=logging.INFO, format="level=%(levelname)s %(message)s")
+
+
+async def invalid_request(_request: Request, _error: Exception) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        content=ErrorResponse(code=ErrorCode.INVALID_REQUEST).model_dump(mode="json"),
+    )
 
 
 async def observe_request(
@@ -30,6 +44,8 @@ async def observe_request(
             status_code=APP_ERROR_STATUS[error.code],
             content=ErrorResponse(code=error.code).model_dump(mode="json"),
         )
+        if error.code == ErrorCode.AUTH_INVALID_SESSION:
+            response.headers["WWW-Authenticate"] = "Bearer"
         logger.warning(
             "event=request_finished request_id=%s status=%d code=%s",
             request_id,

@@ -51,6 +51,12 @@ make logs
 
 `make up` ждёт готовности PostgreSQL и API. При работающей БД запрос возвращает `204 No Content` и `X-Request-ID`. Тот же идентификатор есть в журнале API. OpenAPI и Swagger UI доступны по `/openapi.json` и `/docs`. `make down` останавливает сервисы и сохраняет том БД проекта `rutina-local`.
 
+После `make up` примените миграцию командой `make migrate-local`. Команда явно выбирает среду `local` и сверяет её с настройкой запущенного API. Для проверки входа выполните `make demo-local`. Повторный запуск сохраняет существующие вымышленные аккаунты. Используйте их только в локальной тестовой среде.
+
+- Первый дом, администратор — `admin.one@example.test`, пароль `Demo account for home one`.
+- Первый дом, участник — `member.one@example.test`, пароль `Demo member for home one`.
+- Второй дом, администратор — `admin.two@example.test`, пароль `Demo account for home two`.
+
 Если Docker исчерпал пул подсетей, выберите свободную подсеть, которая не пересекается с маршрутами компьютера и существующими Docker-сетями. Запишите её в `compose.local.network.yaml` по схеме ниже и повторите `make up`. Makefile подхватывает этот файл автоматически. [Настройки сетей Compose](https://docs.docker.com/reference/compose-file/networks/#ipam)
 
 ```yaml
@@ -67,8 +73,9 @@ networks:
 
 - `make help` показывает доступные команды.
 - `make fmt` запускает Ruff и `ktlintFormat`.
-- `make check` проверяет форматирование, Ruff, mypy, `ktlintCheck` и Android Lint.
-- `make test` запускает модульные тесты Python и Kotlin и интеграционный тест Python. `make test-db` отдельно запускает интеграционный тест в одноразовом Compose-проекте с пустой PostgreSQL и без опубликованных портов.
+- `make check` проверяет форматирование, Ruff, mypy, `ktlintCheck`, Android Lint и актуальность списка ролей Android по OpenAPI.
+- `make generate-android-account-role` обновляет Kotlin-перечисление `AccountRole` из локальной схемы OpenAPI. Сервер и база для генерации не нужны.
+- `make test` запускает модульные тесты Python и Kotlin и интеграционные тесты Python. `make test-db` запускает интеграционные тесты в одноразовом Compose-проекте с PostgreSQL без опубликованных портов.
 
 Тестовая серия использует `applicationId` `app.rutina.test`. Семейная серия зарезервирована под `app.rutina` с отдельным ключом. Для первой тестовой сборки один раз создайте ключ в приватном каталоге вне репозитория и сохраните его резервную копию. Путь и пароль установите в переменных `RUTINA_TEST_KEYSTORE` и `RUTINA_TEST_KEYSTORE_PASSWORD`. Для существующей тестовой серии используйте прежний ключ.
 

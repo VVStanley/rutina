@@ -4,7 +4,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from rutina.db.queries.health import select_one
-from rutina.features.health.errors import DatabaseUnavailableError
+from rutina.db.session import DatabaseUnavailableError
 
 HEALTH_TIMEOUT_SECONDS = 3
 

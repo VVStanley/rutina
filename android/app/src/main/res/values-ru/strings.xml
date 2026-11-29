@@ -6,4 +6,21 @@
     <string name="connection_success">Подключение к серверу установлено.</string>
     <string name="connection_unavailable">Сервер недоступен. Проверьте Wi-Fi и попробуйте снова.</string>
     <string name="connection_api_error">Сервер вернул ошибку. Попробуйте снова.</string>
+    <string name="auth_title">Вход</string>
+    <string name="auth_email">Почта</string>
+    <string name="auth_password">Пароль</string>
+    <string name="auth_sign_in">Войти</string>
+    <string name="auth_signing_in">Входим…</string>
+    <string name="auth_signed_in">Вход выполнен</string>
+    <string name="auth_checking_session">Проверяем сессию…</string>
+    <string name="auth_retry">Повторить</string>
+    <string name="auth_invalid_credentials">Проверьте почту и пароль.</string>
+    <string name="auth_invalid_session">Сессия недействительна. Войдите снова.</string>
+    <string name="auth_inactive_account">Доступ к дому приостановлен. Обратитесь к администратору дома.</string>
+    <string name="auth_rate_limited">Слишком много попыток. Попробуйте позже.</string>
+    <string name="auth_different_account">На этом телефоне войдите под ранее использованной учётной записью.</string>
+    <string name="auth_sign_in_offline">Для входа нужна связь с сервером.</string>
+    <string name="auth_sign_in_failed">Не удалось войти. Попробуйте ещё раз.</string>
+    <string name="auth_check_offline">Не удалось проверить вход. Проверьте связь с сервером.</string>
+    <string name="auth_check_failed">Не удалось проверить вход. Попробуйте ещё раз.</string>
 </resources>

@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Рутина — Вход</title>
+  <link rel="stylesheet" href="scenario.css">
+</head>
+<body>
+<div class="demo" aria-label="Управление макетом">
+  <label>Состояние
+    <select id="state">
+      <option value="login">Форма входа</option>
+      <option value="pending">Вход выполняется</option>
+      <option value="invalid">Неверные данные</option>
+      <option value="limited">Лимит попыток</option>
+      <option value="offline">Нет связи при входе</option>
+      <option value="unexpected">Не удалось войти</option>
+      <option value="reconnect">Нет связи при проверке сессии</option>
+      <option value="expired">Сессия недействительна</option>
+      <option value="different">Другой аккаунт</option>
+      <option value="inactive">Доступ приостановлен</option>
+      <option value="signedIn">Вход выполнен</option>
+    </select>
+  </label>
+  <label>Язык экрана
+    <select id="language">
+      <option value="ru">Русский</option>
+      <option value="en">English</option>
+    </select>
+  </label>
+</div>
+
+<main class="phone" id="phone" lang="ru">
+  <header class="bar"><h1 id="title">Вход</h1></header>
+  <div class="screen">
+    <form id="login">
+      <label><span id="email-label">Почта</span><input type="email" autocomplete="username" required></label>
+      <label><span id="password-label">Пароль</span><input type="password" autocomplete="current-password" required></label>
+      <p id="message" aria-live="polite" hidden></p>
+      <button type="submit" class="primary" id="sign-in">Войти</button>
+    </form>
+    <div id="retry-view" class="stack" hidden>
+      <p id="retry-message" role="status"></p>
+      <button type="button" class="primary" id="retry">Повторить</button>
+    </div>
+  </div>
+</main>
+
+<script>
+  const copy = {
+    ru: {
+      title: 'Вход', email: 'Почта', password: 'Пароль', signIn: 'Войти', pending: 'Входим…',
+      invalid: 'Проверьте почту и пароль.', limited: 'Слишком много попыток. Попробуйте позже.',
+      offline: 'Для входа нужна связь с сервером.', reconnect: 'Не удалось проверить вход. Проверьте связь с сервером.',
+      unexpected: 'Не удалось войти. Попробуйте ещё раз.',
+      expired: 'Сессия недействительна. Войдите снова.', different: 'На этом телефоне войдите под ранее использованной учётной записью.',
+      inactive: 'Доступ к дому приостановлен. Обратитесь к администратору дома.',
+      signedIn: 'Вход выполнен', retry: 'Повторить',
+    },
+    en: {
+      title: 'Sign in', email: 'Email', password: 'Password', signIn: 'Sign in', pending: 'Signing in…',
+      invalid: 'Check your email and password.', limited: 'Too many attempts. Try again later.',
+      offline: 'Connect to the server to sign in.', reconnect: 'Could not verify your session. Check your connection to the server.',
+      unexpected: 'Could not sign in. Try again.',
+      expired: 'Your session is no longer valid. Sign in again.', different: 'Sign in with the account previously used on this phone.',
+      inactive: 'Access to your home is suspended. Contact your home administrator.',
+      signedIn: 'Signed in', retry: 'Retry',
+    },
+  };
+
+  const get = id => document.getElementById(id);
+  const statePicker = get('state');
+  const languagePicker = get('language');
+  const form = get('login');
+  const fields = form.querySelectorAll('input');
+  const formMessages = ['invalid', 'limited', 'offline', 'unexpected', 'expired', 'different', 'inactive'];
+
+  function render() {
+    const state = statePicker.value;
+    const language = languagePicker.value;
+    const text = copy[language];
+    const message = get('message');
+    const pending = state === 'pending';
+
+    get('phone').lang = language;
+    get('title').textContent = state === 'signedIn' ? text.signedIn : text.title;
+    get('email-label').textContent = text.email;
+    get('password-label').textContent = text.password;
+    get('sign-in').textContent = pending ? text.pending : text.signIn;
+    get('sign-in').disabled = pending;
+    fields.forEach(field => { field.disabled = pending; });
+    form.hidden = state === 'signedIn' || state === 'reconnect';
+
+    message.hidden = !formMessages.includes(state);
+    message.textContent = message.hidden ? '' : text[state];
+    message.className = ['offline', 'expired'].includes(state) ? 'notice' : 'error';
+    get('retry-view').hidden = state !== 'reconnect';
+    get('retry-message').textContent = text.reconnect;
+    get('retry').textContent = text.retry;
+  }
+
+  statePicker.addEventListener('change', render);
+  languagePicker.addEventListener('change', render);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    form.reset();
+    statePicker.value = 'signedIn';
+    render();
+  });
+  get('retry').addEventListener('click', () => {
+    statePicker.value = 'signedIn';
+    render();
+  });
+  render();
+</script>
+</body>
+</html>

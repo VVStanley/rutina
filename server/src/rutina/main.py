@@ -1,15 +1,21 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 
 from rutina.config import Settings
 from rutina.db.session import build_engine
+from rutina.features.auth.router import build_auth_router
+from rutina.features.auth.service import AuthService, utc_now
 from rutina.features.health.router import build_health_router
-from rutina.observability import configure_logging, observe_request
+from rutina.observability import configure_logging, invalid_request, observe_request
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None, *, clock: Callable[[], datetime] = utc_now
+) -> FastAPI:
     configure_logging()
     engine = build_engine(settings if settings is not None else Settings())
 
@@ -22,5 +28,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Rutina API", lifespan=lifespan)
     app.middleware("http")(observe_request)
+    app.add_exception_handler(RequestValidationError, invalid_request)
     app.include_router(build_health_router(engine))
+    app.include_router(build_auth_router(AuthService(engine, clock)))
     return app
