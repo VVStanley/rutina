@@ -15,8 +15,8 @@ help:
 	  'make status   Показать состояние локальных сервисов' \
 	  'make logs     Показать последние журналы локальных сервисов' \
 	  'make migrate-local  Применить миграции к локальной PostgreSQL' \
-	  'make demo-local     Подготовить вымышленные аккаунты в локальной PostgreSQL' \
-	  'make generate-android-api-enums  Обновить роли и коды ошибок Android из OpenAPI' \
+	  'make demo-local     Подготовить вымышленные дома, аккаунты и данные формы покупки' \
+	  'make generate-android-api-enums  Обновить перечисления Android из OpenAPI' \
 	  'make fmt      Отформатировать Python и Kotlin' \
 	  'make check    Проверить код и актуальность перечислений API Android' \
 	  'make test     Запустить тесты Python и Kotlin, включая отдельную БД' \

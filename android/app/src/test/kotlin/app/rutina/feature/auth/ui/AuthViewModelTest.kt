@@ -31,7 +31,7 @@ class AuthViewModelTest {
         runTest {
             val checks =
                 ArrayDeque(
-                    listOf(AuthOutcome.SERVER_UNAVAILABLE, AuthOutcome.SIGNED_IN, AuthOutcome.INVALID_SESSION),
+                    listOf(AuthOutcome.SERVER_UNAVAILABLE, AuthOutcome.SIGNED_IN),
                 )
             val viewModel = AuthViewModel(checkSession = { checks.removeFirst() }, signIn = { _, _ -> error("unexpected login") })
 
@@ -43,8 +43,7 @@ class AuthViewModelTest {
             runCurrent()
             assertEquals(AuthState.SignedIn, viewModel.state.value)
 
-            viewModel.refreshAfterReturn()
-            runCurrent()
+            viewModel.sessionRejected(AuthOutcome.INVALID_SESSION)
             assertEquals(AuthState.Form(message = AuthOutcome.INVALID_SESSION), viewModel.state.value)
         }
 

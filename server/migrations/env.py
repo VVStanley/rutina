@@ -5,11 +5,11 @@ from sqlalchemy.engine import Connection
 
 from rutina.config import Environment, Settings
 from rutina.db.session import build_engine
-from rutina.features.auth.models import Base
+from rutina.features.purchases.models import Purchase
 
 
 def run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=Base.metadata)
+    context.configure(connection=connection, target_metadata=Purchase.metadata)
     with context.begin_transaction():
         context.run_migrations()
 

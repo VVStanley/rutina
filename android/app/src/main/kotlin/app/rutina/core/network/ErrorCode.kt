@@ -12,4 +12,9 @@ internal enum class ErrorCode(
     AUTH_INACTIVE_ACCOUNT("auth_inactive_account"),
     AUTH_HOME_FORBIDDEN("auth_home_forbidden"),
     AUTH_RATE_LIMITED("auth_rate_limited"),
+    PURCHASE_HOME_NOT_CONFIGURED("purchase_home_not_configured"),
+    PURCHASE_CATEGORY_UNAVAILABLE("purchase_category_unavailable"),
+    PURCHASE_RECIPIENT_UNAVAILABLE("purchase_recipient_unavailable"),
+    PURCHASE_DATE_OUT_OF_RANGE("purchase_date_out_of_range"),
+    PURCHASE_RESULT_UNAVAILABLE("purchase_result_unavailable"),
 }

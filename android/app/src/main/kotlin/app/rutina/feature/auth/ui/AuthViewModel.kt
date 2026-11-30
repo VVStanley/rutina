@@ -38,12 +38,12 @@ internal class AuthViewModel(
         refreshSession()
     }
 
-    fun refreshAfterReturn() {
-        if (mutableState.value == AuthState.SignedIn) refreshSession()
-    }
-
     fun retrySession() {
         if (mutableState.value is AuthState.RetrySession) refreshSession()
+    }
+
+    fun sessionRejected(reason: AuthOutcome) {
+        mutableState.value = AuthState.Form(message = reason)
     }
 
     fun submit(

@@ -1,16 +1,13 @@
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from secrets import token_urlsafe
 
 from anyio import CapacityLimiter, to_thread
-from sqlalchemy.exc import InterfaceError, OperationalError
-from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from rutina.db.queries.auth import find_account_by_email, find_session, lock_account
-from rutina.db.session import DatabaseUnavailableError
+from rutina.db.session import connect
 from rutina.features.auth.attempts import admit_login_attempt, clean_login_counters
 from rutina.features.auth.credentials import hash_password, normalize_email, verify_password
 from rutina.features.auth.errors import (
@@ -36,11 +33,16 @@ def digest_token(token: str) -> bytes:
 
 
 async def require_session(
-    session: AsyncSession, token: str | None, now: datetime, *, home_id: int | None = None
+    session: AsyncSession,
+    token: str | None,
+    now: datetime,
+    *,
+    home_id: int | None = None,
+    lock_access: bool = False,
 ) -> SessionContext:
     if not token:
         raise InvalidSessionError
-    stored_session = await find_session(session, digest_token(token))
+    stored_session = await find_session(session, digest_token(token), lock_access=lock_access)
     if stored_session is None or stored_session.expires_at <= now:
         raise InvalidSessionError
 
@@ -59,17 +61,9 @@ class AuthService:
         self._password_limiter = CapacityLimiter(PARALLEL_PASSWORD_VERIFICATIONS)
         self._dummy_hash = hash_password(token_urlsafe(TOKEN_RANDOM_BYTES))
 
-    @asynccontextmanager
-    async def _connect(self) -> AsyncIterator[AsyncSession]:
-        try:
-            async with self._sessions() as session:
-                yield session
-        except (InterfaceError, OperationalError, PoolTimeoutError) as error:
-            raise DatabaseUnavailableError from error
-
     async def login(self, email: str, password: str, source_ip: str) -> IssuedSession:
         normalized_email = normalize_email(email)
-        async with self._connect() as session:
+        async with connect(self._sessions) as session:
             await clean_login_counters(session, self._clock())
             await admit_login_attempt(session, normalized_email, source_ip, self._clock)
             async with session.begin():
@@ -101,5 +95,5 @@ class AuthService:
             return IssuedSession(account_id, token)
 
     async def session_context(self, token: str | None) -> SessionContext:
-        async with self._connect() as session:
+        async with connect(self._sessions) as session:
             return await require_session(session, token, self._clock())

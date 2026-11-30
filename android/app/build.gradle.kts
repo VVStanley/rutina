@@ -42,6 +42,7 @@ android {
         versionCode = testVersionCode
         versionName = "0.1.$testVersionCode"
         buildConfigField("String", "API_BASE_URL", "\"${apiUri.toASCIIString().trimEnd('/')}\"")
+        buildConfigField("boolean", "SHOW_TEST_VERSION", "false")
     }
 
     val testSigning =
@@ -61,6 +62,7 @@ android {
         debug {
             applicationIdSuffix = ".test"
             signingConfig = testSigning
+            buildConfigField("boolean", "SHOW_TEST_VERSION", "true")
         }
     }
 

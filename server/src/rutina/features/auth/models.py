@@ -1,9 +1,10 @@
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Enum,
     ForeignKey,
@@ -25,9 +26,22 @@ class Base(DeclarativeBase):
 
 class Home(Base):
     __tablename__ = "homes"
-    __table_args__ = (PrimaryKeyConstraint("id", name="pk_homes"),)
+    __table_args__ = (
+        PrimaryKeyConstraint("id", name="pk_homes"),
+        CheckConstraint(
+            "(opening_balance_kopecks IS NULL) = (accounting_starts_on IS NULL)",
+            name="ck_homes_accounting_pair",
+        ),
+        CheckConstraint(
+            "accounting_starts_on IS NULL OR time_zone IS NOT NULL",
+            name="ck_homes_accounting_time_zone",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    time_zone: Mapped[str | None] = mapped_column(Text)
+    opening_balance_kopecks: Mapped[int | None] = mapped_column(BigInteger)
+    accounting_starts_on: Mapped[date | None] = mapped_column(Date)
 
 
 class Account(Base):

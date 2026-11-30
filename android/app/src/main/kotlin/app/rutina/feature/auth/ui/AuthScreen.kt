@@ -1,14 +1,10 @@
 package app.rutina.feature.auth.ui
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -17,10 +13,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -28,7 +21,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.autofill.ContentType
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -40,69 +32,48 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.rutina.R
 import app.rutina.feature.auth.data.AuthOutcome
 
-private val LightAuthColors =
-    lightColorScheme(
-        primary = Color(0xFF154F3B),
-        surface = Color(0xFFF6F8F3),
-        onSurface = Color(0xFF202D24),
-        error = Color(0xFF8F3524),
-    )
-
-private val DarkAuthColors =
-    darkColorScheme(
-        primary = Color(0xFFB6EDCE),
-        onPrimary = Color(0xFF13291E),
-        surface = Color(0xFF171D19),
-        onSurface = Color(0xFFECF4ED),
-        error = Color(0xFFFFBEAA),
-    )
-
 @Composable
-internal fun AuthScreen(viewModel: AuthViewModel) {
-    val state by viewModel.state.collectAsStateWithLifecycle()
+internal fun AuthScreen(
+    state: AuthState,
+    viewModel: AuthViewModel,
+) {
+    Column {
+        Text(
+            text = stringResource(R.string.auth_title),
+            style = MaterialTheme.typography.titleLarge,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp).semantics { heading() },
+        )
+        HorizontalDivider()
+        Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            when (state) {
+                AuthState.SignedIn -> {
+                    Unit
+                }
 
-    MaterialTheme(colorScheme = if (isSystemInDarkTheme()) DarkAuthColors else LightAuthColors) {
-        Surface(modifier = Modifier.fillMaxSize()) {
-            Column(modifier = Modifier.safeDrawingPadding().imePadding()) {
-                Text(
-                    text = stringResource(if (state == AuthState.SignedIn) R.string.auth_signed_in else R.string.auth_title),
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp).semantics { heading() },
-                )
-                HorizontalDivider()
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    when (val screen = state) {
-                        AuthState.SignedIn -> {
-                            Unit
-                        }
+                AuthState.CheckingSession -> {
+                    AuthMessage(R.string.auth_checking_session)
+                }
 
-                        AuthState.CheckingSession -> {
-                            AuthMessage(R.string.auth_checking_session)
-                        }
+                is AuthState.Form -> {
+                    LoginForm(state, viewModel::submit)
+                }
 
-                        is AuthState.Form -> {
-                            LoginForm(screen, viewModel::submit)
+                is AuthState.RetrySession -> {
+                    val message =
+                        if (state.reason == AuthOutcome.SERVER_UNAVAILABLE) {
+                            R.string.auth_check_offline
+                        } else {
+                            R.string.auth_check_failed
                         }
-
-                        is AuthState.RetrySession -> {
-                            val message =
-                                if (screen.reason == AuthOutcome.SERVER_UNAVAILABLE) {
-                                    R.string.auth_check_offline
-                                } else {
-                                    R.string.auth_check_failed
-                                }
-                            AuthMessage(message)
-                            Button(onClick = viewModel::retrySession, modifier = Modifier.fillMaxWidth()) {
-                                Text(stringResource(R.string.auth_retry))
-                            }
-                        }
+                    AuthMessage(message)
+                    Button(onClick = viewModel::retrySession, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.auth_retry))
                     }
                 }
             }

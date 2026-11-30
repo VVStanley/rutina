@@ -12,6 +12,7 @@ KOTLIN_ROOT = PROJECT_ROOT / "android/app/src/main/kotlin"
 KOTLIN_PACKAGES = {
     "AccountRole": "app.rutina.feature.auth.data",
     "ErrorCode": "app.rutina.core.network",
+    "PurchaseStatus": "app.rutina.feature.purchases.data",
 }
 EnumValue = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]
 

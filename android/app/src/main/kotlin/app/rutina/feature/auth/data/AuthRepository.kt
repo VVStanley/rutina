@@ -33,7 +33,7 @@ internal class AuthRepository(
         email: String,
         password: String,
     ): AuthOutcome =
-        withSessionStorage("sign_in") {
+        withSessionStorage("sign_in", AuthOutcome.UNEXPECTED_FAILURE) {
             when (val response = requestLogin(email, password)) {
                 is AuthApiResult.Success -> {
                     if (store.save(response.data)) AuthOutcome.SIGNED_IN else AuthOutcome.DIFFERENT_ACCOUNT
@@ -54,7 +54,7 @@ internal class AuthRepository(
         }
 
     suspend fun checkSession(): AuthOutcome =
-        withSessionStorage("check_session") {
+        withSessionStorage("check_session", AuthOutcome.UNEXPECTED_FAILURE) {
             val session = store.read()
             val token = session.token ?: return@withSessionStorage AuthOutcome.NO_SESSION
             when (val response = requestSession(token)) {
@@ -81,28 +81,37 @@ internal class AuthRepository(
             }
         }
 
-    private suspend fun withSessionStorage(
+    suspend fun storedToken(): String? = withSessionStorage("read_token", null) { store.read().token }
+
+    suspend fun invalidateToken(token: String) {
+        withSessionStorage("invalidate_token", Unit) { store.invalidate(token) }
+    }
+
+    private suspend fun <Result> withSessionStorage(
         operation: String,
-        action: suspend () -> AuthOutcome,
-    ): AuthOutcome =
+        onFailure: Result,
+        action: suspend () -> Result,
+    ): Result =
         withContext(Dispatchers.IO) {
             try {
                 action()
             } catch (error: IOException) {
                 storageFailure(operation, error)
+                onFailure
             } catch (error: GeneralSecurityException) {
                 storageFailure(operation, error)
+                onFailure
             } catch (error: ProviderException) {
                 storageFailure(operation, error)
+                onFailure
             }
         }
 
     private fun storageFailure(
         operation: String,
         error: Exception,
-    ): AuthOutcome {
+    ) {
         logError("event=auth_storage_failed operation=$operation exception_type=${error.javaClass.simpleName}")
-        return AuthOutcome.UNEXPECTED_FAILURE
     }
 }
 

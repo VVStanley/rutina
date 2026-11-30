@@ -1,0 +1,348 @@
+package app.rutina.feature.purchases.ui
+
+import app.rutina.core.network.ErrorCode
+import app.rutina.feature.auth.data.AuthOutcome
+import app.rutina.feature.purchases.data.NewPurchase
+import app.rutina.feature.purchases.data.Purchase
+import app.rutina.feature.purchases.data.PurchaseOption
+import app.rutina.feature.purchases.data.PurchaseOptions
+import app.rutina.feature.purchases.data.PurchaseRemote
+import app.rutina.feature.purchases.data.PurchaseResult
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.time.Instant
+import java.time.LocalDate
+import java.util.UUID
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class PurchaseViewModelTest {
+    private val dispatcher = StandardTestDispatcher()
+    private val remote = FakeRemote()
+    private val authFailures = mutableListOf<AuthOutcome>()
+    private val viewModel = PurchaseViewModel(remote, { authFailures.add(it) }, { STAMP })
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(dispatcher)
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    @Test
+    fun lostConfirmationChecksTheSameSubmissionAndIgnoresRepeatedTaps() =
+        runTest(dispatcher) {
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            remote.createResults.add(PurchaseResult.Unknown)
+            remote.createResults.add(PurchaseResult.Success(ITEM))
+
+            viewModel.save()
+            viewModel.save()
+            runCurrent()
+            val uncertain = currentForm()
+            assertEquals(PurchaseMessage.UNKNOWN_RESULT, uncertain.message)
+            assertTrue(uncertain.uncertain)
+            assertEquals("125,40", uncertain.draft.amount)
+            viewModel.edit { it.copy(name = "Changed during retry") }
+            viewModel.save()
+            viewModel.checkResult()
+            viewModel.checkResult()
+            runCurrent()
+
+            assertEquals(1, remote.issues)
+            assertEquals(2, remote.creates.size)
+            assertEquals(remote.creates[0], remote.creates[1])
+            assertEquals(12_540L, remote.creates[0].second.amountKopecks)
+            assertEquals(PurchasePage.List, viewModel.state.value.page)
+            assertEquals(listOf(ITEM), viewModel.state.value.purchases)
+            assertNull(viewModel.state.value.refreshedAt)
+        }
+
+    @Test
+    fun unavailableResultKeepsDraftAndRequiresAnExplicitNewAction() =
+        runTest(dispatcher) {
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            remote.createResults.add(PurchaseResult.Unknown)
+            remote.createResults.add(PurchaseResult.Rejected(ErrorCode.PURCHASE_RESULT_UNAVAILABLE))
+            viewModel.save()
+            runCurrent()
+            viewModel.checkResult()
+            runCurrent()
+
+            assertEquals(PurchaseMessage.RESULT_UNAVAILABLE, currentForm().message)
+            assertEquals("Household supplies", currentForm().draft.name)
+            viewModel.save()
+            viewModel.updateListFromForm()
+            runCurrent()
+            assertEquals(PurchasePage.List, viewModel.state.value.page)
+            viewModel.backFromList()
+            assertEquals(1, remote.issues)
+            assertEquals(2, remote.creates.size)
+            assertTrue(currentForm().uncertain)
+            viewModel.startNewAfterUnknown()
+            runCurrent()
+            assertFalse(currentForm().uncertain)
+            assertEquals("Household supplies", currentForm().draft.name)
+        }
+
+    @Test
+    fun slowListCannotRemoveAConfirmedPurchaseAndRefreshFailurePreservesTimestamp() =
+        runTest(dispatcher) {
+            val slowList = CompletableDeferred<PurchaseResult<List<Purchase>>>()
+            remote.listResult = { slowList.await() }
+            viewModel.refresh()
+            viewModel.refresh()
+            runCurrent()
+            assertEquals(1, remote.listCalls)
+
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            remote.createResults.add(PurchaseResult.Success(ITEM))
+            viewModel.save()
+            runCurrent()
+            assertNull(viewModel.state.value.refreshedAt)
+
+            slowList.complete(PurchaseResult.Success(emptyList()))
+            runCurrent()
+            assertEquals(listOf(ITEM), viewModel.state.value.purchases)
+            assertEquals(STAMP, viewModel.state.value.refreshedAt)
+            remote.listResult = { PurchaseResult.Unavailable }
+            viewModel.refresh()
+            runCurrent()
+            assertEquals(listOf(ITEM), viewModel.state.value.purchases)
+            assertEquals(STAMP, viewModel.state.value.refreshedAt)
+            assertTrue(viewModel.state.value.refreshFailed)
+        }
+
+    @Test
+    fun categoryIsReloadedWithoutDiscardingOtherFieldsAndRevokedAccessClearsState() =
+        runTest(dispatcher) {
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            remote.options = OPTIONS.copy(categories = listOf(PurchaseOption(3, "New category")))
+            remote.createResults.add(PurchaseResult.Rejected(ErrorCode.PURCHASE_CATEGORY_UNAVAILABLE))
+            viewModel.save()
+            runCurrent()
+
+            val form = currentForm()
+            assertEquals(PurchaseMessage.CATEGORY_UNAVAILABLE, form.message)
+            assertNull(form.draft.categoryId)
+            assertEquals("Household supplies", form.draft.name)
+            assertEquals("Note", form.draft.comment)
+            assertEquals(remote.options, form.options)
+
+            remote.listResult = { PurchaseResult.Rejected(ErrorCode.AUTH_INACTIVE_ACCOUNT) }
+            viewModel.refresh()
+            runCurrent()
+            assertEquals(listOf(AuthOutcome.INACTIVE_ACCOUNT), authFailures)
+            assertEquals(PurchaseState(), viewModel.state.value)
+        }
+
+    @Test
+    fun openingDatePickerAfterMidnightUsesFreshHouseDateAndKeepsDraft() =
+        runTest(dispatcher) {
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            val draft = currentForm().draft
+            val refresh = CompletableDeferred<PurchaseResult<PurchaseOptions>>()
+            remote.formResult = { refresh.await() }
+
+            viewModel.openDatePicker()
+            viewModel.openDatePicker()
+            runCurrent()
+            assertEquals(2, remote.formCalls)
+            assertFalse(currentForm().datePickerOpen)
+            assertEquals(draft, currentForm().draft)
+
+            val nextDay = TODAY.plusDays(1)
+            refresh.complete(PurchaseResult.Success(OPTIONS.copy(today = nextDay)))
+            runCurrent()
+            assertTrue(currentForm().datePickerOpen)
+            assertEquals(nextDay, currentForm().options?.today)
+            assertEquals(draft, currentForm().draft)
+
+            viewModel.finishDateSelection(nextDay)
+            viewModel.finishDateSelection()
+            assertFalse(currentForm().datePickerOpen)
+            assertEquals(draft.copy(date = nextDay), currentForm().draft)
+        }
+
+    @Test
+    fun failedDateRefreshKeepsDraftAndPickerWaitsForFreshOptions() =
+        runTest(dispatcher) {
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            val draft = currentForm().draft
+            remote.formResult = { PurchaseResult.Unavailable }
+
+            viewModel.openDatePicker()
+            runCurrent()
+            assertFalse(currentForm().datePickerOpen)
+            assertEquals(PurchaseMessage.OPTIONS_FAILED, currentForm().message)
+            assertEquals(draft, currentForm().draft)
+
+            remote.formResult = { PurchaseResult.Success(OPTIONS) }
+            viewModel.openDatePicker()
+            runCurrent()
+            assertTrue(currentForm().datePickerOpen)
+            assertNull(currentForm().message)
+            viewModel.finishDateSelection()
+            assertFalse(currentForm().datePickerOpen)
+            assertEquals(draft, currentForm().draft)
+        }
+
+    @Test
+    fun rejectedRecipientRequiresAnExplicitChoiceEvenWhenSelectingFamily() =
+        runTest(dispatcher) {
+            remote.options = OPTIONS.copy(recipients = listOf(RECIPIENT))
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            viewModel.selectRecipient(RECIPIENT.id)
+            val draft = currentForm().draft
+            remote.options = OPTIONS
+            remote.createResults.add(PurchaseResult.Rejected(ErrorCode.PURCHASE_RECIPIENT_UNAVAILABLE))
+
+            viewModel.save()
+            runCurrent()
+            assertEquals(PurchaseMessage.RECIPIENT_UNAVAILABLE, currentForm().message)
+            assertTrue(currentForm().recipientNeedsChoice)
+            assertEquals(draft.copy(recipientId = null), currentForm().draft)
+            viewModel.save()
+            runCurrent()
+            assertEquals(1, remote.issues)
+            assertEquals(
+                RECIPIENT.id,
+                remote.creates
+                    .single()
+                    .second.recipientId,
+            )
+
+            viewModel.selectRecipient(null)
+            assertFalse(currentForm().recipientNeedsChoice)
+            assertNull(currentForm().message)
+            remote.createResults.add(PurchaseResult.Success(ITEM))
+            viewModel.save()
+            runCurrent()
+            assertEquals(2, remote.issues)
+            assertNull(
+                remote.creates
+                    .last()
+                    .second.recipientId,
+            )
+            assertEquals(PurchasePage.List, viewModel.state.value.page)
+        }
+
+    @Test
+    fun amountParserUsesExactKopecksAndRejectsUnsupportedAmounts() {
+        assertEquals(0L, parseKopecks("0"))
+        assertEquals(12_350L, parseKopecks("123,5"))
+        assertEquals(12_301L, parseKopecks("123.01"))
+        assertEquals(Long.MAX_VALUE, parseKopecks("92233720368547758.07"))
+        for (invalid in listOf("", "-1", "1,001", "92233720368547758.08")) {
+            assertNull(parseKopecks(invalid))
+        }
+    }
+
+    @Test
+    fun failureBeforeSendingKeepsDraftAndRestartOnlyRefreshesTheList() =
+        runTest(dispatcher) {
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            remote.createResults.add(PurchaseResult.Unavailable)
+
+            viewModel.save()
+            runCurrent()
+            assertEquals(PurchaseMessage.CONNECTION_FAILED, currentForm().message)
+            assertEquals("125,40", currentForm().draft.amount)
+            assertNull(currentForm().pending)
+
+            remote.createResults.add(PurchaseResult.Unknown)
+            viewModel.save()
+            runCurrent()
+            assertTrue(currentForm().uncertain)
+
+            val restarted = PurchaseViewModel(remote, { authFailures.add(it) }, { STAMP })
+            restarted.refresh()
+            runCurrent()
+            assertEquals(1, remote.listCalls)
+            assertEquals(2, remote.creates.size)
+            assertEquals(PurchasePage.Home, restarted.state.value.page)
+        }
+
+    private fun currentForm(): PurchasePage.Form = viewModel.state.value.page as PurchasePage.Form
+
+    private fun fillDraft() {
+        viewModel.edit { it.copy(name = "Household supplies", amount = "125,40", categoryId = CATEGORY.id, comment = "Note") }
+    }
+
+    private class FakeRemote : PurchaseRemote {
+        var options = OPTIONS
+        var issues = 0
+            private set
+        var listCalls = 0
+            private set
+        var formCalls = 0
+            private set
+        val creates = mutableListOf<Pair<UUID, NewPurchase>>()
+        val createResults = ArrayDeque<PurchaseResult<Purchase>>()
+        var listResult: suspend () -> PurchaseResult<List<Purchase>> = { PurchaseResult.Success(emptyList()) }
+        var formResult: suspend () -> PurchaseResult<PurchaseOptions> = { PurchaseResult.Success(options) }
+
+        override suspend fun list(): PurchaseResult<List<Purchase>> {
+            listCalls += 1
+            return listResult()
+        }
+
+        override suspend fun form(): PurchaseResult<PurchaseOptions> {
+            formCalls += 1
+            return formResult()
+        }
+
+        override suspend fun issueSubmission(): PurchaseResult<UUID> {
+            issues += 1
+            return PurchaseResult.Success(UUID(0, issues.toLong()))
+        }
+
+        override suspend fun create(
+            id: UUID,
+            purchase: NewPurchase,
+        ): PurchaseResult<Purchase> {
+            creates.add(id to purchase)
+            return createResults.removeFirst()
+        }
+    }
+
+    companion object {
+        private val STAMP = Instant.parse("2026-11-29T02:00:00Z")
+        private val TODAY = LocalDate.of(2026, 11, 29)
+        private val CATEGORY = PurchaseOption(2, "Household")
+        private val RECIPIENT = PurchaseOption(3, "Family member")
+        private val OPTIONS = PurchaseOptions(TODAY.minusDays(1), TODAY, listOf(CATEGORY), emptyList())
+        private val ITEM = Purchase(1, "Household supplies", 12_540, TODAY, CATEGORY, null, "Note")
+    }
+}

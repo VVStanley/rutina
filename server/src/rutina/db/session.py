@@ -1,5 +1,15 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from sqlalchemy import URL
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from rutina.config import Settings
 from rutina.errors import AppError, ErrorCode
@@ -9,6 +19,15 @@ DATABASE_TIMEOUT_SECONDS = 3
 
 class DatabaseUnavailableError(AppError):
     code = ErrorCode.DATABASE_UNAVAILABLE
+
+
+@asynccontextmanager
+async def connect(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[AsyncSession]:
+    try:
+        async with sessions() as session:
+            yield session
+    except (InterfaceError, OperationalError, PoolTimeoutError) as error:
+        raise DatabaseUnavailableError from error
 
 
 def build_engine(settings: Settings) -> AsyncEngine:

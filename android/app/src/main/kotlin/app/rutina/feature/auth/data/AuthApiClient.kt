@@ -2,16 +2,16 @@ package app.rutina.feature.auth.data
 
 import app.rutina.core.network.ApiClient
 import app.rutina.core.network.ErrorCode
-import org.json.JSONException
+import app.rutina.core.network.JSON_TYPE
+import app.rutina.core.network.readId
+import app.rutina.core.network.readInteger
+import app.rutina.core.network.readJson
 import org.json.JSONObject
-import org.json.JSONTokener
 import java.io.IOException
-import java.io.InputStream
 import java.net.HttpURLConnection
 import java.time.Instant
 import java.time.format.DateTimeParseException
 
-private const val JSON_TYPE = "application/json"
 private const val HTTP_UNPROCESSABLE_CONTENT = 422
 private const val HTTP_TOO_MANY_REQUESTS = 429
 
@@ -119,17 +119,6 @@ internal fun classifyAuthError(
     return if (error == null) AuthApiResult.UnexpectedResponse else AuthApiResult.Rejected(error)
 }
 
-private fun readJson(stream: InputStream?): JSONObject? {
-    val body = stream?.bufferedReader()?.use { it.readText() } ?: return null
-    return try {
-        val reader = JSONTokener(body)
-        val parsed = reader.nextValue() as? JSONObject
-        parsed?.takeIf { reader.nextClean() == '\u0000' }
-    } catch (_: JSONException) {
-        null
-    }
-}
-
 private fun parseLoginResponse(body: JSONObject): LoginResponse? =
     validateLoginResponse(body.readInteger("account_id"), body.opt("token") as? String)
 
@@ -157,12 +146,3 @@ private fun parseSessionResponse(body: JSONObject): SessionResponse? {
 
 internal const val TOKEN_LENGTH = 43
 internal val TOKEN_PATTERN = Regex("[A-Za-z0-9_-]{$TOKEN_LENGTH}")
-
-private fun JSONObject.readId(field: String): Long? = readInteger(field)?.takeIf { it > 0 }
-
-private fun JSONObject.readInteger(field: String): Long? =
-    when (val value = opt(field)) {
-        is Int -> value.toLong()
-        is Long -> value
-        else -> null
-    }

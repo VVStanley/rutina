@@ -9,6 +9,7 @@ from rutina.db.session import build_engine
 from rutina.features.auth.credentials import hash_password, normalize_email
 from rutina.features.auth.models import Account, Home
 from rutina.features.auth.types import AccountRole
+from rutina.features.purchases.demo_data import seed_demo_purchases
 
 DEMO_SEED_LOCK_ID = 0x727574696E61
 
@@ -75,6 +76,9 @@ async def main() -> None:
     try:
         if not await seed_demo_accounts(engine):
             raise SystemExit("The database contains conflicting demo accounts.")
+        await seed_demo_purchases(
+            engine, DEMO_SEED_LOCK_ID, (DEMO_ADMIN.email, DEMO_OTHER_ADMIN.email)
+        )
     finally:
         await engine.dispose()
     print("Demo accounts are ready.")

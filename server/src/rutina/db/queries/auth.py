@@ -4,7 +4,7 @@ from datetime import datetime
 from sqlalchemy import delete, func, select, tuple_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import contains_eager
 
 from rutina.features.auth.models import Account, AuthSession, LoginAttemptCounter
 from rutina.features.auth.types import AttemptKey
@@ -22,12 +22,18 @@ async def lock_account(session: AsyncSession, account_id: int) -> Account | None
     return result.one_or_none()
 
 
-async def find_session(session: AsyncSession, token_hash: bytes) -> AuthSession | None:
-    result = await session.scalars(
+async def find_session(
+    session: AsyncSession, token_hash: bytes, *, lock_access: bool = False
+) -> AuthSession | None:
+    query = (
         select(AuthSession)
+        .join(AuthSession.account)
         .where(AuthSession.token_hash == token_hash)
-        .options(joinedload(AuthSession.account))
+        .options(contains_eager(AuthSession.account))
     )
+    if lock_access:
+        query = query.with_for_update(read=True, of=(AuthSession, Account))
+    result = await session.scalars(query)
     return result.one_or_none()
 
 

@@ -1,20 +1,15 @@
 import logging
-from argparse import Namespace
 from asyncio import gather, run
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import inspect, select, text, update
-from sqlalchemy.engine import Connection
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from rutina.config import Environment, Settings
+from rutina.config import Settings
 from rutina.db.session import build_engine
 from rutina.features.auth import service
 from rutina.features.auth.attempts import admit_login_attempt, clean_login_counters
@@ -31,7 +26,6 @@ from rutina.main import create_app
 
 pytestmark = pytest.mark.integration
 START = datetime(2026, 11, 28, 9, tzinfo=UTC)
-AUTH_TABLES = {"accounts", "homes", "sessions", "login_attempt_counters"}
 
 
 @dataclass
@@ -40,37 +34,6 @@ class Clock:
 
     def __call__(self) -> datetime:
         return self.now
-
-
-@pytest.fixture(scope="module")
-def database() -> Settings:
-    settings = Settings(_env_file=None)
-    assert settings.environment == Environment.TEST
-
-    def list_tables(connection: Connection) -> set[str]:
-        return set(inspect(connection).get_table_names())
-
-    async def tables() -> set[str]:
-        engine = build_engine(settings)
-        try:
-            async with engine.connect() as connection:
-                return await connection.run_sync(list_tables)
-        finally:
-            await engine.dispose()
-
-    assert run(tables()) == set()
-    with TestClient(create_app(settings)) as client:
-        assert client.get("/health").status_code == 204
-
-    config = Config(
-        Path(__file__).resolve().parents[2] / "alembic.ini",
-        cmd_opts=Namespace(x=["environment=test"]),
-    )
-    command.upgrade(config, "head")
-    assert run(tables()) == AUTH_TABLES | {"alembic_version"}
-    command.upgrade(config, "head")
-    command.check(config)
-    return settings
 
 
 def test_first_migration_and_demo_data(database: Settings) -> None:
