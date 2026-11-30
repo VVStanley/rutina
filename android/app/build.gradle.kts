@@ -97,4 +97,5 @@ dependencies {
     implementation(libs.lifecycle.viewmodel.ktx)
     testImplementation(libs.coroutines.test)
     testImplementation(libs.junit)
+    testImplementation(libs.jvm.json) // Реализация org.json для JVM-тестов HTTP-клиента.
 }

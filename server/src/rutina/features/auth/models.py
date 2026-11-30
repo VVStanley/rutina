@@ -49,6 +49,7 @@ class Account(Base):
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_accounts"),
         UniqueConstraint("normalized_email", name="uq_accounts_normalized_email"),
+        UniqueConstraint("home_id", "id", name="uq_accounts_home_id_id"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)

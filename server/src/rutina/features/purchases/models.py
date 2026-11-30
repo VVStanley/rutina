@@ -96,6 +96,11 @@ class PurchaseSubmission(Base):
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_purchase_submissions"),
         ForeignKeyConstraint(
+            ("home_id", "account_id"),
+            ("accounts.home_id", "accounts.id"),
+            name="fk_purchase_submissions_home_account",
+        ),
+        ForeignKeyConstraint(
             ("home_id", "purchase_id"),
             ("purchases.home_id", "purchases.id"),
             name="fk_purchase_submissions_home_purchase",
@@ -109,12 +114,8 @@ class PurchaseSubmission(Base):
     )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
-    home_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("homes.id", name="fk_purchase_submissions_home_id")
-    )
-    account_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("accounts.id", name="fk_purchase_submissions_account_id")
-    )
+    home_id: Mapped[int] = mapped_column(BigInteger)
+    account_id: Mapped[int] = mapped_column(BigInteger)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     purchase_id: Mapped[int | None] = mapped_column(BigInteger)
     fingerprint: Mapped[bytes | None] = mapped_column(LargeBinary)

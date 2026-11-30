@@ -1,0 +1,250 @@
+package app.rutina.feature.purchases.data
+
+import app.rutina.core.network.ApiClient
+import app.rutina.core.network.ErrorCode
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import java.io.DataInputStream
+import java.io.InputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.time.LocalDate
+import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
+
+class PurchaseApiTest {
+    @Test
+    fun readsPurchaseListFormAndServerSubmissionId() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val client = server.client()
+                server.reply(200, """{"purchases":[$PURCHASE_JSON]}""")
+                assertEquals(PurchaseResult.Success(listOf(PURCHASE)), client.list())
+                assertEquals("GET /purchases", server.request().operation)
+
+                server.reply(
+                    200,
+                    """{"accounting_starts_on":"2026-11-01","today":"$DATE",
+                       "categories":[{"id":7,"name":"Хозтовары"}],"recipients":[]}""",
+                )
+                val options = PurchaseOptions(LocalDate.of(2026, 11, 1), DATE, listOf(CATEGORY), emptyList())
+                assertEquals(PurchaseResult.Success(options), client.form())
+                assertEquals("GET /purchases/form", server.request().operation)
+
+                server.reply(201, """{"submission_id":"$SUBMISSION_ID"}""")
+                assertEquals(PurchaseResult.Success(SUBMISSION_ID), client.issueSubmission())
+                assertEquals("POST /purchases/submissions", server.request().operation)
+            }
+        }
+
+    @Test
+    fun sendsPurchaseFieldsAndReadsNullableResponseFields() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val client = server.client()
+                server.reply(200, PURCHASE_JSON)
+                assertEquals(PurchaseResult.Success(PURCHASE), client.create(SUBMISSION_ID, DRAFT))
+
+                val request = server.request()
+                assertEquals("POST /purchases", request.operation)
+                assertEquals("Bearer $TOKEN", request.authorization)
+                assertEquals("application/json", request.contentType)
+                val body = JSONObject(request.body)
+                assertEquals(SUBMISSION_ID.toString(), body.get("submission_id"))
+                assertEquals(DRAFT.name, body.get("name"))
+                assertEquals(DRAFT.amountKopecks, (body.get("amount_kopecks") as Number).toLong())
+                assertEquals(DATE.toString(), body.get("purchased_on"))
+                assertEquals(CATEGORY.id, (body.get("category_id") as Number).toLong())
+                assertEquals(JSONObject.NULL, body.get("recipient_id"))
+                assertEquals(DRAFT.comment, body.get("comment"))
+
+                val recipient = PurchaseOption(9, "Марина")
+                val response = JSONObject(PURCHASE_JSON).put("recipient", JSONObject().put("id", 9).put("name", "Марина"))
+                server.reply(200, response.toString())
+                assertEquals(
+                    PurchaseResult.Success(PURCHASE.copy(recipient = recipient)),
+                    client.create(SUBMISSION_ID, DRAFT.copy(recipientId = 9)),
+                )
+                assertEquals(9, JSONObject(server.request().body).get("recipient_id"))
+            }
+        }
+
+    @Test
+    fun failedConnectionBeforeSendingIsUnavailable() =
+        runBlocking {
+            val port =
+                ServerSocket().use { socket ->
+                    socket.bind(InetSocketAddress("127.0.0.1", 0))
+                    socket.localPort
+                }
+            assertEquals(PurchaseResult.Unavailable, purchaseClient(port).create(SUBMISSION_ID, DRAFT))
+        }
+
+    @Test
+    fun lostResponseAfterReceivingPostBodyIsUnknown() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                server.dropResponse()
+                assertEquals(PurchaseResult.Unknown, server.client().create(SUBMISSION_ID, DRAFT))
+                val request = server.request()
+                assertEquals("POST /purchases", request.operation)
+                assertEquals(SUBMISSION_ID.toString(), JSONObject(request.body).get("submission_id"))
+            }
+        }
+
+    @Test
+    fun untrustworthySaveResponsesLeaveTheResultUnknown() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val client = server.client()
+                val missingField = JSONObject(PURCHASE_JSON).apply { remove("recipient") }
+                val invalidAmount = JSONObject(PURCHASE_JSON).put("amount_kopecks", "12540")
+                for ((status, body) in listOf(
+                    200 to "{",
+                    200 to missingField.toString(),
+                    200 to invalidAmount.toString(),
+                    500 to """{"code":"internal_error"}""",
+                    503 to """{"code":"database_unavailable"}""",
+                )) {
+                    server.reply(status, body)
+                    assertEquals("HTTP $status $body", PurchaseResult.Unknown, client.create(SUBMISSION_ID, DRAFT))
+                }
+            }
+        }
+
+    @Test
+    fun onlyRecognizedStatusAndErrorPairsRejectTheSave() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val client = server.client()
+                for ((status, error) in listOf(
+                    403 to ErrorCode.AUTH_INACTIVE_ACCOUNT,
+                    403 to ErrorCode.PURCHASE_HOME_NOT_CONFIGURED,
+                    409 to ErrorCode.PURCHASE_CATEGORY_UNAVAILABLE,
+                    409 to ErrorCode.PURCHASE_RECIPIENT_UNAVAILABLE,
+                    409 to ErrorCode.PURCHASE_RESULT_UNAVAILABLE,
+                    422 to ErrorCode.INVALID_REQUEST,
+                    422 to ErrorCode.PURCHASE_DATE_OUT_OF_RANGE,
+                )) {
+                    server.reply(status, """{"code":"${error.wireName}"}""")
+                    assertEquals(PurchaseResult.Rejected(error), client.create(SUBMISSION_ID, DRAFT))
+                }
+
+                server.reply(409, """{"code":"unknown_code"}""")
+                assertEquals(PurchaseResult.Unknown, client.create(SUBMISSION_ID, DRAFT))
+                server.reply(403, """{"code":"purchase_category_unavailable"}""")
+                assertEquals(PurchaseResult.Unknown, client.create(SUBMISSION_ID, DRAFT))
+            }
+        }
+
+    @Test
+    fun invalidatesTokenOnlyForConfirmedInvalidSession() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val invalidatedTokens = mutableListOf<String>()
+                val client = server.client { invalidatedTokens.add(it) }
+                // On OpenJDK, a streamed POST loses the 401 response body in HttpURLConnection.
+                server.reply(401, """{"code":"unknown_code"}""")
+                assertEquals(PurchaseResult.Unknown, client.list())
+                server.reply(403, """{"code":"auth_invalid_session"}""")
+                assertEquals(PurchaseResult.Unknown, client.list())
+                assertEquals(emptyList<String>(), invalidatedTokens)
+
+                server.reply(401, """{"code":"auth_invalid_session"}""")
+                assertEquals(PurchaseResult.Rejected(ErrorCode.AUTH_INVALID_SESSION), client.list())
+                assertEquals(listOf(TOKEN), invalidatedTokens)
+            }
+        }
+}
+
+private class PurchaseServer : AutoCloseable {
+    private val listener = ServerSocket().apply { bind(InetSocketAddress("127.0.0.1", 0)) }
+    private val executor = Executors.newSingleThreadExecutor()
+    private val requests = ArrayDeque<Future<RecordedRequest>>()
+
+    fun client(invalidateToken: suspend (String) -> Unit = {}): PurchaseApi = purchaseClient(listener.localPort, invalidateToken)
+
+    fun request(): RecordedRequest = requests.removeFirst().get(5, TimeUnit.SECONDS)
+
+    fun reply(
+        status: Int?,
+        body: String,
+    ) {
+        requests.addLast(
+            executor.submit<RecordedRequest> {
+                listener.accept().use { socket ->
+                    socket.soTimeout = 5000
+                    val input = DataInputStream(socket.getInputStream().buffered())
+                    val operation = input.readHttpLine().substringBeforeLast(' ')
+                    val headers =
+                        generateSequence(input::readHttpLine).takeWhile(String::isNotEmpty).associate { line ->
+                            line.substringBefore(':').lowercase() to line.substringAfter(':').trim()
+                        }
+                    val payload = ByteArray(headers["content-length"]?.toInt() ?: 0)
+                    input.readFully(payload)
+                    if (status != null) {
+                        val bytes = body.toByteArray()
+                        val responseHeaders =
+                            buildString {
+                                append("HTTP/1.1 $status Fixture\r\n")
+                                append("Content-Type: application/json; charset=utf-8\r\n")
+                                append("Content-Length: ${bytes.size}\r\n")
+                                if (status == 401) append("WWW-Authenticate: Bearer\r\n")
+                                append("Connection: close\r\n\r\n")
+                            }
+                        socket.getOutputStream().apply {
+                            write(responseHeaders.toByteArray())
+                            write(bytes)
+                            flush()
+                        }
+                    }
+                    RecordedRequest(operation, headers["authorization"], headers["content-type"], payload.decodeToString())
+                }
+            },
+        )
+    }
+
+    fun dropResponse() = reply(null, "")
+
+    override fun close() {
+        listener.close()
+        executor.shutdownNow()
+        while (requests.isNotEmpty()) request()
+    }
+}
+
+private fun InputStream.readHttpLine(): String =
+    buildString {
+        var next = read()
+        while (next != '\n'.code) {
+            check(next != -1) { "Incomplete HTTP headers in test request" }
+            if (next != '\r'.code) append(next.toChar())
+            next = read()
+        }
+    }
+
+private data class RecordedRequest(
+    val operation: String,
+    val authorization: String?,
+    val contentType: String?,
+    val body: String,
+)
+
+private fun purchaseClient(
+    port: Int,
+    invalidateToken: suspend (String) -> Unit = {},
+): PurchaseApi = PurchaseApi(ApiClient("http://127.0.0.1:$port"), { TOKEN }, invalidateToken)
+
+private const val TOKEN = "demo-test-token"
+private val SUBMISSION_ID = UUID.fromString("1186bde0-5fb2-4a84-855b-253683d9b17f")
+private val DATE = LocalDate.of(2026, 11, 30)
+private val CATEGORY = PurchaseOption(7, "Хозтовары")
+private val DRAFT = NewPurchase("Покупка", 12_540, DATE, CATEGORY.id, null, "Для дома")
+private val PURCHASE = Purchase(18, DRAFT.name, DRAFT.amountKopecks, DATE, CATEGORY, null, null)
+private val PURCHASE_JSON =
+    """{"id":18,"name":"Покупка","status":"purchased","amount_kopecks":12540,"purchased_on":"$DATE",
+       "category":{"id":7,"name":"Хозтовары"},"recipient":null,"comment":null}"""

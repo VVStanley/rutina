@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -21,7 +21,7 @@ from rutina.features.auth.demo_data import (
 )
 from rutina.features.auth.models import Account, Home, LoginAttemptCounter
 from rutina.features.purchases.demo_data import DEMO_ACCOUNTING_START, seed_demo_purchases
-from rutina.features.purchases.models import Category, FamilyCard, Purchase
+from rutina.features.purchases.models import Category, FamilyCard, Purchase, PurchaseSubmission
 from rutina.features.purchases.schemas import (
     CreatePurchaseRequest,
     PurchaseFormResponse,
@@ -341,3 +341,45 @@ def test_database_links_money_and_revoked_confirmation(
     admin = api.login(DEMO_ADMIN)
     assert [item.id for item in api.items(admin) if item.name == request.name] == [saved.id]
     assert len(api.form(admin).categories) == len(api.form(admin).recipients) == 1
+
+
+def test_database_rejects_submission_account_from_another_home(
+    purchase_api: PurchaseTestApi,
+    database: Settings,
+) -> None:
+    async def check() -> None:
+        engine = build_engine(database)
+        try:
+            async with engine.connect() as connection:
+                home_id = (
+                    await connection.execute(
+                        select(Account.home_id).where(Account.normalized_email == DEMO_MEMBER.email)
+                    )
+                ).scalar_one()
+                other_account_id = (
+                    await connection.execute(
+                        select(Account.id).where(
+                            Account.normalized_email == DEMO_OTHER_ADMIN.email,
+                            Account.home_id != home_id,
+                        )
+                    )
+                ).scalar_one()
+                with pytest.raises(IntegrityError) as failure:
+                    await connection.execute(
+                        insert(PurchaseSubmission).values(
+                            id=uuid4(),
+                            home_id=home_id,
+                            account_id=other_account_id,
+                            expires_at=purchase_api.clock.now + timedelta(hours=1),
+                        )
+                    )
+                error = failure.value.orig
+                assert getattr(error, "sqlstate", None) == "23503"
+                assert (
+                    getattr(getattr(error, "diag", None), "constraint_name", None)
+                    == "fk_purchase_submissions_home_account"
+                )
+        finally:
+            await engine.dispose()
+
+    run(check())
