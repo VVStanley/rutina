@@ -8,15 +8,18 @@ import java.net.URI
 private const val CONNECTION_TIMEOUT_MILLIS = 5000
 private const val READ_TIMEOUT_MILLIS = 5000
 
-class ApiClient(
+class ApiClient internal constructor(
     private val baseUrl: String,
+    private val openConnection: (URI) -> HttpURLConnection,
 ) {
+    constructor(baseUrl: String) : this(baseUrl, { it.toURL().openConnection() as HttpURLConnection })
+
     suspend fun <Result> request(
         path: String,
         call: (HttpURLConnection) -> Result,
     ): Result =
         withContext(Dispatchers.IO) {
-            val connection = URI("$baseUrl$path").toURL().openConnection() as HttpURLConnection
+            val connection = openConnection(URI("$baseUrl$path"))
             try {
                 connection.connectTimeout = CONNECTION_TIMEOUT_MILLIS
                 connection.readTimeout = READ_TIMEOUT_MILLIS

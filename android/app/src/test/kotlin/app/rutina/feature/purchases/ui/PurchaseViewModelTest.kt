@@ -3,6 +3,7 @@ package app.rutina.feature.purchases.ui
 import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.AuthOutcome
 import app.rutina.feature.auth.data.LocalSession
+import app.rutina.feature.auth.data.SessionAccess
 import app.rutina.feature.purchases.data.NewPurchase
 import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.purchases.data.PurchaseCache
@@ -16,6 +17,7 @@ import app.rutina.feature.purchases.data.PurchaseSnapshot
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -36,14 +38,15 @@ import java.util.UUID
 class PurchaseViewModelTest {
     private val dispatcher = StandardTestDispatcher()
     private val remote = FakeRemote()
-    private val authFailures = mutableListOf<AuthOutcome>()
+    private val sessionAccess = MutableStateFlow(SessionAccess())
     private val cache = FakeCache()
     private var session = LocalSession(accountId = 7, token = "demo", homeId = 2)
-    private val viewModel = newViewModel()
+    private lateinit var viewModel: PurchaseViewModel
 
     @Before
     fun setUp() {
         Dispatchers.setMain(dispatcher)
+        viewModel = newViewModel()
     }
 
     @After
@@ -191,10 +194,12 @@ class PurchaseViewModelTest {
             assertEquals("Note", form.draft.comment)
             assertEquals(remote.options, form.options)
 
-            remote.listResult = { PurchaseResult.Rejected(ErrorCode.AUTH_INACTIVE_ACCOUNT) }
+            remote.listResult = {
+                sessionAccess.value = SessionAccess(rejection = AuthOutcome.INACTIVE_ACCOUNT)
+                PurchaseResult.Rejected(ErrorCode.AUTH_INACTIVE_ACCOUNT)
+            }
             viewModel.refresh()
             runCurrent()
-            assertEquals(listOf(AuthOutcome.INACTIVE_ACCOUNT), authFailures)
             assertEquals(PurchaseState(), viewModel.state.value)
         }
 
@@ -366,7 +371,7 @@ class PurchaseViewModelTest {
         }
 
     @Test
-    fun delayedListAfterRejectedSessionCannotRestoreAccess() =
+    fun delayedListAfterRejectedSessionCannotRestoreAccessAfterNewLogin() =
         runTest(dispatcher) {
             val response = CompletableDeferred<PurchaseResult<List<Purchase>>>()
             remote.listResult = { response.await() }
@@ -375,13 +380,17 @@ class PurchaseViewModelTest {
 
             remote.formResult = {
                 session = LocalSession(accountId = 7)
+                sessionAccess.value = SessionAccess(rejection = AuthOutcome.INVALID_SESSION)
                 PurchaseResult.Rejected(ErrorCode.AUTH_INVALID_SESSION)
             }
             viewModel.openForm()
             runCurrent()
+            assertEquals(PurchaseState(), viewModel.state.value)
+
+            session = LocalSession(accountId = 7, token = "new-demo", homeId = 2)
+            sessionAccess.value = SessionAccess()
             response.complete(PurchaseResult.Success(listOf(ITEM)))
             runCurrent()
-            assertEquals(listOf(AuthOutcome.INVALID_SESSION), authFailures)
             assertEquals(PurchaseState(), viewModel.state.value)
             assertNull(cache.snapshot.refreshedAt)
             assertFalse(session.offlineAllowed)
@@ -404,7 +413,7 @@ class PurchaseViewModelTest {
                 logError = { error(it) },
                 now = { STAMP },
             ),
-            { authFailures.add(it) },
+            sessionAccess,
         )
 
     private fun currentForm(): PurchasePage.Form = viewModel.state.value.page as PurchasePage.Form

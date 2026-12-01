@@ -31,15 +31,15 @@ internal data class SessionResponse(
 
 internal enum class AuthApiError(
     val status: Int,
-    val wireCode: String,
+    val code: ErrorCode,
 ) {
-    INVALID_CREDENTIALS(HttpURLConnection.HTTP_UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS.wireName),
-    INVALID_SESSION(HttpURLConnection.HTTP_UNAUTHORIZED, ErrorCode.AUTH_INVALID_SESSION.wireName),
-    INACTIVE_ACCOUNT(HttpURLConnection.HTTP_FORBIDDEN, ErrorCode.AUTH_INACTIVE_ACCOUNT.wireName),
-    INVALID_REQUEST(HTTP_UNPROCESSABLE_CONTENT, ErrorCode.INVALID_REQUEST.wireName),
-    RATE_LIMITED(HTTP_TOO_MANY_REQUESTS, ErrorCode.AUTH_RATE_LIMITED.wireName),
-    INTERNAL_ERROR(HttpURLConnection.HTTP_INTERNAL_ERROR, ErrorCode.INTERNAL_ERROR.wireName),
-    DATABASE_UNAVAILABLE(HttpURLConnection.HTTP_UNAVAILABLE, ErrorCode.DATABASE_UNAVAILABLE.wireName),
+    INVALID_CREDENTIALS(HttpURLConnection.HTTP_UNAUTHORIZED, ErrorCode.AUTH_INVALID_CREDENTIALS),
+    INVALID_SESSION(HttpURLConnection.HTTP_UNAUTHORIZED, ErrorCode.AUTH_INVALID_SESSION),
+    INACTIVE_ACCOUNT(HttpURLConnection.HTTP_FORBIDDEN, ErrorCode.AUTH_INACTIVE_ACCOUNT),
+    INVALID_REQUEST(HTTP_UNPROCESSABLE_CONTENT, ErrorCode.INVALID_REQUEST),
+    RATE_LIMITED(HTTP_TOO_MANY_REQUESTS, ErrorCode.AUTH_RATE_LIMITED),
+    INTERNAL_ERROR(HttpURLConnection.HTTP_INTERNAL_ERROR, ErrorCode.INTERNAL_ERROR),
+    DATABASE_UNAVAILABLE(HttpURLConnection.HTTP_UNAVAILABLE, ErrorCode.DATABASE_UNAVAILABLE),
 }
 
 internal sealed interface AuthApiResult<out Data> {
@@ -77,8 +77,16 @@ internal class AuthApiClient(
             connection.outputStream.use { it.write(body) }
         }
 
-    suspend fun session(token: String): AuthApiResult<SessionResponse> =
-        request("/auth/session", ::parseSessionResponse, allowServerFailure = true) { connection ->
+    suspend fun session(
+        token: String,
+        onRejected: (String, ErrorCode) -> Unit,
+    ): AuthApiResult<SessionResponse> =
+        request(
+            "/auth/session",
+            ::parseSessionResponse,
+            allowServerFailure = true,
+            onRejected = { onRejected(token, it.code) },
+        ) { connection ->
             connection.setRequestProperty("Authorization", "Bearer $token")
         }
 
@@ -86,6 +94,7 @@ internal class AuthApiClient(
         path: String,
         parse: (JSONObject) -> Data?,
         allowServerFailure: Boolean = false,
+        onRejected: (AuthApiError) -> Unit = {},
         configure: (HttpURLConnection) -> Unit,
     ): AuthApiResult<Data> =
         try {
@@ -106,7 +115,9 @@ internal class AuthApiClient(
                     if (data == null) AuthApiResult.UnexpectedResponse else AuthApiResult.Success(data)
                 } else {
                     val code = readJson(connection.errorStream)?.opt("code") as? String
-                    classifyAuthError(status, code)
+                    classifyAuthError(status, code).also { result ->
+                        if (result is AuthApiResult.Rejected) onRejected(result.error)
+                    }
                 }
             }
         } catch (_: IOException) {
@@ -118,7 +129,7 @@ internal fun classifyAuthError(
     status: Int,
     wireCode: String?,
 ): AuthApiResult<Nothing> {
-    val error = AuthApiError.entries.find { it.status == status && it.wireCode == wireCode }
+    val error = AuthApiError.entries.find { it.status == status && it.code.wireName == wireCode }
     return if (error == null) AuthApiResult.UnexpectedResponse else AuthApiResult.Rejected(error)
 }
 

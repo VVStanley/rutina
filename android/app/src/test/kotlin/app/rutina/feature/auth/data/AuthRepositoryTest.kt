@@ -1,9 +1,11 @@
 package app.rutina.feature.auth.data
 
+import app.rutina.core.network.ErrorCode
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -25,6 +27,41 @@ class AuthRepositoryTest {
 
     private var key: SecretKey? = null
     private val file: Path get() = temporaryFolder.root.toPath().resolve("rutina-session")
+
+    @Test
+    fun lateRejectionForPreviousTokenLeavesTheNewSessionActive() =
+        runTest {
+            val store = createStore()
+            assertTrue(store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN)))
+            val repository = repository(store, login = success(NEW_TOKEN))
+            repository.rejectSession(FIRST_TOKEN, ErrorCode.AUTH_INVALID_SESSION)
+            assertEquals(AuthOutcome.INVALID_SESSION, repository.sessionAccess.value.rejection)
+            assertEquals(AuthOutcome.SIGNED_IN, repository.signIn(EMAIL, PASSWORD))
+            val access = repository.sessionAccess.value
+
+            repository.rejectSession(FIRST_TOKEN, ErrorCode.AUTH_INACTIVE_ACCOUNT)
+
+            assertSame(access, repository.sessionAccess.value)
+            assertEquals(LocalSession(ACCOUNT_ID, NEW_TOKEN), store.read())
+        }
+
+    @Test
+    fun confirmedRejectionPersistsWhenTheCurrentTokenCannotBeReadAgain() {
+        val store = createStore()
+        assertTrue(store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN)))
+        assertTrue(store.confirmHome(FIRST_TOKEN, ACCOUNT_ID, HOME_ID))
+        assertTrue(store.setOfflineAccess(store.read(), true))
+        val repository = repository(store)
+        val previousKey = key
+
+        key = null
+        assertEquals(LocalSession(accountId = ACCOUNT_ID), store.read())
+        repository.rejectSession(FIRST_TOKEN, ErrorCode.AUTH_INVALID_SESSION)
+        key = previousKey
+
+        assertEquals(AuthOutcome.INVALID_SESSION, repository.sessionAccess.value.rejection)
+        assertEquals(LocalSession(accountId = ACCOUNT_ID), createStore().read())
+    }
 
     @Test
     fun firstLoginPersistsBindingAndSameAccountReplacesToken() =
@@ -235,7 +272,15 @@ class AuthRepositoryTest {
         login: AuthApiResult<LoginResponse> = AuthApiResult.UnexpectedResponse,
         check: suspend (String) -> AuthApiResult<SessionResponse> = { error("unexpected session check") },
         logError: (String) -> Unit = { error(it) },
-    ): AuthRepository = AuthRepository({ _, _ -> login }, check, store, logError)
+    ): AuthRepository =
+        AuthRepository(
+            { _, _ -> login },
+            { token, onRejected ->
+                check(token).also { if (it is AuthApiResult.Rejected) onRejected(token, it.error.code) }
+            },
+            store,
+            logError,
+        )
 
     private fun success(
         token: String,

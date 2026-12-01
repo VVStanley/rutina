@@ -142,23 +142,23 @@ class PurchaseApiTest {
         }
 
     @Test
-    fun invalidatesTokenForConfirmedSessionOrMembershipRejection() =
+    fun reportsConfirmedSessionOrMembershipRejection() =
         runBlocking {
             PurchaseServer().use { server ->
-                val invalidatedTokens = mutableListOf<String>()
-                val client = server.client { invalidatedTokens.add(it) }
+                val rejections = mutableListOf<Pair<String, ErrorCode>>()
+                val client = server.client { token, code -> rejections.add(token to code) }
                 // On OpenJDK, a streamed POST loses the 401 response body in HttpURLConnection.
                 server.reply(401, """{"code":"unknown_code"}""")
                 assertEquals(PurchaseResult.Unknown, client.list())
                 server.reply(403, """{"code":"auth_invalid_session"}""")
                 assertEquals(PurchaseResult.Unknown, client.list())
-                assertEquals(emptyList<String>(), invalidatedTokens)
+                assertEquals(emptyList<Pair<String, ErrorCode>>(), rejections)
 
                 server.reply(401, """{"code":"auth_invalid_session"}""")
                 assertEquals(PurchaseResult.Rejected(ErrorCode.AUTH_INVALID_SESSION), client.list())
                 server.reply(403, """{"code":"auth_inactive_account"}""")
                 assertEquals(PurchaseResult.Rejected(ErrorCode.AUTH_INACTIVE_ACCOUNT), client.list())
-                assertEquals(listOf(TOKEN, TOKEN), invalidatedTokens)
+                assertEquals(listOf(TOKEN to ErrorCode.AUTH_INVALID_SESSION, TOKEN to ErrorCode.AUTH_INACTIVE_ACCOUNT), rejections)
             }
         }
 }
@@ -168,7 +168,7 @@ private class PurchaseServer : AutoCloseable {
     private val executor = Executors.newSingleThreadExecutor()
     private val requests = ArrayDeque<Future<RecordedRequest>>()
 
-    fun client(invalidateToken: suspend (String) -> Unit = {}): PurchaseApi = purchaseClient(listener.localPort, invalidateToken)
+    fun client(onRejected: (String, ErrorCode) -> Unit = { _, _ -> }): PurchaseApi = purchaseClient(listener.localPort, onRejected)
 
     fun request(): RecordedRequest = requests.removeFirst().get(5, TimeUnit.SECONDS)
 
@@ -238,8 +238,8 @@ private data class RecordedRequest(
 
 private fun purchaseClient(
     port: Int,
-    invalidateToken: suspend (String) -> Unit = {},
-): PurchaseApi = PurchaseApi(ApiClient("http://127.0.0.1:$port"), { TOKEN }, invalidateToken)
+    onRejected: (String, ErrorCode) -> Unit = { _, _ -> },
+): PurchaseApi = PurchaseApi(ApiClient("http://127.0.0.1:$port"), { TOKEN }, onRejected)
 
 private const val TOKEN = "demo-test-token"
 private val SUBMISSION_ID = UUID.fromString("1186bde0-5fb2-4a84-855b-253683d9b17f")

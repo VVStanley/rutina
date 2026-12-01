@@ -1,0 +1,227 @@
+package app.rutina.app
+
+import app.rutina.core.network.ApiClient
+import app.rutina.core.network.ErrorCode
+import app.rutina.feature.auth.data.AuthApiClient
+import app.rutina.feature.auth.data.AuthApiResult
+import app.rutina.feature.auth.data.AuthOutcome
+import app.rutina.feature.auth.data.AuthRepository
+import app.rutina.feature.auth.data.LocalSession
+import app.rutina.feature.auth.data.LoginResponse
+import app.rutina.feature.auth.data.SessionStore
+import app.rutina.feature.auth.data.replaceSessionFile
+import app.rutina.feature.auth.ui.AuthState
+import app.rutina.feature.auth.ui.AuthViewModel
+import app.rutina.feature.purchases.data.Purchase
+import app.rutina.feature.purchases.data.PurchaseApi
+import app.rutina.feature.purchases.data.PurchaseCache
+import app.rutina.feature.purchases.data.PurchaseOption
+import app.rutina.feature.purchases.data.PurchaseOwner
+import app.rutina.feature.purchases.data.PurchaseRemote
+import app.rutina.feature.purchases.data.PurchaseRepository
+import app.rutina.feature.purchases.data.PurchaseResult
+import app.rutina.feature.purchases.data.PurchaseSnapshot
+import app.rutina.feature.purchases.ui.PurchaseState
+import app.rutina.feature.purchases.ui.PurchaseViewModel
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.net.HttpURLConnection
+import java.time.Instant
+import java.time.LocalDate
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import javax.crypto.spec.SecretKeySpec
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SessionRevocationTest {
+    @get:Rule
+    val folder = TemporaryFolder()
+
+    private val key = SecretKeySpec(ByteArray(32) { 5 }, "AES")
+    private val file get() = folder.root.toPath().resolve("session")
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(StandardTestDispatcher())
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    @Test
+    fun closingFormAfterRecognizingExpiredSessionStillRevokesAccess() =
+        runTest {
+            assertFormRevocation(ErrorCode.AUTH_INVALID_SESSION, AuthOutcome.INVALID_SESSION, pauseAfterWrite = false)
+        }
+
+    @Test
+    fun closingFormAfterWritingRevocationStillClosesFamilyScreens() =
+        runTest {
+            assertFormRevocation(ErrorCode.AUTH_INACTIVE_ACCOUNT, AuthOutcome.INACTIVE_ACCOUNT, pauseAfterWrite = true)
+        }
+
+    @Test
+    fun cancelingSessionCheckAfterParsingRejectionStillRevokesAccess() =
+        runTest {
+            val barrier = ResponseBarrier()
+            val store = sessionStore()
+            allowOfflineReading(store)
+            val api = client(ErrorCode.AUTH_INVALID_SESSION, onDisconnect = barrier::pause)
+            val auth = authRepository(store, AuthApiClient(api))
+            val check = launch { auth.checkSession() }
+
+            try {
+                barrier.reached.await()
+                check.cancel()
+            } finally {
+                barrier.release.countDown()
+            }
+            check.join()
+
+            assertEquals(AuthOutcome.INVALID_SESSION, auth.sessionAccess.value.rejection)
+            assertEquals(AuthOutcome.NO_SESSION, authRepository(sessionStore()).checkSession())
+        }
+
+    private suspend fun assertFormRevocation(
+        code: ErrorCode,
+        reason: AuthOutcome,
+        pauseAfterWrite: Boolean,
+    ) {
+        val barrier = ResponseBarrier()
+        var pauseWrite = false
+        val store = sessionStore { if (pauseWrite) barrier.pause() }
+        allowOfflineReading(store)
+        val auth = authRepository(store)
+        val authUi = AuthViewModel(auth::checkSession, auth::signIn, auth.sessionAccess)
+        authUi.state.first { it == AuthState.SignedIn }
+
+        val api =
+            PurchaseApi(client(code), auth::storedToken) { token, error ->
+                if (!pauseAfterWrite) barrier.pause()
+                auth.rejectSession(token, error)
+            }
+        val remote =
+            object : PurchaseRemote by api {
+                override suspend fun list(): PurchaseResult<List<Purchase>> = PurchaseResult.Unavailable
+            }
+        val cache = OfflineCache()
+        val purchases = PurchaseRepository(remote, cache, auth::purchaseSession, auth::setOfflineAccess, { error(it) })
+        val purchaseUi = PurchaseViewModel(purchases, auth.sessionAccess)
+        purchaseUi.refresh()
+        purchaseUi.state.first { it.refreshFailed }
+        assertEquals(SNAPSHOT.purchases, purchaseUi.state.value.purchases)
+
+        pauseWrite = pauseAfterWrite
+        try {
+            purchaseUi.openForm()
+            barrier.reached.await()
+            purchaseUi.closeForm()
+        } finally {
+            barrier.release.countDown()
+        }
+
+        authUi.state.first { it == AuthState.Form(message = reason) }
+        purchaseUi.state.first { it == PurchaseState() }
+        assertEquals(LocalSession(accountId = ACCOUNT_ID), sessionStore().read())
+        assertEquals(AuthOutcome.NO_SESSION, authRepository(sessionStore()).checkSession())
+        assertEquals(SNAPSHOT, cache.read(PurchaseOwner(ACCOUNT_ID, HOME_ID)))
+    }
+
+    private fun sessionStore(onWrite: () -> Unit = {}): SessionStore =
+        SessionStore(file, { key }, { key }, { error("Unexpected key removal") }) { path, write ->
+            replaceSessionFile(path, write)
+            onWrite()
+        }
+
+    private fun allowOfflineReading(store: SessionStore) {
+        assertTrue(store.save(LoginResponse(ACCOUNT_ID, TOKEN)))
+        assertTrue(store.confirmHome(TOKEN, ACCOUNT_ID, HOME_ID))
+        assertTrue(store.setOfflineAccess(store.read(), true))
+    }
+
+    private fun authRepository(
+        store: SessionStore,
+        api: AuthApiClient? = null,
+    ): AuthRepository =
+        AuthRepository(
+            { _, _ -> error("Unexpected login") },
+            if (api == null) {
+                { _, _ -> AuthApiResult.Unavailable }
+            } else {
+                api::session
+            },
+            store,
+            { error(it) },
+        )
+
+    private fun client(
+        code: ErrorCode,
+        onDisconnect: () -> Unit = {},
+    ): ApiClient =
+        ApiClient("http://session.test") { uri ->
+            object : HttpURLConnection(uri.toURL()) {
+                override fun connect() = Unit
+
+                override fun usingProxy(): Boolean = false
+
+                override fun disconnect() = onDisconnect()
+
+                override fun getResponseCode(): Int = if (code == ErrorCode.AUTH_INVALID_SESSION) HTTP_UNAUTHORIZED else HTTP_FORBIDDEN
+
+                override fun getContentType(): String = "application/json"
+
+                override fun getErrorStream() = """{"code":"${code.wireName}"}""".byteInputStream()
+            }
+        }
+
+    private class ResponseBarrier {
+        val reached = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+
+        fun pause() {
+            reached.complete(Unit)
+            check(release.await(10, TimeUnit.SECONDS)) { "Timed out waiting to finish the response" }
+        }
+    }
+
+    private class OfflineCache : PurchaseCache {
+        override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot = SNAPSHOT
+
+        override suspend fun replace(
+            owner: PurchaseOwner,
+            snapshot: PurchaseSnapshot,
+        ): Unit = error("Unexpected cache replacement")
+
+        override suspend fun save(
+            owner: PurchaseOwner,
+            purchase: Purchase,
+        ): Unit = error("Unexpected cache write")
+    }
+
+    private companion object {
+        const val ACCOUNT_ID = 7L
+        const val HOME_ID = 8L
+        val TOKEN = "A".repeat(43)
+        val SNAPSHOT =
+            PurchaseSnapshot(
+                listOf(Purchase(10, "Demo purchase", 1030, LocalDate.of(2026, 11, 29), PurchaseOption(1, "Demo category"), null, null)),
+                Instant.parse("2026-11-29T07:00:00Z"),
+            )
+    }
+}

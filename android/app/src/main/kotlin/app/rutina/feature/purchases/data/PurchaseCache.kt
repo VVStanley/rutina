@@ -1,13 +1,10 @@
 package app.rutina.feature.purchases.data
 
-import android.content.Context
 import androidx.room.ColumnInfo
 import androidx.room.Dao
-import androidx.room.Database
 import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.Query
-import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Upsert
 import androidx.room.withTransaction
@@ -91,23 +88,10 @@ internal interface PurchaseCacheQueries {
     suspend fun record(update: PurchaseCacheUpdate)
 }
 
-@Database(entities = [CachedPurchase::class, PurchaseCacheUpdate::class], version = 1, exportSchema = true)
-internal abstract class PurchaseDatabase : RoomDatabase() {
-    abstract fun purchases(): PurchaseCacheQueries
-
-    companion object {
-        fun open(
-            context: Context,
-            name: String = "rutina-purchases.db",
-        ): PurchaseDatabase = Room.databaseBuilder(context, PurchaseDatabase::class.java, name).build()
-    }
-}
-
 internal class RoomPurchaseCache(
-    private val database: PurchaseDatabase,
+    private val database: RoomDatabase,
+    private val queries: PurchaseCacheQueries,
 ) : PurchaseCache {
-    private val queries = database.purchases()
-
     override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot =
         database.withTransaction {
             val purchases = queries.list(owner.accountId, owner.homeId)

@@ -48,6 +48,7 @@ internal class SessionStore(
     private val writeFile: (Path, (FileOutputStream) -> Unit) -> Unit = ::replaceSessionFile,
 ) {
     private var rejectedToken: String? = null
+    private var currentLogin: LoginResponse? = null
 
     constructor(context: Context) : this(
         File(context.noBackupFilesDir, FILE_NAME).toPath(),
@@ -87,6 +88,7 @@ internal class SessionStore(
             if (token == null || token == rejectedToken) {
                 LocalSession(accountId = accountId)
             } else {
+                currentLogin = LoginResponse(accountId, token)
                 LocalSession(accountId, token, homeId, offlineAllowed)
             }
         }
@@ -99,16 +101,23 @@ internal class SessionStore(
 
         write(session.accountId, session.token)
         rejectedToken = null
+        currentLogin = session
         return true
     }
 
     @Synchronized
-    fun invalidate(expectedToken: String) {
-        val session = read()
-        val accountId = session.accountId ?: return
-        if (session.token == expectedToken) {
-            rejectedToken = expectedToken
-            persistDenial(expectedToken) { write(accountId, token = null) }
+    fun invalidate(
+        expectedToken: String,
+        onInvalidated: () -> Unit,
+    ) {
+        // Requests use a token read from this store. Revoke it even if the key cannot be read again.
+        val login = currentLogin?.takeIf { it.token == expectedToken } ?: return
+        rejectedToken = expectedToken
+        currentLogin = null
+        try {
+            persistDenial(expectedToken) { write(login.accountId, token = null) }
+        } finally {
+            onInvalidated()
         }
     }
 

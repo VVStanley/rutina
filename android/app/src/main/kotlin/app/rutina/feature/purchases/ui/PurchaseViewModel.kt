@@ -6,7 +6,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import app.rutina.core.network.ErrorCode
-import app.rutina.feature.auth.data.AuthOutcome
+import app.rutina.feature.auth.data.SessionAccess
 import app.rutina.feature.purchases.data.ConfirmedPurchase
 import app.rutina.feature.purchases.data.NewPurchase
 import app.rutina.feature.purchases.data.Purchase
@@ -14,6 +14,7 @@ import app.rutina.feature.purchases.data.PurchaseOptions
 import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.PurchaseResult
 import app.rutina.feature.purchases.data.orderedPurchases
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -92,7 +93,7 @@ internal data class PurchaseState(
 
 internal class PurchaseViewModel(
     private val repository: PurchaseRepository,
-    private val onSessionRejected: (AuthOutcome) -> Unit,
+    private val sessionAccess: StateFlow<SessionAccess>,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(PurchaseState())
     val state: StateFlow<PurchaseState> = mutableState.asStateFlow()
@@ -100,15 +101,21 @@ internal class PurchaseViewModel(
     private var listJob: Job? = null
     private var optionsJob: Job? = null
     private var saveJob: Job? = null
+    private var activeAccess = sessionAccess.value
+
+    init {
+        viewModelScope.launch { sessionAccess.collect { synchronizeSession() } }
+    }
 
     fun refresh() {
-        if (mutableState.value.refreshing) return
+        synchronizeSession()
+        if (!hasAccess() || mutableState.value.refreshing) return
         mutableState.update { it.copy(refreshing = true, refreshFailed = false) }
         listJob =
             viewModelScope.launch {
                 if (mutableState.value.refreshedAt == null) {
                     repository.cached()?.let { snapshot ->
-                        currentCoroutineContext().ensureActive()
+                        ensureActiveSession()
                         mutableState.update {
                             it.copy(purchases = orderedPurchases(it.purchases + snapshot.purchases), refreshedAt = snapshot.refreshedAt)
                         }
@@ -116,33 +123,33 @@ internal class PurchaseViewModel(
                 }
                 val result =
                     repository.refresh { snapshot ->
-                        mutableState.update {
-                            it.copy(
-                                purchases = snapshot.purchases,
-                                refreshedAt = snapshot.refreshedAt,
-                                homeNotConfigured = false,
-                                cacheWriteFailed = false,
-                            )
+                        if (hasAccess()) {
+                            mutableState.update {
+                                it.copy(
+                                    purchases = snapshot.purchases,
+                                    refreshedAt = snapshot.refreshedAt,
+                                    homeNotConfigured = false,
+                                    cacheWriteFailed = false,
+                                )
+                            }
                         }
                     }
-                currentCoroutineContext().ensureActive()
+                ensureActiveSession()
                 when (result) {
                     is PurchaseResult.Success -> {
                         mutableState.update { it.copy(refreshing = false) }
                     }
 
                     else -> {
-                        if (!rejectSession(result)) {
-                            val notConfigured = result == PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
-                            mutableState.update {
-                                it.copy(
-                                    purchases = if (notConfigured) emptyList() else it.purchases,
-                                    refreshedAt = if (notConfigured) null else it.refreshedAt,
-                                    refreshing = false,
-                                    refreshFailed = !notConfigured,
-                                    homeNotConfigured = notConfigured,
-                                )
-                            }
+                        val notConfigured = result == PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
+                        mutableState.update {
+                            it.copy(
+                                purchases = if (notConfigured) emptyList() else it.purchases,
+                                refreshedAt = if (notConfigured) null else it.refreshedAt,
+                                refreshing = false,
+                                refreshFailed = !notConfigured,
+                                homeNotConfigured = notConfigured,
+                            )
                         }
                     }
                 }
@@ -226,13 +233,14 @@ internal class PurchaseViewModel(
     }
 
     private fun loadOptions(openDatePicker: Boolean) {
+        if (!hasAccess()) return
         val current = form() ?: return
         if (current.loadingOptions || current.submitting || current.uncertain || current.datePickerOpen) return
         updateForm { it.copy(loadingOptions = true) }
         optionsJob =
             viewModelScope.launch {
                 val result = repository.form()
-                currentCoroutineContext().ensureActive()
+                ensureActiveSession()
                 when (result) {
                     is PurchaseResult.Success -> {
                         updateForm { form ->
@@ -267,15 +275,13 @@ internal class PurchaseViewModel(
                     }
 
                     else -> {
-                        if (!rejectSession(result)) {
-                            val message = result.optionsMessage()
-                            updateForm {
-                                it.copy(
-                                    loadingOptions = false,
-                                    options = it.options.takeIf { openDatePicker && message == PurchaseMessage.OPTIONS_FAILED },
-                                    message = message,
-                                )
-                            }
+                        val message = result.optionsMessage()
+                        updateForm {
+                            it.copy(
+                                loadingOptions = false,
+                                options = it.options.takeIf { openDatePicker && message == PurchaseMessage.OPTIONS_FAILED },
+                                message = message,
+                            )
                         }
                     }
                 }
@@ -283,6 +289,7 @@ internal class PurchaseViewModel(
     }
 
     fun save() {
+        if (!hasAccess()) return
         val current = form() ?: return
         val options = current.options ?: return
         if (current.submitting || current.loadingOptions || current.uncertain || current.datePickerOpen || current.recipientNeedsChoice) {
@@ -315,10 +322,10 @@ internal class PurchaseViewModel(
                 saveJob =
                     viewModelScope.launch {
                         val result = repository.issueSubmission()
-                        currentCoroutineContext().ensureActive()
+                        ensureActiveSession()
                         when (result) {
                             is PurchaseResult.Success -> submit(PendingPurchase(result.value, purchase), checking = false)
-                            else -> if (!rejectSession(result)) show(result.connectionMessage())
+                            else -> show(result.connectionMessage())
                         }
                     }
             }
@@ -326,6 +333,7 @@ internal class PurchaseViewModel(
     }
 
     fun checkResult() {
+        if (!hasAccess()) return
         val current = form() ?: return
         val pending = current.pending ?: return
         if (current.submitting) return
@@ -345,8 +353,7 @@ internal class PurchaseViewModel(
         checking: Boolean,
     ) {
         val result = repository.create(pending.id, pending.purchase)
-        currentCoroutineContext().ensureActive()
-        if (rejectSession(result)) return
+        ensureActiveSession()
         when (result) {
             is PurchaseResult.Success -> {
                 onSaved(result.value)
@@ -408,19 +415,21 @@ internal class PurchaseViewModel(
         updateForm { it.copy(submitting = false, message = message) }
     }
 
-    private fun rejectSession(result: PurchaseResult<*>): Boolean {
-        val reason =
-            when ((result as? PurchaseResult.Rejected)?.code) {
-                ErrorCode.AUTH_INVALID_SESSION -> AuthOutcome.INVALID_SESSION
-                ErrorCode.AUTH_INACTIVE_ACCOUNT -> AuthOutcome.INACTIVE_ACCOUNT
-                else -> return false
-            }
+    private fun synchronizeSession() {
+        val latest = sessionAccess.value
+        if (latest === activeAccess) return
+        activeAccess = latest
         listJob?.cancel()
         optionsJob?.cancel()
         saveJob?.cancel()
         mutableState.value = PurchaseState()
-        onSessionRejected(reason)
-        return true
+    }
+
+    private fun hasAccess(): Boolean = sessionAccess.value === activeAccess && activeAccess.rejection == null
+
+    private suspend fun ensureActiveSession() {
+        currentCoroutineContext().ensureActive()
+        if (!hasAccess()) throw CancellationException("Purchase session ended")
     }
 
     private fun form(): PurchasePage.Form? = mutableState.value.page as? PurchasePage.Form
@@ -435,8 +444,8 @@ internal class PurchaseViewModel(
     companion object {
         fun factory(
             repository: PurchaseRepository,
-            onSessionRejected: (AuthOutcome) -> Unit,
-        ): ViewModelProvider.Factory = viewModelFactory { initializer { PurchaseViewModel(repository, onSessionRejected) } }
+            sessionAccess: StateFlow<SessionAccess>,
+        ): ViewModelProvider.Factory = viewModelFactory { initializer { PurchaseViewModel(repository, sessionAccess) } }
     }
 }
 

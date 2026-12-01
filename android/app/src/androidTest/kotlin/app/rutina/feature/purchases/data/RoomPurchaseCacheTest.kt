@@ -3,6 +3,7 @@ package app.rutina.feature.purchases.data
 import android.database.sqlite.SQLiteException
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import app.rutina.app.RutinaDatabase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -19,13 +20,13 @@ import java.util.UUID
 class RoomPurchaseCacheTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val databaseName = "test-purchases-${UUID.randomUUID()}.db"
-    private lateinit var database: PurchaseDatabase
+    private lateinit var database: RutinaDatabase
     private lateinit var cache: RoomPurchaseCache
 
     @Before
     fun openDatabase() {
-        database = PurchaseDatabase.open(context, databaseName)
-        cache = RoomPurchaseCache(database)
+        database = RutinaDatabase.open(context, databaseName)
+        cache = RoomPurchaseCache(database, database.purchases())
     }
 
     @After

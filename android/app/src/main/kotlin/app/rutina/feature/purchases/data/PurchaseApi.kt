@@ -75,7 +75,7 @@ internal interface PurchaseRemote {
 internal class PurchaseApi(
     private val api: ApiClient,
     private val storedToken: suspend () -> String?,
-    private val invalidateToken: suspend (String) -> Unit,
+    private val onRejected: (String, ErrorCode) -> Unit,
 ) : PurchaseRemote {
     override suspend fun list(): PurchaseResult<List<Purchase>> =
         request("/purchases") { it.optJSONArray("purchases")?.readObjects(::parsePurchase) }
@@ -118,50 +118,44 @@ internal class PurchaseApi(
     ): PurchaseResult<T> {
         val token = storedToken() ?: return PurchaseResult.Unavailable
         var sendingBody = false
-        val result =
-            try {
-                api.request(path) { connection ->
-                    connection.setRequestProperty("Accept", JSON_TYPE)
-                    connection.setRequestProperty("Authorization", "Bearer $token")
-                    if (body != null) {
-                        val bytes = body.toString().toByteArray()
-                        connection.requestMethod = "POST"
-                        connection.doOutput = true
-                        connection.setRequestProperty("Content-Type", JSON_TYPE)
-                        connection.setFixedLengthStreamingMode(bytes.size)
-                        connection.connect()
-                        sendingBody = true
-                        connection.outputStream.use { it.write(bytes) }
-                    }
-                    val status = connection.responseCode
-                    if (!connection.contentType
-                            ?.substringBefore(';')
-                            ?.trim()
-                            .equals(JSON_TYPE, ignoreCase = true)
-                    ) {
-                        PurchaseResult.Unknown
-                    } else if (status == expectedStatus) {
-                        val value = readJson(connection.inputStream)?.let(parse)
-                        if (value == null) PurchaseResult.Unknown else PurchaseResult.Success(value)
+        return try {
+            api.request(path) { connection ->
+                connection.setRequestProperty("Accept", JSON_TYPE)
+                connection.setRequestProperty("Authorization", "Bearer $token")
+                if (body != null) {
+                    val bytes = body.toString().toByteArray()
+                    connection.requestMethod = "POST"
+                    connection.doOutput = true
+                    connection.setRequestProperty("Content-Type", JSON_TYPE)
+                    connection.setFixedLengthStreamingMode(bytes.size)
+                    connection.connect()
+                    sendingBody = true
+                    connection.outputStream.use { it.write(bytes) }
+                }
+                val status = connection.responseCode
+                if (!connection.contentType
+                        ?.substringBefore(';')
+                        ?.trim()
+                        .equals(JSON_TYPE, ignoreCase = true)
+                ) {
+                    PurchaseResult.Unknown
+                } else if (status == expectedStatus) {
+                    val value = readJson(connection.inputStream)?.let(parse)
+                    if (value == null) PurchaseResult.Unknown else PurchaseResult.Success(value)
+                } else {
+                    val code = readJson(connection.errorStream)?.opt("code")
+                    val error = ErrorCode.entries.find { it.wireName == code }
+                    if (error != null && status == purchaseStatus(error)) {
+                        onRejected(token, error)
+                        PurchaseResult.Rejected(error)
                     } else {
-                        val code = readJson(connection.errorStream)?.opt("code")
-                        val error = ErrorCode.entries.find { it.wireName == code }
-                        if (error != null && status == purchaseStatus(error)) {
-                            PurchaseResult.Rejected(error)
-                        } else {
-                            PurchaseResult.Unknown
-                        }
+                        PurchaseResult.Unknown
                     }
                 }
-            } catch (_: IOException) {
-                if (sendingBody) PurchaseResult.Unknown else PurchaseResult.Unavailable
             }
-        if (result is PurchaseResult.Rejected &&
-            (result.code == ErrorCode.AUTH_INVALID_SESSION || result.code == ErrorCode.AUTH_INACTIVE_ACCOUNT)
-        ) {
-            invalidateToken(token)
+        } catch (_: IOException) {
+            if (sendingBody) PurchaseResult.Unknown else PurchaseResult.Unavailable
         }
-        return result
     }
 }
 

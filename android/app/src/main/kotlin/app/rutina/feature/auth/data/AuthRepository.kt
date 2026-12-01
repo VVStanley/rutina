@@ -1,7 +1,11 @@
 package app.rutina.feature.auth.data
 
 import android.util.Log
+import app.rutina.core.network.ErrorCode
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.security.GeneralSecurityException
@@ -21,13 +25,21 @@ internal enum class AuthOutcome {
     UNEXPECTED_FAILURE,
 }
 
+// Each instance identifies the purchase operations allowed under one local session.
+internal class SessionAccess(
+    val rejection: AuthOutcome? = null,
+)
+
 internal class AuthRepository(
     private val requestLogin: suspend (String, String) -> AuthApiResult<LoginResponse>,
-    private val requestSession: suspend (String) -> AuthApiResult<SessionResponse>,
+    private val requestSession: suspend (String, (String, ErrorCode) -> Unit) -> AuthApiResult<SessionResponse>,
     private val store: SessionStore,
     private val logError: (String) -> Unit,
 ) {
     constructor(api: AuthApiClient, store: SessionStore) : this(api::login, api::session, store, { Log.e(LOG_TAG, it) })
+
+    private val mutableSessionAccess = MutableStateFlow(SessionAccess())
+    val sessionAccess: StateFlow<SessionAccess> = mutableSessionAccess.asStateFlow()
 
     suspend fun signIn(
         email: String,
@@ -36,7 +48,14 @@ internal class AuthRepository(
         withSessionStorage("sign_in", AuthOutcome.UNEXPECTED_FAILURE) {
             when (val response = requestLogin(email, password)) {
                 is AuthApiResult.Success -> {
-                    if (store.save(response.data)) AuthOutcome.SIGNED_IN else AuthOutcome.DIFFERENT_ACCOUNT
+                    synchronized(store) {
+                        if (store.save(response.data)) {
+                            mutableSessionAccess.value = SessionAccess()
+                            AuthOutcome.SIGNED_IN
+                        } else {
+                            AuthOutcome.DIFFERENT_ACCOUNT
+                        }
+                    }
                 }
 
                 is AuthApiResult.Rejected -> {
@@ -57,7 +76,7 @@ internal class AuthRepository(
         withSessionStorage("check_session", AuthOutcome.UNEXPECTED_FAILURE) {
             val session = store.read()
             val token = session.token ?: return@withSessionStorage AuthOutcome.NO_SESSION
-            when (val response = requestSession(token)) {
+            when (val response = requestSession(token, ::rejectSession)) {
                 is AuthApiResult.Success -> {
                     if (store.confirmHome(token, response.data.accountId, response.data.homeId)) {
                         AuthOutcome.SIGNED_IN
@@ -68,19 +87,10 @@ internal class AuthRepository(
                 }
 
                 is AuthApiResult.Rejected -> {
-                    when (response.error) {
-                        AuthApiError.INVALID_SESSION, AuthApiError.INACTIVE_ACCOUNT -> {
-                            store.invalidate(token)
-                            response.error.toOutcome()
-                        }
-
-                        AuthApiError.DATABASE_UNAVAILABLE -> {
-                            unavailableSession(token)
-                        }
-
-                        else -> {
-                            response.error.toOutcome()
-                        }
+                    if (response.error == AuthApiError.DATABASE_UNAVAILABLE) {
+                        unavailableSession(token)
+                    } else {
+                        response.error.toOutcome()
                     }
                 }
 
@@ -106,8 +116,22 @@ internal class AuthRepository(
         allowed: Boolean,
     ): Boolean = withSessionStorage("set_offline_access", false) { store.setOfflineAccess(expected, allowed) }
 
-    suspend fun invalidateToken(token: String) {
-        withSessionStorage("invalidate_token", Unit) { store.invalidate(token) }
+    fun rejectSession(
+        token: String,
+        code: ErrorCode,
+    ) {
+        val reason =
+            when (code) {
+                ErrorCode.AUTH_INVALID_SESSION -> AuthOutcome.INVALID_SESSION
+                ErrorCode.AUTH_INACTIVE_ACCOUNT -> AuthOutcome.INACTIVE_ACCOUNT
+                else -> return
+            }
+        // Called synchronously on the HTTP I/O dispatcher before the result can be lost to cancellation.
+        sessionStorage("invalidate_token", Unit) {
+            store.invalidate(token) {
+                mutableSessionAccess.value = SessionAccess(rejection = reason)
+            }
+        }
     }
 
     private fun unavailableSession(token: String): AuthOutcome {
@@ -119,20 +143,24 @@ internal class AuthRepository(
         operation: String,
         onFailure: Result,
         action: suspend () -> Result,
+    ): Result = withContext(Dispatchers.IO) { sessionStorage(operation, onFailure) { action() } }
+
+    private inline fun <Result> sessionStorage(
+        operation: String,
+        onFailure: Result,
+        action: () -> Result,
     ): Result =
-        withContext(Dispatchers.IO) {
-            try {
-                action()
-            } catch (error: IOException) {
-                storageFailure(operation, error)
-                onFailure
-            } catch (error: GeneralSecurityException) {
-                storageFailure(operation, error)
-                onFailure
-            } catch (error: ProviderException) {
-                storageFailure(operation, error)
-                onFailure
-            }
+        try {
+            action()
+        } catch (error: IOException) {
+            storageFailure(operation, error)
+            onFailure
+        } catch (error: GeneralSecurityException) {
+            storageFailure(operation, error)
+            onFailure
+        } catch (error: ProviderException) {
+            storageFailure(operation, error)
+            onFailure
         }
 
     private fun storageFailure(
