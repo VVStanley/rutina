@@ -1,6 +1,7 @@
 package app.rutina.app
 
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -17,6 +18,9 @@ import app.rutina.feature.auth.ui.AuthScreen
 import app.rutina.feature.auth.ui.AuthState
 import app.rutina.feature.auth.ui.AuthViewModel
 import app.rutina.feature.purchases.data.PurchaseApi
+import app.rutina.feature.purchases.data.PurchaseDatabase
+import app.rutina.feature.purchases.data.PurchaseRepository
+import app.rutina.feature.purchases.data.RoomPurchaseCache
 import app.rutina.feature.purchases.ui.PurchaseScreen
 import app.rutina.feature.purchases.ui.PurchaseViewModel
 
@@ -26,7 +30,13 @@ class MainActivity : ComponentActivity() {
     private val authViewModel: AuthViewModel by viewModels { AuthViewModel.factory(auth) }
     private val purchaseViewModel: PurchaseViewModel by viewModels {
         PurchaseViewModel.factory(
-            PurchaseApi(api, auth::storedToken, auth::invalidateToken),
+            PurchaseRepository(
+                remote = PurchaseApi(api, auth::storedToken, auth::invalidateToken),
+                cache = RoomPurchaseCache(PurchaseDatabase.open(applicationContext)),
+                session = auth::purchaseSession,
+                setOfflineAccess = auth::setOfflineAccess,
+                logError = { Log.e("RutinaPurchases", it) },
+            ),
             authViewModel::sessionRejected,
         )
     }

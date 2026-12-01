@@ -78,13 +78,14 @@ internal class AuthApiClient(
         }
 
     suspend fun session(token: String): AuthApiResult<SessionResponse> =
-        request("/auth/session", ::parseSessionResponse) { connection ->
+        request("/auth/session", ::parseSessionResponse, allowServerFailure = true) { connection ->
             connection.setRequestProperty("Authorization", "Bearer $token")
         }
 
     private suspend fun <Data> request(
         path: String,
         parse: (JSONObject) -> Data?,
+        allowServerFailure: Boolean = false,
         configure: (HttpURLConnection) -> Unit,
     ): AuthApiResult<Data> =
         try {
@@ -92,7 +93,9 @@ internal class AuthApiClient(
                 connection.setRequestProperty("Accept", JSON_TYPE)
                 configure(connection)
                 val status = connection.responseCode
-                if (!connection.contentType
+                if (allowServerFailure && status in 500..599) {
+                    AuthApiResult.Unavailable
+                } else if (!connection.contentType
                         ?.substringBefore(';')
                         ?.trim()
                         .equals(JSON_TYPE, ignoreCase = true)

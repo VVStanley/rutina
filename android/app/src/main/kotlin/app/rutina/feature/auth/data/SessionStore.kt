@@ -6,6 +6,7 @@ import android.security.keystore.KeyProperties
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.file.Files
@@ -20,7 +21,8 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 private const val FILE_NAME = "rutina-session"
-private const val FILE_VERSION = 1
+private const val LEGACY_FILE_VERSION = 1
+private const val FILE_VERSION = 2
 private const val KEY_STORE = "AndroidKeyStore"
 private const val KEY_ALIAS = "rutina.auth-session"
 private const val KEY_SIZE_BITS = 256
@@ -32,6 +34,8 @@ private const val CIPHERTEXT_LENGTH_BYTES = TOKEN_LENGTH + TAG_LENGTH_BITS / Byt
 internal data class LocalSession(
     val accountId: Long? = null,
     val token: String? = null,
+    val homeId: Long? = null,
+    val offlineAllowed: Boolean = false,
 ) {
     override fun toString(): String = "LocalSession(accountId=$accountId)"
 }
@@ -40,11 +44,16 @@ internal class SessionStore(
     private val file: Path,
     private val readKey: () -> SecretKey?,
     private val createKey: () -> SecretKey,
+    private val deleteKey: () -> Unit,
+    private val writeFile: (Path, (FileOutputStream) -> Unit) -> Unit = ::replaceSessionFile,
 ) {
+    private var rejectedToken: String? = null
+
     constructor(context: Context) : this(
         File(context.noBackupFilesDir, FILE_NAME).toPath(),
         ::readAndroidKey,
         ::createAndroidKey,
+        ::deleteAndroidKey,
     )
 
     @Synchronized
@@ -56,20 +65,30 @@ internal class SessionStore(
                 return LocalSession()
             }
         return DataInputStream(input).use { reader ->
-            if (reader.readInt() != FILE_VERSION) throw IOException("Unknown session file version")
+            val version = reader.readInt()
+            if (version != LEGACY_FILE_VERSION && version != FILE_VERSION) throw IOException("Unknown session file version")
             val accountId = reader.readLong()
             if (accountId <= 0) throw IOException("Invalid account binding")
+            val homeId = if (version == FILE_VERSION) reader.readLong().takeUnless { it == 0L } else null
+            val offlineAllowed = version == FILE_VERSION && reader.readBoolean()
+            if ((homeId != null && homeId <= 0) || (offlineAllowed && homeId == null)) {
+                throw IOException("Invalid home access")
+            }
 
             val token =
                 if (reader.readBoolean()) {
                     val iv = ByteArray(IV_LENGTH_BYTES).also(reader::readFully)
                     val ciphertext = ByteArray(CIPHERTEXT_LENGTH_BYTES).also(reader::readFully)
-                    decrypt(accountId, iv, ciphertext)
+                    decrypt(bindingBytes(version, accountId, homeId, offlineAllowed), iv, ciphertext)
                 } else {
                     null
                 }
             if (reader.read() != -1) throw IOException("Unexpected session file data")
-            LocalSession(accountId, token)
+            if (token == null || token == rejectedToken) {
+                LocalSession(accountId = accountId)
+            } else {
+                LocalSession(accountId, token, homeId, offlineAllowed)
+            }
         }
     }
 
@@ -78,15 +97,8 @@ internal class SessionStore(
         val boundAccount = read().accountId
         if (boundAccount != null && boundAccount != session.accountId) return false
 
-        val cipher = Cipher.getInstance(CIPHER)
-        cipher.init(Cipher.ENCRYPT_MODE, readKey() ?: createKey())
-        cipher.updateAAD(bindingBytes(session.accountId))
-        val encrypted = cipher.doFinal(session.token.toByteArray())
-        if (cipher.iv.size != IV_LENGTH_BYTES || encrypted.size != CIPHERTEXT_LENGTH_BYTES) {
-            throw GeneralSecurityException("Unexpected encrypted session size")
-        }
-
-        write(session.accountId, cipher.iv + encrypted)
+        write(session.accountId, session.token)
+        rejectedToken = null
         return true
     }
 
@@ -94,32 +106,103 @@ internal class SessionStore(
     fun invalidate(expectedToken: String) {
         val session = read()
         val accountId = session.accountId ?: return
-        if (session.token == expectedToken) write(accountId, encryptedToken = null)
+        if (session.token == expectedToken) {
+            rejectedToken = expectedToken
+            persistDenial(expectedToken) { write(accountId, token = null) }
+        }
+    }
+
+    @Synchronized
+    fun confirmHome(
+        token: String,
+        accountId: Long,
+        homeId: Long,
+    ): Boolean {
+        val session = read()
+        if (session.token != token || session.accountId != accountId) return false
+        if (session.homeId != homeId) write(accountId, token, homeId)
+        return true
+    }
+
+    @Synchronized
+    fun setOfflineAccess(
+        expected: LocalSession,
+        allowed: Boolean,
+    ): Boolean {
+        val current = read()
+        val accountId = current.accountId ?: return false
+        val token = current.token ?: return false
+        val homeId = current.homeId ?: return false
+        if (token != expected.token || accountId != expected.accountId || homeId != expected.homeId) return false
+        if (current.offlineAllowed == allowed) return true
+        if (allowed) {
+            write(accountId, token, homeId, offlineAllowed = true)
+        } else {
+            persistDenial(token) { write(accountId, token, homeId) }
+        }
+        return true
+    }
+
+    private fun persistDenial(
+        token: String,
+        persist: () -> Unit,
+    ) {
+        try {
+            persist()
+        } catch (writeFailure: IOException) {
+            // A new process must also reject the old session if its file could not be replaced.
+            rejectedToken = token
+            try {
+                deleteKey()
+            } catch (keyFailure: Exception) {
+                keyFailure.addSuppressed(writeFailure)
+                throw keyFailure
+            }
+        }
     }
 
     private fun write(
         accountId: Long,
-        encryptedToken: ByteArray?,
+        token: String?,
+        homeId: Long? = null,
+        offlineAllowed: Boolean = false,
     ) {
-        replaceSessionFile(file) { stream ->
+        val encryptedToken = token?.let { encrypt(it, bindingBytes(FILE_VERSION, accountId, homeId, offlineAllowed)) }
+        writeFile(file) { stream ->
             val writer = DataOutputStream(stream)
             writer.writeInt(FILE_VERSION)
             writer.writeLong(accountId)
+            writer.writeLong(homeId ?: 0L)
+            writer.writeBoolean(offlineAllowed)
             writer.writeBoolean(encryptedToken != null)
             encryptedToken?.let(writer::write)
             writer.flush()
         }
     }
 
+    private fun encrypt(
+        token: String,
+        binding: ByteArray,
+    ): ByteArray {
+        val cipher = Cipher.getInstance(CIPHER)
+        cipher.init(Cipher.ENCRYPT_MODE, readKey() ?: createKey())
+        cipher.updateAAD(binding)
+        val encrypted = cipher.doFinal(token.toByteArray())
+        if (cipher.iv.size != IV_LENGTH_BYTES || encrypted.size != CIPHERTEXT_LENGTH_BYTES) {
+            throw GeneralSecurityException("Unexpected encrypted session size")
+        }
+        return cipher.iv + encrypted
+    }
+
     private fun decrypt(
-        accountId: Long,
+        binding: ByteArray,
         iv: ByteArray,
         ciphertext: ByteArray,
     ): String? {
         val key = readKey() ?: return null
         val cipher = Cipher.getInstance(CIPHER)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_LENGTH_BITS, iv))
-        cipher.updateAAD(bindingBytes(accountId))
+        cipher.updateAAD(binding)
         return try {
             cipher.doFinal(ciphertext).decodeToString().takeIf(TOKEN_PATTERN::matches)
         } catch (_: AEADBadTagException) {
@@ -127,10 +210,30 @@ internal class SessionStore(
         }
     }
 
-    private fun bindingBytes(accountId: Long): ByteArray = ByteBuffer.allocate(Long.SIZE_BYTES).putLong(accountId).array()
+    private fun bindingBytes(
+        version: Int,
+        accountId: Long,
+        homeId: Long?,
+        offlineAllowed: Boolean,
+    ): ByteArray =
+        if (version == LEGACY_FILE_VERSION) {
+            ByteBuffer.allocate(Long.SIZE_BYTES).putLong(accountId).array()
+        } else {
+            ByteBuffer
+                .allocate(Int.SIZE_BYTES + 2 * Long.SIZE_BYTES + 1)
+                .putInt(version)
+                .putLong(accountId)
+                .putLong(homeId ?: 0L)
+                .put(if (offlineAllowed) 1.toByte() else 0.toByte())
+                .array()
+        }
 }
 
-private fun readAndroidKey(): SecretKey? = KeyStore.getInstance(KEY_STORE).apply { load(null) }.getKey(KEY_ALIAS, null) as? SecretKey
+private fun androidKeyStore(): KeyStore = KeyStore.getInstance(KEY_STORE).apply { load(null) }
+
+private fun readAndroidKey(): SecretKey? = androidKeyStore().getKey(KEY_ALIAS, null) as? SecretKey
+
+private fun deleteAndroidKey() = androidKeyStore().deleteEntry(KEY_ALIAS)
 
 private fun createAndroidKey(): SecretKey {
     val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEY_STORE)

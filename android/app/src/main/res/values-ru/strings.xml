@@ -31,6 +31,8 @@
     <string name="purchase_refresh">Обновить</string>
     <string name="purchase_refresh_list">Обновить список покупок</string>
     <string name="purchase_refresh_failed">Не удалось обновить.</string>
+    <string name="purchase_refresh_failed_cached">Не удалось обновить. Доступен просмотр сохранённых покупок.</string>
+    <string name="purchase_cache_write_failed">Покупка сохранена на сервере. Обновите список, чтобы обновить копию на телефоне.</string>
     <string name="purchase_updated">Обновлено %1$s</string>
     <string name="purchase_bought_list">Купленные</string>
     <string name="purchase_bought">Куплена</string>

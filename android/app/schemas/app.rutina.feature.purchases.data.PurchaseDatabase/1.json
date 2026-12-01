@@ -1,0 +1,121 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 1,
+    "identityHash": "8052865d932c6b8f7ca77864fbb6765a",
+    "entities": [
+      {
+        "tableName": "cached_purchases",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`account_id` INTEGER NOT NULL, `home_id` INTEGER NOT NULL, `purchase_id` INTEGER NOT NULL, `name` TEXT NOT NULL, `amount_kopecks` INTEGER NOT NULL, `purchased_on_epoch_day` INTEGER NOT NULL, `comment` TEXT, `category_id` INTEGER NOT NULL, `category_name` TEXT NOT NULL, `recipient_id` INTEGER, `recipient_name` TEXT, PRIMARY KEY(`account_id`, `home_id`, `purchase_id`))",
+        "fields": [
+          {
+            "fieldPath": "accountId",
+            "columnName": "account_id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "homeId",
+            "columnName": "home_id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "purchaseId",
+            "columnName": "purchase_id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "name",
+            "columnName": "name",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "amountKopecks",
+            "columnName": "amount_kopecks",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "purchasedOnEpochDay",
+            "columnName": "purchased_on_epoch_day",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "comment",
+            "columnName": "comment",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "category.id",
+            "columnName": "category_id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "category.name",
+            "columnName": "category_name",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "recipient.id",
+            "columnName": "recipient_id",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "recipient.name",
+            "columnName": "recipient_name",
+            "affinity": "TEXT"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "account_id",
+            "home_id",
+            "purchase_id"
+          ]
+        }
+      },
+      {
+        "tableName": "purchase_cache_updates",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`account_id` INTEGER NOT NULL, `home_id` INTEGER NOT NULL, `refreshed_at_epoch_ms` INTEGER NOT NULL, PRIMARY KEY(`account_id`, `home_id`))",
+        "fields": [
+          {
+            "fieldPath": "accountId",
+            "columnName": "account_id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "homeId",
+            "columnName": "home_id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "refreshedAtEpochMs",
+            "columnName": "refreshed_at_epoch_ms",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "account_id",
+            "home_id"
+          ]
+        }
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '8052865d932c6b8f7ca77864fbb6765a')"
+    ]
+  }
+}

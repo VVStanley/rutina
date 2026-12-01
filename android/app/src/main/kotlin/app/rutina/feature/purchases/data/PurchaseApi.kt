@@ -156,7 +156,9 @@ internal class PurchaseApi(
             } catch (_: IOException) {
                 if (sendingBody) PurchaseResult.Unknown else PurchaseResult.Unavailable
             }
-        if (result is PurchaseResult.Rejected && result.code == ErrorCode.AUTH_INVALID_SESSION) {
+        if (result is PurchaseResult.Rejected &&
+            (result.code == ErrorCode.AUTH_INVALID_SESSION || result.code == ErrorCode.AUTH_INACTIVE_ACCOUNT)
+        ) {
             invalidateToken(token)
         }
         return result

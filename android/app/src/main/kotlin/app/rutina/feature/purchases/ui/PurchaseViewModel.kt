@@ -7,12 +7,16 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.AuthOutcome
+import app.rutina.feature.purchases.data.ConfirmedPurchase
 import app.rutina.feature.purchases.data.NewPurchase
 import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.purchases.data.PurchaseOptions
-import app.rutina.feature.purchases.data.PurchaseRemote
+import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.PurchaseResult
+import app.rutina.feature.purchases.data.orderedPurchases
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -83,12 +87,12 @@ internal data class PurchaseState(
     val refreshing: Boolean = false,
     val refreshFailed: Boolean = false,
     val homeNotConfigured: Boolean = false,
+    val cacheWriteFailed: Boolean = false,
 )
 
 internal class PurchaseViewModel(
-    private val remote: PurchaseRemote,
+    private val repository: PurchaseRepository,
     private val onSessionRejected: (AuthOutcome) -> Unit,
-    private val now: () -> Instant = Instant::now,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(PurchaseState())
     val state: StateFlow<PurchaseState> = mutableState.asStateFlow()
@@ -96,25 +100,35 @@ internal class PurchaseViewModel(
     private var listJob: Job? = null
     private var optionsJob: Job? = null
     private var saveJob: Job? = null
-    private val savedDuringRefresh = mutableListOf<Purchase>()
 
     fun refresh() {
         if (mutableState.value.refreshing) return
-        savedDuringRefresh.clear()
         mutableState.update { it.copy(refreshing = true, refreshFailed = false) }
         listJob =
             viewModelScope.launch {
-                when (val result = remote.list()) {
-                    is PurchaseResult.Success -> {
+                if (mutableState.value.refreshedAt == null) {
+                    repository.cached()?.let { snapshot ->
+                        currentCoroutineContext().ensureActive()
+                        mutableState.update {
+                            it.copy(purchases = orderedPurchases(it.purchases + snapshot.purchases), refreshedAt = snapshot.refreshedAt)
+                        }
+                    }
+                }
+                val result =
+                    repository.refresh { snapshot ->
                         mutableState.update {
                             it.copy(
-                                purchases = ordered(result.value + savedDuringRefresh),
-                                refreshedAt = now(),
-                                refreshing = false,
+                                purchases = snapshot.purchases,
+                                refreshedAt = snapshot.refreshedAt,
                                 homeNotConfigured = false,
+                                cacheWriteFailed = false,
                             )
                         }
-                        savedDuringRefresh.clear()
+                    }
+                currentCoroutineContext().ensureActive()
+                when (result) {
+                    is PurchaseResult.Success -> {
+                        mutableState.update { it.copy(refreshing = false) }
                     }
 
                     else -> {
@@ -217,7 +231,9 @@ internal class PurchaseViewModel(
         updateForm { it.copy(loadingOptions = true) }
         optionsJob =
             viewModelScope.launch {
-                when (val result = remote.form()) {
+                val result = repository.form()
+                currentCoroutineContext().ensureActive()
+                when (result) {
                     is PurchaseResult.Success -> {
                         updateForm { form ->
                             val options = result.value
@@ -298,7 +314,9 @@ internal class PurchaseViewModel(
                 updateForm { it.copy(submitting = true, message = null) }
                 saveJob =
                     viewModelScope.launch {
-                        when (val result = remote.issueSubmission()) {
+                        val result = repository.issueSubmission()
+                        currentCoroutineContext().ensureActive()
+                        when (result) {
                             is PurchaseResult.Success -> submit(PendingPurchase(result.value, purchase), checking = false)
                             else -> if (!rejectSession(result)) show(result.connectionMessage())
                         }
@@ -326,7 +344,8 @@ internal class PurchaseViewModel(
         pending: PendingPurchase,
         checking: Boolean,
     ) {
-        val result = remote.create(pending.id, pending.purchase)
+        val result = repository.create(pending.id, pending.purchase)
+        currentCoroutineContext().ensureActive()
         if (rejectSession(result)) return
         when (result) {
             is PurchaseResult.Success -> {
@@ -371,10 +390,13 @@ internal class PurchaseViewModel(
         }
     }
 
-    private fun onSaved(purchase: Purchase) {
-        if (mutableState.value.refreshing) savedDuringRefresh.add(purchase)
+    private fun onSaved(confirmed: ConfirmedPurchase) {
         mutableState.update {
-            it.copy(page = PurchasePage.List, purchases = ordered(listOf(purchase) + it.purchases))
+            it.copy(
+                page = PurchasePage.List,
+                purchases = orderedPurchases(listOf(confirmed.purchase) + it.purchases),
+                cacheWriteFailed = it.cacheWriteFailed || !confirmed.cached,
+            )
         }
     }
 
@@ -396,7 +418,6 @@ internal class PurchaseViewModel(
         listJob?.cancel()
         optionsJob?.cancel()
         saveJob?.cancel()
-        savedDuringRefresh.clear()
         mutableState.value = PurchaseState()
         onSessionRejected(reason)
         return true
@@ -413,9 +434,9 @@ internal class PurchaseViewModel(
 
     companion object {
         fun factory(
-            remote: PurchaseRemote,
+            repository: PurchaseRepository,
             onSessionRejected: (AuthOutcome) -> Unit,
-        ): ViewModelProvider.Factory = viewModelFactory { initializer { PurchaseViewModel(remote, onSessionRejected) } }
+        ): ViewModelProvider.Factory = viewModelFactory { initializer { PurchaseViewModel(repository, onSessionRejected) } }
     }
 }
 
@@ -432,9 +453,6 @@ private fun PurchaseResult<*>.connectionMessage(): PurchaseMessage =
     } else {
         PurchaseMessage.CONNECTION_FAILED
     }
-
-private fun ordered(purchases: List<Purchase>): List<Purchase> =
-    purchases.distinctBy { it.id }.sortedWith(compareByDescending<Purchase> { it.purchasedOn }.thenByDescending { it.id })
 
 private val amountPattern = Regex("[0-9]+(?:[,.][0-9]{1,2})?")
 

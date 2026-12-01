@@ -2,12 +2,17 @@ package app.rutina.feature.purchases.ui
 
 import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.AuthOutcome
+import app.rutina.feature.auth.data.LocalSession
 import app.rutina.feature.purchases.data.NewPurchase
 import app.rutina.feature.purchases.data.Purchase
+import app.rutina.feature.purchases.data.PurchaseCache
 import app.rutina.feature.purchases.data.PurchaseOption
 import app.rutina.feature.purchases.data.PurchaseOptions
+import app.rutina.feature.purchases.data.PurchaseOwner
 import app.rutina.feature.purchases.data.PurchaseRemote
+import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.PurchaseResult
+import app.rutina.feature.purchases.data.PurchaseSnapshot
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -32,7 +37,9 @@ class PurchaseViewModelTest {
     private val dispatcher = StandardTestDispatcher()
     private val remote = FakeRemote()
     private val authFailures = mutableListOf<AuthOutcome>()
-    private val viewModel = PurchaseViewModel(remote, { authFailures.add(it) }, { STAMP })
+    private val cache = FakeCache()
+    private var session = LocalSession(accountId = 7, token = "demo", homeId = 2)
+    private val viewModel = newViewModel()
 
     @Before
     fun setUp() {
@@ -126,12 +133,44 @@ class PurchaseViewModelTest {
             runCurrent()
             assertEquals(listOf(ITEM), viewModel.state.value.purchases)
             assertEquals(STAMP, viewModel.state.value.refreshedAt)
+            assertEquals(PurchaseSnapshot(listOf(ITEM), STAMP), cache.snapshot)
             remote.listResult = { PurchaseResult.Unavailable }
             viewModel.refresh()
             runCurrent()
             assertEquals(listOf(ITEM), viewModel.state.value.purchases)
             assertEquals(STAMP, viewModel.state.value.refreshedAt)
             assertTrue(viewModel.state.value.refreshFailed)
+        }
+
+    @Test
+    fun purchaseConfirmedDuringSnapshotReplacementRemainsVisible() =
+        runTest(dispatcher) {
+            val replacing = CompletableDeferred<Unit>()
+            val finishReplacement = CompletableDeferred<Unit>()
+            cache.beforeReplace = {
+                replacing.complete(Unit)
+                finishReplacement.await()
+            }
+            viewModel.refresh()
+            runCurrent()
+            assertTrue(replacing.isCompleted)
+
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            remote.createResults.add(PurchaseResult.Success(ITEM))
+            viewModel.save()
+            runCurrent()
+            assertEquals(1, remote.creates.size)
+            assertTrue(currentForm().submitting)
+
+            finishReplacement.complete(Unit)
+            runCurrent()
+            assertEquals(PurchasePage.List, viewModel.state.value.page)
+            assertEquals(listOf(ITEM), viewModel.state.value.purchases)
+            assertEquals(STAMP, viewModel.state.value.refreshedAt)
+            assertFalse(viewModel.state.value.refreshing)
+            assertEquals(PurchaseSnapshot(listOf(ITEM), STAMP), cache.snapshot)
         }
 
     @Test
@@ -286,13 +325,87 @@ class PurchaseViewModelTest {
             runCurrent()
             assertTrue(currentForm().uncertain)
 
-            val restarted = PurchaseViewModel(remote, { authFailures.add(it) }, { STAMP })
+            val restarted = newViewModel()
             restarted.refresh()
             runCurrent()
             assertEquals(1, remote.listCalls)
             assertEquals(2, remote.creates.size)
             assertEquals(PurchasePage.Home, restarted.state.value.page)
         }
+
+    @Test
+    fun restartReadsCachedListOnlyAfterTheCurrentSessionIsAllowed() =
+        runTest(dispatcher) {
+            remote.listResult = { PurchaseResult.Success(listOf(ITEM)) }
+            viewModel.refresh()
+            runCurrent()
+            assertTrue(session.offlineAllowed)
+
+            remote.listResult = { PurchaseResult.Unavailable }
+            val offline = newViewModel()
+            offline.refresh()
+            runCurrent()
+            assertEquals(listOf(ITEM), offline.state.value.purchases)
+            assertEquals(STAMP, offline.state.value.refreshedAt)
+            assertTrue(offline.state.value.refreshFailed)
+
+            session = session.copy(token = "new-demo", offlineAllowed = false)
+            val signedInAgain = newViewModel()
+            signedInAgain.refresh()
+            runCurrent()
+            assertEquals(emptyList<Purchase>(), signedInAgain.state.value.purchases)
+            assertNull(signedInAgain.state.value.refreshedAt)
+            assertEquals(listOf(ITEM), cache.snapshot.purchases)
+
+            remote.listResult = { PurchaseResult.Success(emptyList()) }
+            signedInAgain.refresh()
+            runCurrent()
+            assertEquals(STAMP, signedInAgain.state.value.refreshedAt)
+            assertEquals(emptyList<Purchase>(), signedInAgain.state.value.purchases)
+            assertTrue(session.offlineAllowed)
+        }
+
+    @Test
+    fun delayedListAfterRejectedSessionCannotRestoreAccess() =
+        runTest(dispatcher) {
+            val response = CompletableDeferred<PurchaseResult<List<Purchase>>>()
+            remote.listResult = { response.await() }
+            viewModel.refresh()
+            runCurrent()
+
+            remote.formResult = {
+                session = LocalSession(accountId = 7)
+                PurchaseResult.Rejected(ErrorCode.AUTH_INVALID_SESSION)
+            }
+            viewModel.openForm()
+            runCurrent()
+            response.complete(PurchaseResult.Success(listOf(ITEM)))
+            runCurrent()
+            assertEquals(listOf(AuthOutcome.INVALID_SESSION), authFailures)
+            assertEquals(PurchaseState(), viewModel.state.value)
+            assertNull(cache.snapshot.refreshedAt)
+            assertFalse(session.offlineAllowed)
+        }
+
+    private fun newViewModel(): PurchaseViewModel =
+        PurchaseViewModel(
+            PurchaseRepository(
+                remote,
+                cache,
+                session = { session.takeIf { it.token != null } },
+                setOfflineAccess = { expected, allowed ->
+                    if (expected.token == session.token) {
+                        session = session.copy(offlineAllowed = allowed)
+                        true
+                    } else {
+                        false
+                    }
+                },
+                logError = { error(it) },
+                now = { STAMP },
+            ),
+            { authFailures.add(it) },
+        )
 
     private fun currentForm(): PurchasePage.Form = viewModel.state.value.page as PurchasePage.Form
 
@@ -334,6 +447,29 @@ class PurchaseViewModelTest {
         ): PurchaseResult<Purchase> {
             creates.add(id to purchase)
             return createResults.removeFirst()
+        }
+    }
+
+    private class FakeCache : PurchaseCache {
+        var snapshot = PurchaseSnapshot(emptyList(), null)
+            private set
+        var beforeReplace: suspend () -> Unit = {}
+
+        override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot = snapshot
+
+        override suspend fun replace(
+            owner: PurchaseOwner,
+            snapshot: PurchaseSnapshot,
+        ) {
+            beforeReplace()
+            this.snapshot = snapshot
+        }
+
+        override suspend fun save(
+            owner: PurchaseOwner,
+            purchase: Purchase,
+        ) {
+            snapshot = snapshot.copy(purchases = listOf(purchase) + snapshot.purchases.filterNot { it.id == purchase.id })
         }
     }
 

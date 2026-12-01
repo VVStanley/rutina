@@ -63,7 +63,7 @@ class AuthViewModelTest {
             val firstResult = CompletableDeferred<AuthOutcome>()
             var attempts = 0
             val viewModel =
-                AuthViewModel(checkSession = { AuthOutcome.NO_SESSION }) { _, _ ->
+                AuthViewModel(checkSession = { if (attempts < 2) AuthOutcome.NO_SESSION else AuthOutcome.SIGNED_IN }) { _, _ ->
                     attempts += 1
                     if (attempts == 1) firstResult.await() else AuthOutcome.SIGNED_IN
                 }

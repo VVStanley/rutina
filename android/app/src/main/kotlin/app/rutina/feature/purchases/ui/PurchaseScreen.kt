@@ -178,7 +178,12 @@ private fun PurchaseList(
                     Text(stringResource(R.string.purchase_refresh))
                 }
             }
-            if (state.refreshFailed) StatusText(R.string.purchase_refresh_failed)
+            if (state.refreshFailed) {
+                StatusText(
+                    if (state.refreshedAt == null) R.string.purchase_refresh_failed else R.string.purchase_refresh_failed_cached,
+                )
+            }
+            if (state.cacheWriteFailed) StatusText(R.string.purchase_cache_write_failed)
             if (state.homeNotConfigured) {
                 StatusText(R.string.purchase_home_not_configured)
             } else {

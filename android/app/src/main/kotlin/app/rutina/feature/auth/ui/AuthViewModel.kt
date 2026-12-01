@@ -56,8 +56,11 @@ internal class AuthViewModel(
         mutableState.value = AuthState.Form(submitting = true)
         viewModelScope.launch {
             val result = signIn(email, password)
-            mutableState.value =
-                if (result == AuthOutcome.SIGNED_IN) AuthState.SignedIn else AuthState.Form(message = result)
+            if (result == AuthOutcome.SIGNED_IN) {
+                refreshSession()
+            } else {
+                mutableState.value = AuthState.Form(message = result)
+            }
         }
     }
 

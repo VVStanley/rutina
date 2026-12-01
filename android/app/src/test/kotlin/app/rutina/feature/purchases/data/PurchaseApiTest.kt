@@ -142,7 +142,7 @@ class PurchaseApiTest {
         }
 
     @Test
-    fun invalidatesTokenOnlyForConfirmedInvalidSession() =
+    fun invalidatesTokenForConfirmedSessionOrMembershipRejection() =
         runBlocking {
             PurchaseServer().use { server ->
                 val invalidatedTokens = mutableListOf<String>()
@@ -156,7 +156,9 @@ class PurchaseApiTest {
 
                 server.reply(401, """{"code":"auth_invalid_session"}""")
                 assertEquals(PurchaseResult.Rejected(ErrorCode.AUTH_INVALID_SESSION), client.list())
-                assertEquals(listOf(TOKEN), invalidatedTokens)
+                server.reply(403, """{"code":"auth_inactive_account"}""")
+                assertEquals(PurchaseResult.Rejected(ErrorCode.AUTH_INACTIVE_ACCOUNT), client.list())
+                assertEquals(listOf(TOKEN, TOKEN), invalidatedTokens)
             }
         }
 }

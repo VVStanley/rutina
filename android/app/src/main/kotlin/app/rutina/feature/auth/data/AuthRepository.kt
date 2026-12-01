@@ -59,20 +59,33 @@ internal class AuthRepository(
             val token = session.token ?: return@withSessionStorage AuthOutcome.NO_SESSION
             when (val response = requestSession(token)) {
                 is AuthApiResult.Success -> {
-                    if (response.data.accountId == session.accountId) {
+                    if (store.confirmHome(token, response.data.accountId, response.data.homeId)) {
                         AuthOutcome.SIGNED_IN
                     } else {
+                        store.setOfflineAccess(session, false)
                         AuthOutcome.UNEXPECTED_FAILURE
                     }
                 }
 
                 is AuthApiResult.Rejected -> {
-                    if (response.error == AuthApiError.INVALID_SESSION) store.invalidate(token)
-                    response.error.toOutcome()
+                    when (response.error) {
+                        AuthApiError.INVALID_SESSION, AuthApiError.INACTIVE_ACCOUNT -> {
+                            store.invalidate(token)
+                            response.error.toOutcome()
+                        }
+
+                        AuthApiError.DATABASE_UNAVAILABLE -> {
+                            unavailableSession(token)
+                        }
+
+                        else -> {
+                            response.error.toOutcome()
+                        }
+                    }
                 }
 
                 AuthApiResult.Unavailable -> {
-                    AuthOutcome.SERVER_UNAVAILABLE
+                    unavailableSession(token)
                 }
 
                 AuthApiResult.UnexpectedResponse -> {
@@ -83,8 +96,23 @@ internal class AuthRepository(
 
     suspend fun storedToken(): String? = withSessionStorage("read_token", null) { store.read().token }
 
+    suspend fun purchaseSession(): LocalSession? =
+        withSessionStorage("read_purchase_access", null) {
+            store.read().takeIf { it.token != null && it.homeId != null }
+        }
+
+    suspend fun setOfflineAccess(
+        expected: LocalSession,
+        allowed: Boolean,
+    ): Boolean = withSessionStorage("set_offline_access", false) { store.setOfflineAccess(expected, allowed) }
+
     suspend fun invalidateToken(token: String) {
         withSessionStorage("invalidate_token", Unit) { store.invalidate(token) }
+    }
+
+    private fun unavailableSession(token: String): AuthOutcome {
+        val current = store.read()
+        return if (current.token == token && current.offlineAllowed) AuthOutcome.SIGNED_IN else AuthOutcome.SERVER_UNAVAILABLE
     }
 
     private suspend fun <Result> withSessionStorage(

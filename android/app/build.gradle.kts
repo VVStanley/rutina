@@ -5,6 +5,8 @@ plugins {
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ktlint)
+    alias(libs.plugins.ksp)
+    alias(libs.plugins.room)
 }
 
 val apiBaseUrl = providers.gradleProperty("rutinaApiBaseUrl").getOrElse("http://10.0.2.2:8000")
@@ -41,6 +43,7 @@ android {
         targetSdk = 36
         versionCode = testVersionCode
         versionName = "0.1.$testVersionCode"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "API_BASE_URL", "\"${apiUri.toASCIIString().trimEnd('/')}\"")
         buildConfigField("boolean", "SHOW_TEST_VERSION", "false")
     }
@@ -95,7 +98,15 @@ dependencies {
     implementation(libs.coroutines.android)
     implementation(libs.lifecycle.runtime.compose)
     implementation(libs.lifecycle.viewmodel.ktx)
+    implementation(libs.room.runtime)
+    ksp(libs.room.compiler)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.junit)
     testImplementation(libs.coroutines.test)
     testImplementation(libs.junit)
     testImplementation(libs.jvm.json) // Реализация org.json для JVM-тестов HTTP-клиента.
+}
+
+room {
+    schemaDirectory("$projectDir/schemas")
 }

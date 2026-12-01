@@ -4,12 +4,18 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.DataOutputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
+import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 
@@ -108,27 +114,121 @@ class AuthRepositoryTest {
         }
 
     @Test
-    fun inactiveAccountBlocksAccessAndPreservesLocalSession() =
+    fun inactiveAccountRemovesOfflineAccessAndPreservesBinding() =
         runTest {
             val store = createStore()
             store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
-            val previousFile = Files.readAllBytes(file)
+            store.confirmHome(FIRST_TOKEN, ACCOUNT_ID, HOME_ID)
+            store.setOfflineAccess(store.read(), true)
             val rejection = AuthApiResult.Rejected(AuthApiError.INACTIVE_ACCOUNT)
             val inactive = repository(store, login = rejection, check = { rejection })
 
             assertEquals(AuthOutcome.INACTIVE_ACCOUNT, inactive.checkSession())
             assertEquals(AuthOutcome.INACTIVE_ACCOUNT, inactive.signIn(EMAIL, PASSWORD))
-            assertArrayEquals(previousFile, Files.readAllBytes(file))
+            assertEquals(LocalSession(accountId = ACCOUNT_ID), createStore().read())
         }
 
-    private fun createStore(path: Path = file): SessionStore =
-        SessionStore(path, readKey = { key }, createKey = {
-            KeyGenerator
-                .getInstance("AES")
-                .apply { init(256) }
-                .generateKey()
-                .also { key = it }
-        })
+    @Test
+    fun offlineAccessRequiresAnAppliedSnapshotForTheCurrentSession() =
+        runTest {
+            val store = createStore()
+            store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
+            val confirmed = AuthApiResult.Success(SessionResponse(ACCOUNT_ID, HOME_ID, AccountRole.ADMINISTRATOR, Instant.MAX))
+            val online = repository(store, check = { confirmed })
+            assertEquals(AuthOutcome.SIGNED_IN, online.checkSession())
+            val firstSession = checkNotNull(online.purchaseSession())
+            assertFalse(firstSession.offlineAllowed)
+            assertTrue(online.setOfflineAccess(firstSession, true))
+
+            val restarted = repository(createStore(), check = { AuthApiResult.Unavailable })
+            assertEquals(AuthOutcome.SIGNED_IN, restarted.checkSession())
+            assertTrue(checkNotNull(restarted.purchaseSession()).offlineAllowed)
+
+            val expired = repository(store, check = { AuthApiResult.Rejected(AuthApiError.INVALID_SESSION) })
+            assertEquals(AuthOutcome.INVALID_SESSION, expired.checkSession())
+            assertEquals(AuthOutcome.NO_SESSION, restarted.checkSession())
+            assertEquals(AuthOutcome.SIGNED_IN, repository(store, login = success(NEW_TOKEN)).signIn(EMAIL, PASSWORD))
+            assertEquals(AuthOutcome.SIGNED_IN, online.checkSession())
+            assertFalse(online.setOfflineAccess(firstSession, true))
+            assertEquals(AuthOutcome.SERVER_UNAVAILABLE, restarted.checkSession())
+            assertTrue(online.setOfflineAccess(checkNotNull(online.purchaseSession()), true))
+            assertEquals(AuthOutcome.SIGNED_IN, restarted.checkSession())
+        }
+
+    @Test
+    fun firstLaunchAfterUpdatingReadsTheLegacyBindingAndToken() =
+        runTest {
+            val store = createStore()
+            store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, checkNotNull(key))
+            cipher.updateAAD(ByteBuffer.allocate(Long.SIZE_BYTES).putLong(ACCOUNT_ID).array())
+            DataOutputStream(Files.newOutputStream(file)).use { writer ->
+                writer.writeInt(1)
+                writer.writeLong(ACCOUNT_ID)
+                writer.writeBoolean(true)
+                writer.write(cipher.iv)
+                writer.write(cipher.doFinal(FIRST_TOKEN.toByteArray()))
+            }
+
+            assertEquals(LocalSession(ACCOUNT_ID, FIRST_TOKEN), createStore().read())
+            val online =
+                repository(store, check = {
+                    assertEquals(FIRST_TOKEN, it)
+                    AuthApiResult.Success(SessionResponse(ACCOUNT_ID, HOME_ID, AccountRole.ADMINISTRATOR, Instant.MAX))
+                })
+            assertEquals(AuthOutcome.SIGNED_IN, online.checkSession())
+            assertEquals(LocalSession(ACCOUNT_ID, FIRST_TOKEN, HOME_ID), createStore().read())
+        }
+
+    @Test
+    fun failedSessionFileReplacementCannotRestoreRevokedAccessAfterRestart() =
+        runTest {
+            var failWrite = false
+            val store =
+                createStore(writeFile = { path, write ->
+                    if (failWrite) throw IOException("Session file cannot be replaced")
+                    replaceSessionFile(path, write)
+                })
+            store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
+            store.confirmHome(FIRST_TOKEN, ACCOUNT_ID, HOME_ID)
+            assertTrue(store.setOfflineAccess(store.read(), true))
+            val previouslyAllowed = Files.readAllBytes(file)
+            failWrite = true
+
+            val expired = repository(store, check = { AuthApiResult.Rejected(AuthApiError.INVALID_SESSION) })
+            assertEquals(AuthOutcome.INVALID_SESSION, expired.checkSession())
+            assertArrayEquals(previouslyAllowed, Files.readAllBytes(file))
+
+            val restartedStore = createStore()
+            val restarted = repository(restartedStore, check = { AuthApiResult.Unavailable })
+            assertEquals(AuthOutcome.NO_SESSION, restarted.checkSession())
+            assertEquals(LocalSession(accountId = ACCOUNT_ID), restartedStore.read())
+
+            val differentAccount = repository(restartedStore, login = success(NEW_TOKEN, SAME_HOME_ACCOUNT_ID))
+            assertEquals(AuthOutcome.DIFFERENT_ACCOUNT, differentAccount.signIn(EMAIL, PASSWORD))
+            val originalAccount = repository(restartedStore, login = success(NEW_TOKEN))
+            assertEquals(AuthOutcome.SIGNED_IN, originalAccount.signIn(EMAIL, PASSWORD))
+            assertEquals(LocalSession(ACCOUNT_ID, NEW_TOKEN), createStore().read())
+        }
+
+    private fun createStore(
+        path: Path = file,
+        writeFile: (Path, (FileOutputStream) -> Unit) -> Unit = ::replaceSessionFile,
+    ): SessionStore =
+        SessionStore(
+            file = path,
+            readKey = { key },
+            createKey = {
+                KeyGenerator
+                    .getInstance("AES")
+                    .apply { init(256) }
+                    .generateKey()
+                    .also { key = it }
+            },
+            deleteKey = { key = null },
+            writeFile = writeFile,
+        )
 
     private fun repository(
         store: SessionStore,
@@ -144,6 +244,7 @@ class AuthRepositoryTest {
 
     private companion object {
         const val ACCOUNT_ID = 1L
+        const val HOME_ID = 7L
         const val SAME_HOME_ACCOUNT_ID = 2L
         const val OTHER_HOME_ACCOUNT_ID = 3L
         const val EMAIL = "admin.one@example.test"
