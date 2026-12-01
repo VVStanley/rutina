@@ -18,6 +18,9 @@ class ErrorCode(StrEnum):
     PURCHASE_RECIPIENT_UNAVAILABLE = "purchase_recipient_unavailable"
     PURCHASE_DATE_OUT_OF_RANGE = "purchase_date_out_of_range"
     PURCHASE_RESULT_UNAVAILABLE = "purchase_result_unavailable"
+    PURCHASE_NOT_FOUND = "purchase_not_found"
+    PURCHASE_VERSION_CONFLICT = "purchase_version_conflict"
+    PURCHASE_DELETE_FORBIDDEN = "purchase_delete_forbidden"
 
 
 class AppError(Exception):

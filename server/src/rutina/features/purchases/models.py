@@ -16,6 +16,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -67,6 +68,7 @@ class Purchase(Base):
             name="fk_purchases_home_recipient",
         ),
         CheckConstraint("amount_kopecks >= 0", name="ck_purchases_amount_kopecks"),
+        CheckConstraint("version > 0", name="ck_purchases_version_positive"),
         Index("ix_purchases_home_date_id", "home_id", "purchased_on", "id"),
     )
 
@@ -89,6 +91,7 @@ class Purchase(Base):
     category_id: Mapped[int] = mapped_column(BigInteger)
     recipient_id: Mapped[int | None] = mapped_column(BigInteger)
     comment: Mapped[str | None] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
 
 
 class PurchaseSubmission(Base):
@@ -107,7 +110,9 @@ class PurchaseSubmission(Base):
             ondelete="CASCADE",
         ),
         CheckConstraint(
-            "(purchase_id IS NULL) = (fingerprint IS NULL)", name="ck_purchase_submissions_result"
+            "(purchase_id IS NOT NULL OR mutation_target_id IS NOT NULL) = "
+            "(fingerprint IS NOT NULL) AND (purchase_id IS NULL OR mutation_target_id IS NULL)",
+            name="ck_purchase_submissions_result",
         ),
         Index("ix_purchase_submissions_expires_at", "expires_at"),
         Index("ix_purchase_submissions_home_purchase", "home_id", "purchase_id"),
@@ -118,4 +123,6 @@ class PurchaseSubmission(Base):
     account_id: Mapped[int] = mapped_column(BigInteger)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     purchase_id: Mapped[int | None] = mapped_column(BigInteger)
+    # An accepted edit or deletion stays verifiable after the purchase has been deleted.
+    mutation_target_id: Mapped[int | None] = mapped_column(BigInteger)
     fingerprint: Mapped[bytes | None] = mapped_column(LargeBinary)

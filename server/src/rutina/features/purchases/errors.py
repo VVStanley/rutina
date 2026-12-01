@@ -19,3 +19,15 @@ class DateOutOfRangeError(AppError):
 
 class ResultUnavailableError(AppError):
     code = ErrorCode.PURCHASE_RESULT_UNAVAILABLE
+
+
+class PurchaseNotFoundError(AppError):
+    code = ErrorCode.PURCHASE_NOT_FOUND
+
+
+class PurchaseVersionConflictError(AppError):
+    code = ErrorCode.PURCHASE_VERSION_CONFLICT
+
+
+class PurchaseDeleteForbiddenError(AppError):
+    code = ErrorCode.PURCHASE_DELETE_FORBIDDEN

@@ -1,5 +1,5 @@
 from asyncio import gather, run
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from uuid import UUID, uuid4
@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Session
 
 from rutina.config import Settings
 from rutina.db.session import build_engine
@@ -21,9 +22,13 @@ from rutina.features.auth.demo_data import (
 )
 from rutina.features.auth.models import Account, Home, LoginAttemptCounter
 from rutina.features.purchases.demo_data import DEMO_ACCOUNTING_START, seed_demo_purchases
+from rutina.features.purchases.errors import PurchaseVersionConflictError
 from rutina.features.purchases.models import Category, FamilyCard, Purchase, PurchaseSubmission
 from rutina.features.purchases.schemas import (
     CreatePurchaseRequest,
+    EditPurchaseRequest,
+    EditPurchaseResponse,
+    PurchaseDetailsResponse,
     PurchaseFormResponse,
     PurchaseResponse,
 )
@@ -180,6 +185,214 @@ def test_purchase_household_and_date_boundaries(purchase_api: PurchaseTestApi) -
         "code": "purchase_result_unavailable"
     }
     assert api.client.get(endpoint).status_code == 401
+
+
+def test_purchase_edit_conflict_and_repeat(purchase_api: PurchaseTestApi) -> None:
+    api = purchase_api
+    admin, member, other = (
+        api.login(account) for account in (DEMO_ADMIN, DEMO_MEMBER, DEMO_OTHER_ADMIN)
+    )
+    create = CreatePurchaseRequest(
+        submission_id=api.issue(admin),
+        name="Покупка для проверки правки",
+        amount_kopecks=12_345,
+        purchased_on=HOME_TODAY,
+        category_id=api.form(admin).categories[0].id,
+    )
+    saved = api.save(admin, create)
+    details_path = f"/purchases/{saved.id}"
+    edit_path = f"{details_path}/edit"
+    initial = api.client.get(details_path, headers=headers(member))
+    assert initial.status_code == 200
+    assert PurchaseDetailsResponse.model_validate(initial.json()) == PurchaseDetailsResponse(
+        purchase=saved, version=1, can_delete=False
+    )
+    assert api.client.get(details_path, headers=headers(admin)).json()["can_delete"] is True
+    missing = {"code": "purchase_not_found"}
+    assert api.client.get(details_path, headers=headers(other)).json() == missing
+    assert (
+        api.client.get("/purchases/9223372036854775807", headers=headers(admin)).json() == missing
+    )
+
+    base = create.model_dump(mode="json")
+    request = {
+        **base,
+        "submission_id": str(api.issue(member)),
+        "expected_version": 1,
+        "amount_kopecks": 10_050,
+        "purchased_on": str(DEMO_ACCOUNTING_START),
+    }
+    stale = {
+        **base,
+        "submission_id": str(api.issue(admin)),
+        "expected_version": 1,
+        "comment": "Правка",
+    }
+    assert (
+        api.client.post(
+            edit_path,
+            headers=headers(other),
+            json={**stale, "submission_id": str(api.issue(other))},
+        ).json()
+        == missing
+    )
+    invalid = api.client.post(
+        edit_path, headers=headers(member), json={**request, "purchased_on": "2026-12-01"}
+    )
+    assert invalid.json() == {"code": "purchase_date_out_of_range"}
+
+    # The first response can be lost. The same request proves the accepted edit.
+    assert api.client.post(edit_path, headers=headers(member), json=request).status_code == 200
+    replay = api.client.post(edit_path, headers=headers(member), json=request)
+    details = EditPurchaseResponse.model_validate(replay.json()).details
+    assert details is not None and details.version == 2
+    assert details.purchase.amount_kopecks == 10_050
+    assert details.purchase.purchased_on == DEMO_ACCOUNTING_START
+
+    conflict = api.client.post(edit_path, headers=headers(admin), json=stale)
+    assert conflict.status_code == 409
+    assert conflict.json() == {"code": "purchase_version_conflict"}
+    changed = api.client.post(
+        edit_path, headers=headers(member), json={**request, "comment": "Другое"}
+    )
+    assert changed.json() == {"code": "purchase_result_unavailable"}
+
+    newer = {
+        **request,
+        "submission_id": str(api.issue(admin)),
+        "expected_version": 2,
+        "comment": "Правка",
+    }
+    assert api.client.post(edit_path, headers=headers(admin), json=newer).status_code == 200
+    replay = api.client.post(edit_path, headers=headers(member), json=request)
+    newest = EditPurchaseResponse.model_validate(replay.json()).details
+    assert newest is not None and newest.version == 3 and newest.purchase.comment == "Правка"
+    assert [item for item in api.items(admin) if item.id == saved.id] == [newest.purchase]
+
+    api.clock.now += timedelta(hours=24)
+    assert api.client.post(edit_path, headers=headers(member), json=request).json() == {
+        "code": "purchase_result_unavailable"
+    }
+
+
+def test_only_one_parallel_purchase_edit_is_applied(
+    purchase_api: PurchaseTestApi, database: Settings
+) -> None:
+    api = purchase_api
+    token = api.login(DEMO_ADMIN)
+    create = CreatePurchaseRequest(
+        submission_id=api.issue(token),
+        name="Параллельные правки",
+        amount_kopecks=100,
+        purchased_on=HOME_TODAY,
+        category_id=api.form(token).categories[0].id,
+    )
+    saved = api.save(token, create)
+    edits = [
+        EditPurchaseRequest.model_validate(
+            {
+                **create.model_dump(),
+                "submission_id": api.issue(token),
+                "expected_version": 1,
+                "comment": comment,
+            }
+        )
+        for comment in ("Одна правка", "Другая правка")
+    ]
+
+    async def edit_both() -> list[int]:
+        engine = build_engine(database)
+        service = PurchaseService(engine, api.clock)
+        try:
+            outcomes = await gather(
+                *(
+                    service.edit(token, saved.id, edit.submission_id, 1, edit.draft())
+                    for edit in edits
+                ),
+                return_exceptions=True,
+            )
+            assert (
+                sum(isinstance(outcome, PurchaseVersionConflictError) for outcome in outcomes) == 1
+            )
+            return [
+                outcome.version
+                for outcome in outcomes
+                if outcome is not None and not isinstance(outcome, BaseException)
+            ]
+        finally:
+            await engine.dispose()
+
+    assert run(edit_both()) == [2]
+
+
+def test_purchase_delete_checks_role_version_and_replays_after_removal(
+    purchase_api: PurchaseTestApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = purchase_api
+    admin, member, other = (
+        api.login(account) for account in (DEMO_ADMIN, DEMO_MEMBER, DEMO_OTHER_ADMIN)
+    )
+    create = CreatePurchaseRequest(
+        submission_id=api.issue(admin),
+        name="Покупка для удаления",
+        amount_kopecks=150,
+        purchased_on=HOME_TODAY,
+        category_id=api.form(admin).categories[0].id,
+    )
+    purchase = api.save(admin, create)
+    target = f"/purchases/{purchase.id}"
+    draft = create.model_dump(mode="json")
+    edit = {
+        **draft,
+        "submission_id": str(api.issue(member)),
+        "expected_version": 1,
+        "amount_kopecks": 200,
+    }
+    assert api.client.post(f"{target}/edit", headers=headers(member), json=edit).status_code == 200
+
+    def remove(token: str, version: int, submission: UUID | None = None) -> tuple[int, object]:
+        command = {
+            "submission_id": str(submission or api.issue(token)),
+            "expected_version": version,
+        }
+        response = api.client.post(f"{target}/delete", headers=headers(token), json=command)
+        return response.status_code, response.json()
+
+    assert remove(member, 2) == (403, {"code": "purchase_delete_forbidden"})
+    assert remove(other, 2) == (404, {"code": "purchase_not_found"})
+    assert remove(admin, 1) == (409, {"code": "purchase_version_conflict"})
+    assert remove(admin, 2, create.submission_id) == (409, {"code": "purchase_result_unavailable"})
+    assert [item.amount_kopecks for item in api.items(admin) if item.id == purchase.id] == [200]
+
+    submission = api.issue(admin)
+    flush = Session.flush
+
+    def fail_after_deletion(session: Session, objects: Sequence[object] | None = None) -> None:
+        deleting_purchase = any(isinstance(item, Purchase) for item in session.deleted)
+        flush(session, objects)
+        if deleting_purchase:
+            raise RuntimeError("Simulated failure after deleting the purchase, before commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "flush", fail_after_deletion)
+        assert remove(admin, 2, submission)[0] == 500
+    assert purchase.id in {item.id for item in api.items(member)}
+
+    assert remove(admin, 2, submission) == (200, {"deleted": True})
+    assert remove(admin, 2, submission) == (200, {"deleted": True})
+    assert remove(admin, 1, submission) == (409, {"code": "purchase_result_unavailable"})
+    assert remove(admin, 2) == (404, {"code": "purchase_not_found"})
+    assert purchase.id not in {item.id for item in api.items(member)}
+
+    replay = api.client.post(f"{target}/edit", headers=headers(member), json=edit)
+    assert replay.status_code == 200 and replay.json() == {"details": None}
+    new_edit = {**edit, "submission_id": str(api.issue(member)), "expected_version": 2}
+    assert api.client.post(f"{target}/edit", headers=headers(member), json=new_edit).json() == {
+        "code": "purchase_not_found"
+    }
+    assert api.client.post("/purchases", headers=headers(admin), json=draft).json() == {
+        "code": "purchase_result_unavailable"
+    }
 
 
 def test_purchase_retries_and_rollback(

@@ -212,6 +212,11 @@ class SessionRevocationTest {
             owner: PurchaseOwner,
             purchase: Purchase,
         ): Unit = error("Unexpected cache write")
+
+        override suspend fun remove(
+            owner: PurchaseOwner,
+            purchaseId: Long,
+        ): Unit = error("Unexpected cache removal")
     }
 
     private companion object {

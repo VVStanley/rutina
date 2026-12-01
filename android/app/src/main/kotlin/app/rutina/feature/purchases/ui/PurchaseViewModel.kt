@@ -10,6 +10,7 @@ import app.rutina.feature.auth.data.SessionAccess
 import app.rutina.feature.purchases.data.ConfirmedPurchase
 import app.rutina.feature.purchases.data.NewPurchase
 import app.rutina.feature.purchases.data.Purchase
+import app.rutina.feature.purchases.data.PurchaseDetails
 import app.rutina.feature.purchases.data.PurchaseOptions
 import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.PurchaseResult
@@ -23,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.math.BigDecimal
 import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
@@ -41,6 +43,27 @@ internal data class PendingPurchase(
     val purchase: NewPurchase,
 )
 
+internal data class DraftReference(
+    val draft: Draft,
+    val options: PurchaseOptions?,
+)
+
+internal data class EditConflict(
+    val latest: PurchaseDetails? = null,
+    val loading: Boolean = false,
+    val failed: Boolean = false,
+)
+
+internal sealed interface Deletion {
+    data object Confirm : Deletion
+
+    data object Submitting : Deletion
+
+    data class Unknown(
+        val submissionId: UUID,
+    ) : Deletion
+}
+
 internal enum class PurchaseMessage {
     OPTIONS_FAILED,
     CONNECTION_FAILED,
@@ -54,6 +77,13 @@ internal enum class PurchaseMessage {
     SAVE_REJECTED,
     UNKNOWN_RESULT,
     RESULT_UNAVAILABLE,
+    DETAILS_FAILED,
+    EDIT_CONFLICT,
+    EDIT_REMOVED,
+    PURCHASE_REMOVED,
+    DELETE_CHANGED,
+    DELETE_FORBIDDEN,
+    EDIT_SAVED_THEN_REMOVED,
 }
 
 internal sealed interface PurchasePage {
@@ -63,6 +93,10 @@ internal sealed interface PurchasePage {
 
     data class Detail(
         val id: Long,
+        val details: PurchaseDetails? = null,
+        val loading: Boolean = false,
+        val deletion: Deletion? = null,
+        val message: PurchaseMessage? = null,
     ) : PurchasePage
 
     data class Form(
@@ -75,8 +109,12 @@ internal sealed interface PurchasePage {
         val submitting: Boolean = false,
         val pending: PendingPurchase? = null,
         val message: PurchaseMessage? = null,
+        val baseline: PurchaseDetails? = null,
+        val conflict: EditConflict? = null,
+        val earlierDraft: DraftReference? = null,
     ) : PurchasePage {
         val uncertain: Boolean get() = pending != null || message == PurchaseMessage.RESULT_UNAVAILABLE
+        val editable: Boolean get() = !submitting && !uncertain && conflict == null && message != PurchaseMessage.EDIT_REMOVED
     }
 }
 
@@ -89,6 +127,7 @@ internal data class PurchaseState(
     val refreshFailed: Boolean = false,
     val homeNotConfigured: Boolean = false,
     val cacheWriteFailed: Boolean = false,
+    val notice: PurchaseMessage? = null,
 )
 
 internal class PurchaseViewModel(
@@ -100,6 +139,7 @@ internal class PurchaseViewModel(
 
     private var listJob: Job? = null
     private var optionsJob: Job? = null
+    private var detailsJob: Job? = null
     private var saveJob: Job? = null
     private var activeAccess = sessionAccess.value
 
@@ -126,6 +166,7 @@ internal class PurchaseViewModel(
                         if (hasAccess()) {
                             mutableState.update {
                                 it.copy(
+                                    page = it.page.afterListRefresh(snapshot.purchases),
                                     purchases = snapshot.purchases,
                                     refreshedAt = snapshot.refreshedAt,
                                     homeNotConfigured = false,
@@ -173,16 +214,155 @@ internal class PurchaseViewModel(
     }
 
     fun openDetail(id: Long) {
-        mutableState.update { it.copy(page = PurchasePage.Detail(id)) }
+        if (!hasAccess()) return
+        mutableState.update { it.copy(page = PurchasePage.Detail(id), notice = null) }
+        refreshDetails()
     }
 
     fun closeDetail() {
+        val detail = detail() ?: return
+        if (detail.deletion == Deletion.Submitting) return
+        detailsJob?.cancel()
         mutableState.update { it.copy(page = PurchasePage.List) }
     }
 
+    fun updateListAfterDelete() {
+        if (detail()?.message != PurchaseMessage.RESULT_UNAVAILABLE) return
+        closeDetail()
+        refresh()
+    }
+
+    fun refreshDetails() = loadDetails()
+
+    private fun loadDetails(afterRefresh: PurchaseMessage? = null) {
+        if (!hasAccess()) return
+        val detail = detail() ?: return
+        if (detail.loading || detail.deletion != null) return
+        updateDetail { it.copy(loading = true, details = null, message = null) }
+        detailsJob =
+            viewModelScope.launch {
+                val result = repository.details(detail.id)
+                ensureActiveSession()
+                when (result) {
+                    is PurchaseResult.Success -> {
+                        updateDisplayed(detail.id, result.value.purchase)
+                        updateDetail { it.copy(details = result.value, loading = false, message = afterRefresh) }
+                    }
+
+                    PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND) -> {
+                        updateDisplayed(detail.id, null)
+                        updateDetail { it.copy(loading = false, message = PurchaseMessage.PURCHASE_REMOVED) }
+                    }
+
+                    else -> {
+                        updateDetail { it.copy(loading = false, message = PurchaseMessage.DETAILS_FAILED) }
+                    }
+                }
+            }
+    }
+
+    fun openEdit() {
+        if (!hasAccess() || mutableState.value.suspendedForm != null) return
+        val page = detail() ?: return
+        val details = page.details ?: return
+        if (page.deletion != null) return
+        mutableState.update { it.copy(page = PurchasePage.Form(draft = details.purchase.toDraft(), baseline = details)) }
+        refreshOptions()
+    }
+
+    fun askDelete() {
+        if (!hasAccess()) return
+        updateDetail {
+            if (it.details?.canDelete == true && it.deletion == null) {
+                it.copy(deletion = Deletion.Confirm, message = null)
+            } else {
+                it
+            }
+        }
+    }
+
+    fun cancelDelete() {
+        updateDetail { if (it.deletion == Deletion.Confirm) it.copy(deletion = null) else it }
+    }
+
+    fun confirmDelete() {
+        if (!hasAccess()) return
+        val page = detail() ?: return
+        val details = page.details ?: return
+        if (page.deletion != Deletion.Confirm || !details.canDelete) return
+        updateDetail { it.copy(deletion = Deletion.Submitting) }
+        saveJob =
+            viewModelScope.launch {
+                val result = repository.issueSubmission()
+                ensureActiveSession()
+                when (result) {
+                    is PurchaseResult.Success -> submitDelete(details, result.value, checking = false)
+                    else -> updateDetail { it.copy(deletion = null, message = result.connectionMessage()) }
+                }
+            }
+    }
+
+    fun checkDeleteResult() {
+        if (!hasAccess()) return
+        val page = detail() ?: return
+        val pending = page.deletion as? Deletion.Unknown ?: return
+        val details = page.details ?: return
+        updateDetail { it.copy(deletion = Deletion.Submitting) }
+        saveJob = viewModelScope.launch { submitDelete(details, pending.submissionId, checking = true) }
+    }
+
+    private suspend fun submitDelete(
+        details: PurchaseDetails,
+        submissionId: UUID,
+        checking: Boolean,
+    ) {
+        val result = repository.delete(details.purchase.id, details.version, submissionId)
+        ensureActiveSession()
+        when (result) {
+            is PurchaseResult.Success -> {
+                onSaved(result.value)
+            }
+
+            PurchaseResult.Unknown -> {
+                deleteUnknown(submissionId)
+            }
+
+            PurchaseResult.Unavailable -> {
+                if (checking) {
+                    deleteUnknown(submissionId)
+                } else {
+                    updateDetail { it.copy(deletion = null, message = PurchaseMessage.DETAILS_FAILED) }
+                }
+            }
+
+            is PurchaseResult.Rejected -> {
+                val message =
+                    when (result.code) {
+                        ErrorCode.PURCHASE_VERSION_CONFLICT -> PurchaseMessage.DELETE_CHANGED
+                        ErrorCode.PURCHASE_DELETE_FORBIDDEN -> PurchaseMessage.DELETE_FORBIDDEN
+                        ErrorCode.PURCHASE_NOT_FOUND -> PurchaseMessage.PURCHASE_REMOVED
+                        ErrorCode.PURCHASE_RESULT_UNAVAILABLE -> PurchaseMessage.RESULT_UNAVAILABLE
+                        ErrorCode.PURCHASE_HOME_NOT_CONFIGURED -> PurchaseMessage.HOME_NOT_CONFIGURED
+                        else -> PurchaseMessage.DETAILS_FAILED
+                    }
+                updateDetail { it.copy(details = null, deletion = null, message = message) }
+                when (message) {
+                    PurchaseMessage.DELETE_CHANGED -> loadDetails(message)
+                    PurchaseMessage.PURCHASE_REMOVED -> updateDisplayed(details.purchase.id, null)
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    private fun deleteUnknown(submissionId: UUID) {
+        updateDetail { it.copy(deletion = Deletion.Unknown(submissionId), message = PurchaseMessage.UNKNOWN_RESULT) }
+    }
+
     fun openForm() {
-        val page = mutableState.value.page
-        if (page is PurchasePage.Form) return
+        val state = mutableState.value
+        val page = state.page
+        if (page is PurchasePage.Form || state.suspendedForm != null) return
         mutableState.update { it.copy(page = PurchasePage.Form(returnsHome = page == PurchasePage.Home)) }
         refreshOptions()
     }
@@ -191,14 +371,83 @@ internal class PurchaseViewModel(
         val form = form() ?: return
         if (form.submitting) return
         optionsJob?.cancel()
+        detailsJob?.cancel()
+        val baseline = form.baseline
+        if (baseline != null && form.message != PurchaseMessage.EDIT_REMOVED) {
+            openDetail(baseline.purchase.id)
+            return
+        }
         val previous = if (form.returnsHome) PurchasePage.Home else PurchasePage.List
         mutableState.update { it.copy(page = previous) }
     }
 
     fun edit(transform: (Draft) -> Draft) {
         updateForm {
-            if (it.uncertain || it.submitting) it else it.copy(draft = transform(it.draft))
+            if (it.editable) it.copy(draft = transform(it.draft)) else it
         }
+    }
+
+    fun viewCurrentPurchase() {
+        if (!hasAccess()) return
+        val form = form() ?: return
+        val conflict = form.conflict ?: return
+        val baseline = form.baseline ?: return
+        if (conflict.loading) return
+        val id = baseline.purchase.id
+        updateForm { it.copy(conflict = EditConflict(loading = true)) }
+        detailsJob =
+            viewModelScope.launch {
+                val result = repository.details(id)
+                ensureActiveSession()
+                when (result) {
+                    is PurchaseResult.Success -> {
+                        updateDisplayed(id, result.value.purchase)
+                        updateForm { it.copy(conflict = EditConflict(latest = result.value)) }
+                    }
+
+                    PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND) -> {
+                        editRemoved(id)
+                    }
+
+                    else -> {
+                        updateForm { it.copy(conflict = EditConflict(failed = true)) }
+                    }
+                }
+            }
+    }
+
+    fun keepCurrentPurchase() {
+        if (!hasAccess()) return
+        val latest = form()?.conflict?.latest ?: return
+        mutableState.update {
+            it.copy(page = PurchasePage.Detail(latest.purchase.id, details = latest).afterListRefresh(it.purchases))
+        }
+    }
+
+    fun editCurrentPurchase() {
+        if (!hasAccess()) return
+        val current = form() ?: return
+        val latest = current.conflict?.latest ?: return
+        updateForm {
+            it.copy(
+                baseline = latest,
+                conflict = null,
+                draft = latest.purchase.toDraft(),
+                earlierDraft = DraftReference(current.draft, current.options),
+                message = null,
+                options = null,
+                recipientNeedsChoice = false,
+            )
+        }
+        refreshOptions()
+    }
+
+    fun createFromRemoved() {
+        if (!hasAccess()) return
+        val form = form() ?: return
+        if (form.message != PurchaseMessage.EDIT_REMOVED) return
+        mutableState.update { it.copy(page = PurchasePage.Form(draft = form.draft, recipientNeedsChoice = form.recipientNeedsChoice)) }
+        refreshOptions()
     }
 
     fun refreshOptions() = loadOptions(openDatePicker = false)
@@ -220,7 +469,7 @@ internal class PurchaseViewModel(
 
     fun selectRecipient(id: Long?) {
         updateForm { form ->
-            if (form.uncertain || form.submitting || form.loadingOptions) {
+            if (!form.editable || form.loadingOptions) {
                 form
             } else {
                 form.copy(
@@ -235,7 +484,7 @@ internal class PurchaseViewModel(
     private fun loadOptions(openDatePicker: Boolean) {
         if (!hasAccess()) return
         val current = form() ?: return
-        if (current.loadingOptions || current.submitting || current.uncertain || current.datePickerOpen) return
+        if (current.loadingOptions || !current.editable || current.datePickerOpen) return
         updateForm { it.copy(loadingOptions = true) }
         optionsJob =
             viewModelScope.launch {
@@ -292,7 +541,7 @@ internal class PurchaseViewModel(
         if (!hasAccess()) return
         val current = form() ?: return
         val options = current.options ?: return
-        if (current.submitting || current.loadingOptions || current.uncertain || current.datePickerOpen || current.recipientNeedsChoice) {
+        if (!current.editable || current.loadingOptions || current.datePickerOpen || current.recipientNeedsChoice) {
             return
         }
         val draft = current.draft
@@ -343,7 +592,7 @@ internal class PurchaseViewModel(
 
     fun startNewAfterUnknown() {
         updateForm {
-            if (it.message == PurchaseMessage.RESULT_UNAVAILABLE) it.copy(message = null) else it
+            if (it.baseline == null && it.message == PurchaseMessage.RESULT_UNAVAILABLE) it.copy(message = null) else it
         }
         refreshOptions()
     }
@@ -352,11 +601,18 @@ internal class PurchaseViewModel(
         pending: PendingPurchase,
         checking: Boolean,
     ) {
-        val result = repository.create(pending.id, pending.purchase)
+        val baseline = form()?.baseline
+        val result =
+            if (baseline == null) {
+                repository.create(pending.id, pending.purchase)
+            } else {
+                repository.edit(baseline.purchase.id, baseline.version, pending.id, pending.purchase)
+            }
         ensureActiveSession()
         when (result) {
             is PurchaseResult.Success -> {
-                onSaved(result.value)
+                val notice = PurchaseMessage.EDIT_SAVED_THEN_REMOVED.takeIf { result.value.purchase == null }
+                onSaved(result.value, notice)
             }
 
             PurchaseResult.Unknown -> {
@@ -368,6 +624,21 @@ internal class PurchaseViewModel(
             }
 
             is PurchaseResult.Rejected -> {
+                if (baseline != null && result.code == ErrorCode.PURCHASE_NOT_FOUND) {
+                    editRemoved(baseline.purchase.id)
+                    return
+                }
+                if (baseline != null && result.code == ErrorCode.PURCHASE_VERSION_CONFLICT) {
+                    updateForm {
+                        it.copy(
+                            submitting = false,
+                            pending = null,
+                            message = PurchaseMessage.EDIT_CONFLICT,
+                            conflict = EditConflict(),
+                        )
+                    }
+                    return
+                }
                 val (message, reload) =
                     when (result.code) {
                         ErrorCode.PURCHASE_RESULT_UNAVAILABLE -> PurchaseMessage.RESULT_UNAVAILABLE to false
@@ -397,14 +668,30 @@ internal class PurchaseViewModel(
         }
     }
 
-    private fun onSaved(confirmed: ConfirmedPurchase) {
+    private fun onSaved(
+        confirmed: ConfirmedPurchase,
+        notice: PurchaseMessage? = null,
+    ) {
         mutableState.update {
             it.copy(
                 page = PurchasePage.List,
-                purchases = orderedPurchases(listOf(confirmed.purchase) + it.purchases),
+                purchases = it.purchases.withPurchase(confirmed.purchaseId, confirmed.purchase),
                 cacheWriteFailed = it.cacheWriteFailed || !confirmed.cached,
+                notice = notice,
             )
         }
+    }
+
+    private fun editRemoved(purchaseId: Long) {
+        updateDisplayed(purchaseId, null)
+        updateForm { it.copy(submitting = false, pending = null, conflict = null, message = PurchaseMessage.EDIT_REMOVED) }
+    }
+
+    private fun updateDisplayed(
+        purchaseId: Long,
+        purchase: Purchase?,
+    ) {
+        mutableState.update { it.copy(purchases = it.purchases.withPurchase(purchaseId, purchase)) }
     }
 
     private fun unknown(pending: PendingPurchase) {
@@ -421,6 +708,7 @@ internal class PurchaseViewModel(
         activeAccess = latest
         listJob?.cancel()
         optionsJob?.cancel()
+        detailsJob?.cancel()
         saveJob?.cancel()
         mutableState.value = PurchaseState()
     }
@@ -434,9 +722,18 @@ internal class PurchaseViewModel(
 
     private fun form(): PurchasePage.Form? = mutableState.value.page as? PurchasePage.Form
 
+    private fun detail(): PurchasePage.Detail? = mutableState.value.page as? PurchasePage.Detail
+
     private fun updateForm(transform: (PurchasePage.Form) -> PurchasePage.Form) {
         mutableState.update { state ->
             val page = state.page as? PurchasePage.Form
+            if (page == null) state else state.copy(page = transform(page))
+        }
+    }
+
+    private fun updateDetail(transform: (PurchasePage.Detail) -> PurchasePage.Detail) {
+        mutableState.update { state ->
+            val page = state.page as? PurchasePage.Detail
             if (page == null) state else state.copy(page = transform(page))
         }
     }
@@ -448,6 +745,39 @@ internal class PurchaseViewModel(
         ): ViewModelProvider.Factory = viewModelFactory { initializer { PurchaseViewModel(repository, sessionAccess) } }
     }
 }
+
+private fun PurchasePage.afterListRefresh(purchases: List<Purchase>): PurchasePage {
+    if (this !is PurchasePage.Detail || details == null || deletion == Deletion.Submitting || deletion is Deletion.Unknown) {
+        return this
+    }
+    val current = purchases.find { it.id == id }
+    if (current == details.purchase) return this
+    return copy(
+        details = null,
+        deletion = null,
+        message =
+            when {
+                current == null -> PurchaseMessage.PURCHASE_REMOVED
+                deletion == Deletion.Confirm -> PurchaseMessage.DELETE_CHANGED
+                else -> null
+            },
+    )
+}
+
+private fun Purchase.toDraft(): Draft =
+    Draft(
+        name = name,
+        amount = BigDecimal.valueOf(amountKopecks, 2).toPlainString(),
+        date = purchasedOn,
+        categoryId = category.id,
+        recipientId = recipient?.id,
+        comment = comment.orEmpty(),
+    )
+
+private fun List<Purchase>.withPurchase(
+    purchaseId: Long,
+    purchase: Purchase?,
+): List<Purchase> = orderedPurchases(listOfNotNull(purchase) + filterNot { it.id == purchaseId })
 
 private fun PurchaseResult<*>.optionsMessage(): PurchaseMessage =
     if (this == PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)) {

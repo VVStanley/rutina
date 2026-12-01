@@ -74,6 +74,24 @@ class RoomPurchaseCacheTest {
             }
         }
 
+    @Test
+    fun confirmedEditAndRemovalAreScopedAndPreserveTheRefreshTimestamp() =
+        runBlocking(Dispatchers.IO) {
+            val otherAccount = PurchaseOwner(2, OWNER.homeId)
+            val original = PurchaseSnapshot(listOf(ITEM), STAMP)
+            val edited = ITEM.copy(amountKopecks = 100)
+            cache.replace(OWNER, original)
+            cache.replace(otherAccount, original)
+            cache.save(OWNER, edited)
+            assertEquals(PurchaseSnapshot(listOf(edited), STAMP), cache.read(OWNER))
+
+            cache.remove(OWNER, edited.id)
+            database.close()
+            openDatabase()
+            assertEquals(PurchaseSnapshot(emptyList(), STAMP), cache.read(OWNER))
+            assertEquals(original, cache.read(otherAccount))
+        }
+
     private companion object {
         val OWNER = PurchaseOwner(1, 1)
         val STAMP: Instant = Instant.parse("2026-11-30T06:00:00Z")

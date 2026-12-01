@@ -1,21 +1,28 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Response, Security, status
+from fastapi import APIRouter, Path, Response, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from rutina.errors import ErrorResponse
 from rutina.features.purchases.schemas import (
     CreatePurchaseRequest,
+    DeletePurchaseRequest,
+    DeletePurchaseResponse,
+    EditPurchaseRequest,
+    EditPurchaseResponse,
+    PurchaseDetailsResponse,
     PurchaseFormResponse,
     PurchaseListResponse,
     PurchaseResponse,
     PurchaseSubmissionResponse,
 )
 from rutina.features.purchases.service import PurchaseService
+from rutina.features.purchases.types import MAX_AMOUNT_KOPECKS
 from rutina.observability import REQUEST_ID_HEADER
 
 bearer = HTTPBearer(auto_error=False)
 Credentials = Annotated[HTTPAuthorizationCredentials | None, Security(bearer)]
+PurchaseId = Annotated[int, Path(gt=0, le=MAX_AMOUNT_KOPECKS)]
 
 
 def token_from(credentials: HTTPAuthorizationCredentials | None, response: Response) -> str | None:
@@ -91,5 +98,62 @@ def build_purchase_router(service: PurchaseService) -> APIRouter:
             token_from(credentials, response), body.submission_id, body.draft()
         )
         return PurchaseResponse.model_validate(item)
+
+    @router.get(
+        "/{purchase_id}",
+        responses={404: {"model": ErrorResponse, "description": "Purchase unavailable"}},
+    )
+    async def purchase_details(
+        purchase_id: PurchaseId, credentials: Credentials, response: Response
+    ) -> PurchaseDetailsResponse:
+        details = await service.details(token_from(credentials, response), purchase_id)
+        return PurchaseDetailsResponse.model_validate(details)
+
+    @router.post(
+        "/{purchase_id}/edit",
+        responses={
+            404: {"model": ErrorResponse, "description": "Purchase unavailable"},
+            409: {"model": ErrorResponse, "description": "Conflict or submission unavailable"},
+            422: {"model": ErrorResponse, "description": "Invalid purchase fields or date"},
+        },
+    )
+    async def edit_purchase(
+        purchase_id: PurchaseId,
+        credentials: Credentials,
+        response: Response,
+        body: EditPurchaseRequest,
+    ) -> EditPurchaseResponse:
+        details = await service.edit(
+            token_from(credentials, response),
+            purchase_id,
+            body.submission_id,
+            body.expected_version,
+            body.draft(),
+        )
+        return EditPurchaseResponse(
+            details=PurchaseDetailsResponse.model_validate(details) if details is not None else None
+        )
+
+    @router.post(
+        "/{purchase_id}/delete",
+        responses={
+            403: {"model": ErrorResponse, "description": "Deletion forbidden or home unavailable"},
+            404: {"model": ErrorResponse, "description": "Purchase unavailable"},
+            409: {"model": ErrorResponse, "description": "Conflict or submission unavailable"},
+        },
+    )
+    async def delete_purchase(
+        purchase_id: PurchaseId,
+        credentials: Credentials,
+        response: Response,
+        body: DeletePurchaseRequest,
+    ) -> DeletePurchaseResponse:
+        await service.delete(
+            token_from(credentials, response),
+            purchase_id,
+            body.submission_id,
+            body.expected_version,
+        )
+        return DeletePurchaseResponse()
 
     return router

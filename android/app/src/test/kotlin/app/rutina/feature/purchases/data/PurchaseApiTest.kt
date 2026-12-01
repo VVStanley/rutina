@@ -97,6 +97,65 @@ class PurchaseApiTest {
         }
 
     @Test
+    fun editRetrySendsTheSameVersionAndSubmissionAndReadsTheCurrentPurchase() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val client = server.client()
+                val details = PurchaseDetails(PURCHASE, 2, true)
+                val detailsBody = """{"purchase":$PURCHASE_JSON,"version":2,"can_delete":true}"""
+
+                server.reply(200, detailsBody)
+                assertEquals(PurchaseResult.Success(details), client.details(PURCHASE.id))
+                assertEquals("GET /purchases/${PURCHASE.id}", server.request().operation)
+
+                server.dropResponse()
+                assertEquals(PurchaseResult.Unknown, client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT))
+                val original = server.request()
+                assertEquals("POST /purchases/${PURCHASE.id}/edit", original.operation)
+                val body = JSONObject(original.body)
+                assertEquals(1L, body.getLong("expected_version"))
+                assertEquals(SUBMISSION_ID.toString(), body.getString("submission_id"))
+
+                server.reply(200, """{"details":$detailsBody}""")
+                assertEquals(PurchaseResult.Success(EditedPurchase(details)), client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT))
+                assertEquals(original, server.request())
+
+                server.reply(200, """{"details":null}""")
+                assertEquals(PurchaseResult.Success(EditedPurchase(null)), client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT))
+                assertEquals(original, server.request())
+
+                server.reply(409, """{"code":"purchase_version_conflict"}""")
+                assertEquals(
+                    PurchaseResult.Rejected(ErrorCode.PURCHASE_VERSION_CONFLICT),
+                    client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT),
+                )
+            }
+        }
+
+    @Test
+    fun deleteNeedsAConfirmedResponseAndRetriesTheSameCommand() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val client = server.client()
+                server.reply(403, """{"code":"purchase_delete_forbidden"}""")
+                assertEquals(PurchaseResult.Rejected(ErrorCode.PURCHASE_DELETE_FORBIDDEN), client.delete(PURCHASE.id, 2, SUBMISSION_ID))
+                val original = server.request()
+                assertEquals("POST /purchases/${PURCHASE.id}/delete", original.operation)
+                val body = JSONObject(original.body)
+                assertEquals(2L, body.getLong("expected_version"))
+                assertEquals(SUBMISSION_ID.toString(), body.getString("submission_id"))
+
+                server.dropResponse()
+                assertEquals(PurchaseResult.Unknown, client.delete(PURCHASE.id, 2, SUBMISSION_ID))
+                assertEquals(original, server.request())
+
+                server.reply(200, """{"deleted":true}""")
+                assertEquals(PurchaseResult.Success(Unit), client.delete(PURCHASE.id, 2, SUBMISSION_ID))
+                assertEquals(original, server.request())
+            }
+        }
+
+    @Test
     fun untrustworthySaveResponsesLeaveTheResultUnknown() =
         runBlocking {
             PurchaseServer().use { server ->

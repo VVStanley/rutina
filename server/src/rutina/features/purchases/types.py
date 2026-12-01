@@ -56,3 +56,10 @@ class PurchasedItem:
     category: PurchaseOption
     recipient: PurchaseOption | None
     comment: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseDetails:
+    purchase: PurchasedItem
+    version: int
+    can_delete: bool

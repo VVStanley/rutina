@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
@@ -51,6 +51,15 @@ class PurchaseOptionResponse(BaseModel):
     name: str
 
 
+class EditPurchaseRequest(CreatePurchaseRequest):
+    expected_version: PositiveId
+
+
+class DeletePurchaseRequest(BaseModel):
+    submission_id: UUID
+    expected_version: PositiveId
+
+
 class PurchaseFormResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -79,3 +88,19 @@ class PurchaseResponse(BaseModel):
 
 class PurchaseListResponse(BaseModel):
     purchases: list[PurchaseResponse]
+
+
+class PurchaseDetailsResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    purchase: PurchaseResponse
+    version: int
+    can_delete: bool
+
+
+class EditPurchaseResponse(BaseModel):
+    details: PurchaseDetailsResponse | None
+
+
+class DeletePurchaseResponse(BaseModel):
+    deleted: Literal[True] = True

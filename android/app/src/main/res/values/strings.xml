@@ -32,7 +32,7 @@
     <string name="purchase_refresh_list">Refresh purchase list</string>
     <string name="purchase_refresh_failed">Could not refresh.</string>
     <string name="purchase_refresh_failed_cached">Could not refresh. Saved purchases are available.</string>
-    <string name="purchase_cache_write_failed">Purchase saved on the server. Refresh the list to update the copy on this phone.</string>
+    <string name="purchase_cache_write_failed">The server confirmed the change. Refresh the list to update the copy on this phone.</string>
     <string name="purchase_updated">Updated %1$s</string>
     <string name="purchase_bought_list">Purchased</string>
     <string name="purchase_bought">Purchased</string>
@@ -66,4 +66,25 @@
     <string name="purchase_save_rejected">Could not save the purchase. Check the fields.</string>
     <string name="purchase_unknown">Confirmation was not received. The change may have been saved.</string>
     <string name="purchase_result_unavailable">The result can no longer be confirmed or safely retried. Refresh the purchase list.</string>
+    <string name="purchase_edit">Edit</string>
+    <string name="purchase_edit_title">Edit purchase</string>
+    <string name="purchase_delete">Delete</string>
+    <string name="purchase_cancel">Cancel</string>
+    <string name="purchase_delete_question">Delete purchase?</string>
+    <string name="purchase_delete_description">“%1$s” will be permanently deleted and removed from expenses.</string>
+    <string name="purchase_delete_changed">The purchase changed. Review the current details and confirm deletion again.</string>
+    <string name="purchase_delete_forbidden">Only the home administrator can delete purchases.</string>
+    <string name="purchase_details_failed">Could not load the current purchase. Check the connection and try again.</string>
+    <string name="purchase_edit_conflict">This purchase changed on another device. Your edits have not been saved.</string>
+    <string name="purchase_current">Current purchase</string>
+    <string name="purchase_your_input">Your input</string>
+    <string name="purchase_earlier_input">Your earlier input</string>
+    <string name="purchase_current_failed">Could not load the current purchase. Your input is still in the open form.</string>
+    <string name="purchase_view_current">View current purchase</string>
+    <string name="purchase_edit_current">Edit current purchase</string>
+    <string name="purchase_keep_current">Keep current purchase</string>
+    <string name="purchase_edit_removed">This purchase was deleted. The changes cannot be saved.</string>
+    <string name="purchase_removed">This purchase is no longer available.</string>
+    <string name="purchase_edit_saved_then_removed">The edit was saved. The purchase was later deleted.</string>
+    <string name="purchase_create_from_removed">Create a new purchase</string>
 </resources>

@@ -66,10 +66,12 @@ async def list_purchases(
 
 
 async def get_purchase(
-    session: AsyncSession, home_id: int, purchase_id: int
-) -> tuple[Purchase, str, str | None]:
+    session: AsyncSession, home_id: int, purchase_id: int, *, lock: bool = False
+) -> tuple[Purchase, str, str | None] | None:
     query = _select_purchases(home_id).where(Purchase.id == purchase_id)
-    return (await session.execute(query)).tuples().one()
+    if lock:
+        query = query.with_for_update(of=Purchase)
+    return (await session.execute(query)).tuples().one_or_none()
 
 
 async def lock_submission(

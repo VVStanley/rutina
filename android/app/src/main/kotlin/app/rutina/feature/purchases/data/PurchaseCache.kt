@@ -33,6 +33,11 @@ internal interface PurchaseCache {
         owner: PurchaseOwner,
         purchase: Purchase,
     )
+
+    suspend fun remove(
+        owner: PurchaseOwner,
+        purchaseId: Long,
+    )
 }
 
 @Entity(tableName = "cached_purchases", primaryKeys = ["account_id", "home_id", "purchase_id"])
@@ -81,6 +86,13 @@ internal interface PurchaseCacheQueries {
         homeId: Long,
     )
 
+    @Query("DELETE FROM cached_purchases WHERE account_id = :accountId AND home_id = :homeId AND purchase_id = :purchaseId")
+    suspend fun remove(
+        accountId: Long,
+        homeId: Long,
+        purchaseId: Long,
+    )
+
     @Upsert
     suspend fun upsert(purchases: List<CachedPurchase>)
 
@@ -116,6 +128,13 @@ internal class RoomPurchaseCache(
         purchase: Purchase,
     ) {
         queries.upsert(listOf(purchase.cachedFor(owner)))
+    }
+
+    override suspend fun remove(
+        owner: PurchaseOwner,
+        purchaseId: Long,
+    ) {
+        queries.remove(owner.accountId, owner.homeId, purchaseId)
     }
 }
 

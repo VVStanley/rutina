@@ -32,7 +32,7 @@
     <string name="purchase_refresh_list">Обновить список покупок</string>
     <string name="purchase_refresh_failed">Не удалось обновить.</string>
     <string name="purchase_refresh_failed_cached">Не удалось обновить. Доступен просмотр сохранённых покупок.</string>
-    <string name="purchase_cache_write_failed">Покупка сохранена на сервере. Обновите список, чтобы обновить копию на телефоне.</string>
+    <string name="purchase_cache_write_failed">Сервер подтвердил изменение. Обновите список, чтобы обновить копию на телефоне.</string>
     <string name="purchase_updated">Обновлено %1$s</string>
     <string name="purchase_bought_list">Купленные</string>
     <string name="purchase_bought">Куплена</string>
@@ -66,4 +66,25 @@
     <string name="purchase_save_rejected">Не удалось сохранить покупку. Проверьте поля.</string>
     <string name="purchase_unknown">Не удалось получить подтверждение. Изменение могло сохраниться.</string>
     <string name="purchase_result_unavailable">Результат уже нельзя проверить и безопасно повторить. Обновите список покупок.</string>
+    <string name="purchase_edit">Редактировать</string>
+    <string name="purchase_edit_title">Редактировать покупку</string>
+    <string name="purchase_delete">Удалить</string>
+    <string name="purchase_cancel">Отмена</string>
+    <string name="purchase_delete_question">Удалить покупку?</string>
+    <string name="purchase_delete_description">«%1$s» будет удалена без возможности восстановления. Сумма будет исключена из расходов.</string>
+    <string name="purchase_delete_changed">Покупка изменилась. Проверьте актуальные данные и подтвердите удаление заново.</string>
+    <string name="purchase_delete_forbidden">Удалять покупки может только администратор дома.</string>
+    <string name="purchase_details_failed">Не удалось загрузить актуальную покупку. Проверьте подключение и повторите.</string>
+    <string name="purchase_edit_conflict">Запись уже изменена на другом устройстве. Ваши изменения пока не сохранены.</string>
+    <string name="purchase_current">Актуальная запись</string>
+    <string name="purchase_your_input">Ваш ввод</string>
+    <string name="purchase_earlier_input">Мой прежний ввод</string>
+    <string name="purchase_current_failed">Не удалось загрузить актуальную запись. Ваш ввод сохранён в открытой форме.</string>
+    <string name="purchase_view_current">Посмотреть актуальную запись</string>
+    <string name="purchase_edit_current">Редактировать актуальную</string>
+    <string name="purchase_keep_current">Оставить актуальную запись</string>
+    <string name="purchase_edit_removed">Запись удалена. Сохранить изменения нельзя.</string>
+    <string name="purchase_removed">Покупка больше недоступна.</string>
+    <string name="purchase_edit_saved_then_removed">Изменение сохранилось. Позже покупку удалили.</string>
+    <string name="purchase_create_from_removed">Создать новую запись</string>
 </resources>

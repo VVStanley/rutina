@@ -29,6 +29,16 @@ internal data class Purchase(
     val comment: String?,
 )
 
+internal data class PurchaseDetails(
+    val purchase: Purchase,
+    val version: Long,
+    val canDelete: Boolean,
+)
+
+internal data class EditedPurchase(
+    val details: PurchaseDetails?,
+)
+
 internal data class PurchaseOptions(
     val accountingStartsOn: LocalDate,
     val today: LocalDate,
@@ -70,6 +80,21 @@ internal interface PurchaseRemote {
         id: UUID,
         purchase: NewPurchase,
     ): PurchaseResult<Purchase>
+
+    suspend fun details(purchaseId: Long): PurchaseResult<PurchaseDetails>
+
+    suspend fun edit(
+        purchaseId: Long,
+        expectedVersion: Long,
+        id: UUID,
+        purchase: NewPurchase,
+    ): PurchaseResult<EditedPurchase>
+
+    suspend fun delete(
+        purchaseId: Long,
+        expectedVersion: Long,
+        id: UUID,
+    ): PurchaseResult<Unit>
 }
 
 internal class PurchaseApi(
@@ -98,17 +123,36 @@ internal class PurchaseApi(
     ): PurchaseResult<Purchase> =
         request(
             path = "/purchases",
-            body =
-                JSONObject()
-                    .put("submission_id", id.toString())
-                    .put("name", purchase.name)
-                    .put("amount_kopecks", purchase.amountKopecks)
-                    .put("purchased_on", purchase.purchasedOn.toString())
-                    .put("category_id", purchase.categoryId)
-                    .put("recipient_id", purchase.recipientId ?: JSONObject.NULL)
-                    .put("comment", purchase.comment),
+            body = purchase.body(id),
             parse = ::parsePurchase,
         )
+
+    override suspend fun details(purchaseId: Long): PurchaseResult<PurchaseDetails> =
+        request("/purchases/$purchaseId") { parseDetails(it, purchaseId) }
+
+    override suspend fun edit(
+        purchaseId: Long,
+        expectedVersion: Long,
+        id: UUID,
+        purchase: NewPurchase,
+    ): PurchaseResult<EditedPurchase> =
+        request("/purchases/$purchaseId/edit", purchase.body(id).put("expected_version", expectedVersion)) { response ->
+            when (val details = response.opt("details")) {
+                JSONObject.NULL -> EditedPurchase(null)
+                is JSONObject -> parseDetails(details, purchaseId)?.let(::EditedPurchase)
+                else -> null
+            }
+        }
+
+    override suspend fun delete(
+        purchaseId: Long,
+        expectedVersion: Long,
+        id: UUID,
+    ): PurchaseResult<Unit> =
+        request(
+            "/purchases/$purchaseId/delete",
+            JSONObject().put("submission_id", id.toString()).put("expected_version", expectedVersion),
+        ) { if (it.opt("deleted") == true) Unit else null }
 
     private suspend fun <T> request(
         path: String,
@@ -159,15 +203,31 @@ internal class PurchaseApi(
     }
 }
 
+private fun NewPurchase.body(id: UUID): JSONObject =
+    JSONObject()
+        .put("submission_id", id.toString())
+        .put("name", name)
+        .put("amount_kopecks", amountKopecks)
+        .put("purchased_on", purchasedOn.toString())
+        .put("category_id", categoryId)
+        .put("recipient_id", recipientId ?: JSONObject.NULL)
+        .put("comment", comment)
+
 private fun purchaseStatus(code: ErrorCode): Int? =
     when (code) {
         ErrorCode.AUTH_INVALID_SESSION -> HttpURLConnection.HTTP_UNAUTHORIZED
 
-        ErrorCode.AUTH_INACTIVE_ACCOUNT, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED -> HttpURLConnection.HTTP_FORBIDDEN
+        ErrorCode.AUTH_INACTIVE_ACCOUNT,
+        ErrorCode.PURCHASE_HOME_NOT_CONFIGURED,
+        ErrorCode.PURCHASE_DELETE_FORBIDDEN,
+        -> HttpURLConnection.HTTP_FORBIDDEN
+
+        ErrorCode.PURCHASE_NOT_FOUND -> HttpURLConnection.HTTP_NOT_FOUND
 
         ErrorCode.PURCHASE_CATEGORY_UNAVAILABLE,
         ErrorCode.PURCHASE_RECIPIENT_UNAVAILABLE,
         ErrorCode.PURCHASE_RESULT_UNAVAILABLE,
+        ErrorCode.PURCHASE_VERSION_CONFLICT,
         -> HttpURLConnection.HTTP_CONFLICT
 
         ErrorCode.INVALID_REQUEST, ErrorCode.PURCHASE_DATE_OUT_OF_RANGE -> 422
@@ -187,6 +247,17 @@ private fun parseOptions(body: JSONObject): PurchaseOptions? {
     val categories = body.optJSONArray("categories")?.readObjects(::parseOption) ?: return null
     val recipients = body.optJSONArray("recipients")?.readObjects(::parseOption) ?: return null
     return PurchaseOptions(start, today, categories, recipients)
+}
+
+private fun parseDetails(
+    body: JSONObject,
+    purchaseId: Long,
+): PurchaseDetails? {
+    val purchase = body.optJSONObject("purchase")?.let(::parsePurchase) ?: return null
+    if (purchase.id != purchaseId) return null
+    val version = body.readId("version") ?: return null
+    val canDelete = body.opt("can_delete") as? Boolean ?: return null
+    return PurchaseDetails(purchase, version, canDelete)
 }
 
 private fun parsePurchase(body: JSONObject): Purchase? {

@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
+from hashlib import sha256
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -16,16 +17,20 @@ from rutina.db.queries.purchases import (
 )
 from rutina.db.session import connect
 from rutina.features.auth.service import require_session
-from rutina.features.auth.types import SessionContext
+from rutina.features.auth.types import AccountRole, SessionContext
 from rutina.features.purchases.errors import (
     CategoryUnavailableError,
     DateOutOfRangeError,
     HomeNotConfiguredError,
+    PurchaseDeleteForbiddenError,
+    PurchaseNotFoundError,
+    PurchaseVersionConflictError,
     RecipientUnavailableError,
     ResultUnavailableError,
 )
 from rutina.features.purchases.models import Category, FamilyCard, Purchase, PurchaseSubmission
 from rutina.features.purchases.types import (
+    PurchaseDetails,
     PurchasedItem,
     PurchaseDraft,
     PurchaseForm,
@@ -76,6 +81,14 @@ class PurchaseService:
             account, _, _ = await self._access(session, token)
             return [purchased_item(*row) for row in await list_purchases(session, account.home_id)]
 
+    async def details(self, token: str | None, purchase_id: int) -> PurchaseDetails:
+        async with connect(self._sessions) as session:
+            account, _, _ = await self._access(session, token)
+            row = await get_purchase(session, account.home_id, purchase_id)
+            if row is None:
+                raise PurchaseNotFoundError
+            return self._details(account, purchased_item(*row), row[0].version)
+
     async def form(self, token: str | None) -> PurchaseForm:
         async with connect(self._sessions) as session:
             account, starts_on, time_zone = await self._access(session, token)
@@ -107,33 +120,23 @@ class PurchaseService:
     ) -> PurchasedItem:
         async with connect(self._sessions) as session, session.begin():
             account, starts_on, time_zone = await self._access(session, token, write=True)
-            submission = await lock_submission(
-                session, submission_id, account.home_id, account.account_id
-            )
+            submission = await self._submission(session, account, submission_id)
             now = self._clock()
-            if submission is None or submission.expires_at <= now:
+            if submission.mutation_target_id is not None:
                 raise ResultUnavailableError
 
             fingerprint = draft.fingerprint()
             if submission.purchase_id is not None:
                 if submission.fingerprint != fingerprint:
                     raise ResultUnavailableError
-                return purchased_item(
-                    *(await get_purchase(session, account.home_id, submission.purchase_id))
-                )
+                row = await get_purchase(session, account.home_id, submission.purchase_id)
+                if row is None:
+                    raise ResultUnavailableError
+                return purchased_item(*row)
 
             if not starts_on <= draft.purchased_on <= now.astimezone(time_zone).date():
                 raise DateOutOfRangeError
-            category = await find_reference(session, account.home_id, draft.category_id, Category)
-            if category is None:
-                raise CategoryUnavailableError
-            recipient = None
-            if draft.recipient_id is not None:
-                recipient = await find_reference(
-                    session, account.home_id, draft.recipient_id, FamilyCard
-                )
-                if recipient is None:
-                    raise RecipientUnavailableError
+            category, recipient = await self._references(session, account.home_id, draft)
 
             purchase = Purchase(
                 home_id=account.home_id,
@@ -150,3 +153,102 @@ class PurchaseService:
             submission.purchase_id = purchase.id
             submission.fingerprint = fingerprint
             return purchased_item(purchase, category.name, recipient.name if recipient else None)
+
+    async def edit(
+        self,
+        token: str | None,
+        purchase_id: int,
+        submission_id: UUID,
+        expected_version: int,
+        draft: PurchaseDraft,
+    ) -> PurchaseDetails | None:
+        fingerprint = sha256(
+            f"edit:{purchase_id}:{expected_version}:".encode() + draft.fingerprint()
+        ).digest()
+        async with connect(self._sessions) as session, session.begin():
+            account, starts_on, time_zone = await self._access(session, token, write=True)
+            submission = await self._submission(session, account, submission_id)
+            applied = self._was_applied(submission, purchase_id, fingerprint)
+            row = await get_purchase(session, account.home_id, purchase_id, lock=not applied)
+            if applied:
+                return self._details(account, purchased_item(*row), row[0].version) if row else None
+
+            if row is None:
+                raise PurchaseNotFoundError
+            purchase = row[0]
+            if purchase.version != expected_version:
+                raise PurchaseVersionConflictError
+            if not starts_on <= draft.purchased_on <= self._clock().astimezone(time_zone).date():
+                raise DateOutOfRangeError
+            category, recipient = await self._references(session, account.home_id, draft)
+
+            purchase.name = draft.name
+            purchase.amount_kopecks = draft.amount_kopecks
+            purchase.purchased_on = draft.purchased_on
+            purchase.category_id = category.id
+            purchase.recipient_id = draft.recipient_id
+            purchase.comment = draft.comment
+            purchase.version += 1
+            submission.mutation_target_id = purchase_id
+            submission.fingerprint = fingerprint
+            item = purchased_item(purchase, category.name, recipient.name if recipient else None)
+            return self._details(account, item, purchase.version)
+
+    async def delete(
+        self, token: str | None, purchase_id: int, submission_id: UUID, expected_version: int
+    ) -> None:
+        fingerprint = sha256(f"delete:{purchase_id}:{expected_version}".encode()).digest()
+        async with connect(self._sessions) as session, session.begin():
+            account, _, _ = await self._access(session, token, write=True)
+            if account.role != AccountRole.ADMINISTRATOR:
+                raise PurchaseDeleteForbiddenError
+            submission = await self._submission(session, account, submission_id)
+            if self._was_applied(submission, purchase_id, fingerprint):
+                return
+
+            row = await get_purchase(session, account.home_id, purchase_id, lock=True)
+            if row is None:
+                raise PurchaseNotFoundError
+            purchase = row[0]
+            if purchase.version != expected_version:
+                raise PurchaseVersionConflictError
+
+            await session.delete(purchase)
+            submission.mutation_target_id = purchase_id
+            submission.fingerprint = fingerprint
+
+    async def _submission(
+        self, session: AsyncSession, account: SessionContext, submission_id: UUID
+    ) -> PurchaseSubmission:
+        submission = await lock_submission(
+            session, submission_id, account.home_id, account.account_id
+        )
+        if submission is None or submission.expires_at <= self._clock():
+            raise ResultUnavailableError
+        return submission
+
+    @staticmethod
+    def _was_applied(submission: PurchaseSubmission, purchase_id: int, fingerprint: bytes) -> bool:
+        if submission.fingerprint is None:
+            return False
+        if submission.mutation_target_id != purchase_id or submission.fingerprint != fingerprint:
+            raise ResultUnavailableError
+        return True
+
+    @staticmethod
+    async def _references(
+        session: AsyncSession, home_id: int, draft: PurchaseDraft
+    ) -> tuple[PurchaseOption, PurchaseOption | None]:
+        category = await find_reference(session, home_id, draft.category_id, Category)
+        if category is None:
+            raise CategoryUnavailableError
+        recipient = None
+        if draft.recipient_id is not None:
+            recipient = await find_reference(session, home_id, draft.recipient_id, FamilyCard)
+            if recipient is None:
+                raise RecipientUnavailableError
+        return category, recipient
+
+    @staticmethod
+    def _details(account: SessionContext, purchase: PurchasedItem, version: int) -> PurchaseDetails:
+        return PurchaseDetails(purchase, version, account.role == AccountRole.ADMINISTRATOR)

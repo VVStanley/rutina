@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -62,7 +63,7 @@ internal fun PurchaseScreen(viewModel: PurchaseViewModel) {
             PurchasePage.Home -> null
             PurchasePage.List -> viewModel::backFromList
             is PurchasePage.Form -> if (page.submitting) null else viewModel::closeForm
-            is PurchasePage.Detail -> viewModel::closeDetail
+            is PurchasePage.Detail -> if (page.deletion == Deletion.Submitting) null else viewModel::closeDetail
         }
     BackHandler(enabled = page != PurchasePage.Home) { back?.invoke() }
 
@@ -81,7 +82,7 @@ internal fun PurchaseScreen(viewModel: PurchaseViewModel) {
                         when (page) {
                             PurchasePage.Home -> R.string.purchase_home
                             PurchasePage.List -> R.string.purchase_list
-                            is PurchasePage.Form -> R.string.purchase_new
+                            is PurchasePage.Form -> if (page.baseline == null) R.string.purchase_new else R.string.purchase_edit_title
                             is PurchasePage.Detail -> R.string.purchase_detail
                         },
                     ),
@@ -105,7 +106,7 @@ internal fun PurchaseScreen(viewModel: PurchaseViewModel) {
 
             is PurchasePage.Detail -> {
                 val purchase = state.purchases.find { it.id == page.id }
-                if (purchase != null) PurchaseDetail(purchase)
+                PurchaseDetail(page, purchase, state.suspendedForm == null, viewModel)
             }
         }
     }
@@ -184,6 +185,7 @@ private fun PurchaseList(
                 )
             }
             if (state.cacheWriteFailed) StatusText(R.string.purchase_cache_write_failed)
+            state.notice?.let { StatusText(it.resource()) }
             if (state.homeNotConfigured) {
                 StatusText(R.string.purchase_home_not_configured)
             } else {
@@ -234,9 +236,13 @@ private fun PurchaseForm(
     form: PurchasePage.Form,
     viewModel: PurchaseViewModel,
 ) {
+    if (form.conflict != null) {
+        PurchaseConflict(form, form.conflict, viewModel)
+        return
+    }
     val draft = form.draft
     val options = form.options
-    val editable = !form.submitting && !form.uncertain
+    val editable = form.editable
 
     Column(
         modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
@@ -285,6 +291,7 @@ private fun PurchaseForm(
         )
         form.message?.let { StatusText(it.resource()) }
         if (form.loadingOptions || form.submitting) StatusText(R.string.purchase_loading)
+        form.earlierDraft?.let { DraftFacts(R.string.purchase_earlier_input, it) }
         when {
             form.pending != null -> {
                 Button(onClick = viewModel::checkResult, enabled = !form.submitting, modifier = Modifier.fillMaxWidth()) {
@@ -296,8 +303,16 @@ private fun PurchaseForm(
                 Button(onClick = viewModel::updateListFromForm, modifier = Modifier.fillMaxWidth()) {
                     Text(stringResource(R.string.purchase_refresh_list))
                 }
-                TextButton(onClick = viewModel::startNewAfterUnknown, modifier = Modifier.fillMaxWidth()) {
-                    Text(stringResource(R.string.purchase_start_new))
+                if (form.baseline == null) {
+                    TextButton(onClick = viewModel::startNewAfterUnknown, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(R.string.purchase_start_new))
+                    }
+                }
+            }
+
+            form.message == PurchaseMessage.EDIT_REMOVED -> {
+                Button(onClick = viewModel::createFromRemoved, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.purchase_create_from_removed))
                 }
             }
 
@@ -434,19 +449,153 @@ private fun OptionPicker(
 }
 
 @Composable
-private fun PurchaseDetail(purchase: Purchase) {
+private fun PurchaseDetail(
+    page: PurchasePage.Detail,
+    cached: Purchase?,
+    canEdit: Boolean,
+    viewModel: PurchaseViewModel,
+) {
     Column(
         modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(purchase.name, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
-        Text(stringResource(R.string.purchase_bought))
-        Fact(R.string.purchase_actual_amount, formatRubles(purchase.amountKopecks))
-        Fact(R.string.purchase_date, formatDate(purchase.purchasedOn))
-        Fact(R.string.purchase_category, purchase.category.name)
-        Fact(R.string.purchase_recipient, purchase.recipient?.name ?: stringResource(R.string.purchase_family))
-        val comment = purchase.comment
-        if (comment != null) Fact(R.string.purchase_comment, comment)
+        val details = page.details
+        cached?.let { PurchaseFacts(it) }
+        page.message?.let { StatusText(it.resource()) }
+        if (page.loading || page.deletion == Deletion.Submitting) StatusText(R.string.purchase_loading)
+        when (page.deletion) {
+            Deletion.Confirm -> {
+                if (details != null) {
+                    AlertDialog(
+                        onDismissRequest = viewModel::cancelDelete,
+                        title = { Text(stringResource(R.string.purchase_delete_question)) },
+                        text = { Text(stringResource(R.string.purchase_delete_description, details.purchase.name)) },
+                        confirmButton = {
+                            TextButton(onClick = viewModel::confirmDelete) {
+                                Text(stringResource(R.string.purchase_delete), color = MaterialTheme.colorScheme.error)
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = viewModel::cancelDelete) { Text(stringResource(R.string.purchase_cancel)) }
+                        },
+                    )
+                }
+            }
+
+            is Deletion.Unknown -> {
+                Button(onClick = viewModel::checkDeleteResult, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.purchase_check_result))
+                }
+            }
+
+            Deletion.Submitting -> {
+                Unit
+            }
+
+            null -> {
+                PurchaseDetailActions(page, hasPurchase = cached != null, canEdit = canEdit, viewModel = viewModel)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PurchaseDetailActions(
+    page: PurchasePage.Detail,
+    hasPurchase: Boolean,
+    canEdit: Boolean,
+    viewModel: PurchaseViewModel,
+) {
+    val details = page.details
+    when {
+        details != null -> {
+            if (canEdit) {
+                Button(onClick = viewModel::openEdit, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.purchase_edit))
+                }
+            }
+            if (details.canDelete) {
+                OutlinedButton(onClick = viewModel::askDelete, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.purchase_delete), color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+
+        page.message == PurchaseMessage.RESULT_UNAVAILABLE -> {
+            OutlinedButton(onClick = viewModel::updateListAfterDelete, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.purchase_refresh_list))
+            }
+        }
+
+        !page.loading && (hasPurchase || page.message == PurchaseMessage.DETAILS_FAILED) -> {
+            OutlinedButton(onClick = viewModel::refreshDetails, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.purchase_refresh))
+            }
+        }
+    }
+}
+
+@Composable
+private fun PurchaseConflict(
+    form: PurchasePage.Form,
+    conflict: EditConflict,
+    viewModel: PurchaseViewModel,
+) {
+    Column(
+        modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        StatusText(R.string.purchase_edit_conflict)
+        val latest = conflict.latest
+        if (latest != null) {
+            Text(stringResource(R.string.purchase_current), style = MaterialTheme.typography.titleMedium)
+            PurchaseFacts(latest.purchase)
+        }
+        DraftFacts(R.string.purchase_your_input, DraftReference(form.draft, form.options))
+        if (conflict.failed) StatusText(R.string.purchase_current_failed)
+        if (latest == null) {
+            if (conflict.loading) StatusText(R.string.purchase_loading)
+            Button(onClick = viewModel::viewCurrentPurchase, enabled = !conflict.loading, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.purchase_view_current))
+            }
+        } else {
+            Button(onClick = viewModel::editCurrentPurchase, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.purchase_edit_current))
+            }
+            OutlinedButton(onClick = viewModel::keepCurrentPurchase, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.purchase_keep_current))
+            }
+        }
+    }
+}
+
+@Composable
+private fun PurchaseFacts(purchase: Purchase) {
+    Text(purchase.name, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
+    Text(stringResource(R.string.purchase_bought))
+    Fact(R.string.purchase_actual_amount, formatRubles(purchase.amountKopecks))
+    Fact(R.string.purchase_date, formatDate(purchase.purchasedOn))
+    Fact(R.string.purchase_category, purchase.category.name)
+    Fact(R.string.purchase_recipient, purchase.recipient?.name ?: stringResource(R.string.purchase_family))
+    purchase.comment?.let { Fact(R.string.purchase_comment, it) }
+}
+
+@Composable
+private fun DraftFacts(
+    title: Int,
+    reference: DraftReference,
+) {
+    val draft = reference.draft
+    val options = reference.options
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(stringResource(title), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+        Fact(R.string.purchase_name, draft.name)
+        Fact(R.string.purchase_amount, draft.amount)
+        draft.date?.let { Fact(R.string.purchase_date, formatDate(it)) }
+        options?.categories?.find { it.id == draft.categoryId }?.let { Fact(R.string.purchase_category, it.name) }
+        val recipient = options?.recipients?.find { it.id == draft.recipientId }
+        Fact(R.string.purchase_recipient, recipient?.name ?: stringResource(R.string.purchase_family))
+        if (draft.comment.isNotBlank()) Fact(R.string.purchase_comment, draft.comment)
     }
 }
 
@@ -497,4 +646,11 @@ private fun PurchaseMessage.resource(): Int =
         PurchaseMessage.SAVE_REJECTED -> R.string.purchase_save_rejected
         PurchaseMessage.UNKNOWN_RESULT -> R.string.purchase_unknown
         PurchaseMessage.RESULT_UNAVAILABLE -> R.string.purchase_result_unavailable
+        PurchaseMessage.DETAILS_FAILED -> R.string.purchase_details_failed
+        PurchaseMessage.EDIT_CONFLICT -> R.string.purchase_edit_conflict
+        PurchaseMessage.EDIT_REMOVED -> R.string.purchase_edit_removed
+        PurchaseMessage.PURCHASE_REMOVED -> R.string.purchase_removed
+        PurchaseMessage.DELETE_CHANGED -> R.string.purchase_delete_changed
+        PurchaseMessage.DELETE_FORBIDDEN -> R.string.purchase_delete_forbidden
+        PurchaseMessage.EDIT_SAVED_THEN_REMOVED -> R.string.purchase_edit_saved_then_removed
     }
