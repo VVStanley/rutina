@@ -11,6 +11,7 @@ import app.rutina.feature.purchases.data.ConfirmedPurchase
 import app.rutina.feature.purchases.data.NewPurchase
 import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.purchases.data.PurchaseDetails
+import app.rutina.feature.purchases.data.PurchaseOperationResult
 import app.rutina.feature.purchases.data.PurchaseOptions
 import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.PurchaseResult
@@ -112,6 +113,7 @@ internal sealed interface PurchasePage {
         val baseline: PurchaseDetails? = null,
         val conflict: EditConflict? = null,
         val earlierDraft: DraftReference? = null,
+        val lastRejectedDraft: DraftReference? = null,
     ) : PurchasePage {
         val uncertain: Boolean get() = pending != null || message == PurchaseMessage.RESULT_UNAVAILABLE
         val editable: Boolean get() = !submitting && !uncertain && conflict == null && message != PurchaseMessage.EDIT_REMOVED
@@ -153,44 +155,43 @@ internal class PurchaseViewModel(
         mutableState.update { it.copy(refreshing = true, refreshFailed = false) }
         listJob =
             viewModelScope.launch {
-                if (mutableState.value.refreshedAt == null) {
-                    repository.cached()?.let { snapshot ->
-                        ensureActiveSession()
-                        mutableState.update {
-                            it.copy(purchases = orderedPurchases(it.purchases + snapshot.purchases), refreshedAt = snapshot.refreshedAt)
-                        }
-                    }
-                }
-                val result =
-                    repository.refresh { snapshot ->
+                repository.refresh(
+                    loadCached = mutableState.value.refreshedAt == null,
+                    onCached = { snapshot ->
                         if (hasAccess()) {
+                            mutableState.update {
+                                it.copy(purchases = orderedPurchases(it.purchases + snapshot.purchases), refreshedAt = snapshot.refreshedAt)
+                            }
+                        }
+                    },
+                ) { (result) ->
+                    ensureActiveSession()
+                    when (result) {
+                        is PurchaseResult.Success -> {
+                            val snapshot = result.value
                             mutableState.update {
                                 it.copy(
                                     page = it.page.afterListRefresh(snapshot.purchases),
                                     purchases = snapshot.purchases,
                                     refreshedAt = snapshot.refreshedAt,
+                                    refreshing = false,
                                     homeNotConfigured = false,
                                     cacheWriteFailed = false,
                                 )
                             }
                         }
-                    }
-                ensureActiveSession()
-                when (result) {
-                    is PurchaseResult.Success -> {
-                        mutableState.update { it.copy(refreshing = false) }
-                    }
 
-                    else -> {
-                        val notConfigured = result == PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
-                        mutableState.update {
-                            it.copy(
-                                purchases = if (notConfigured) emptyList() else it.purchases,
-                                refreshedAt = if (notConfigured) null else it.refreshedAt,
-                                refreshing = false,
-                                refreshFailed = !notConfigured,
-                                homeNotConfigured = notConfigured,
-                            )
+                        else -> {
+                            val notConfigured = result == PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
+                            mutableState.update {
+                                it.copy(
+                                    purchases = if (notConfigured) emptyList() else it.purchases,
+                                    refreshedAt = if (notConfigured) null else it.refreshedAt,
+                                    refreshing = false,
+                                    refreshFailed = !notConfigured,
+                                    homeNotConfigured = notConfigured,
+                                )
+                            }
                         }
                     }
                 }
@@ -241,21 +242,23 @@ internal class PurchaseViewModel(
         updateDetail { it.copy(loading = true, details = null, message = null) }
         detailsJob =
             viewModelScope.launch {
-                val result = repository.details(detail.id)
-                ensureActiveSession()
-                when (result) {
-                    is PurchaseResult.Success -> {
-                        updateDisplayed(detail.id, result.value.purchase)
-                        updateDetail { it.copy(details = result.value, loading = false, message = afterRefresh) }
-                    }
+                repository.details(detail.id) { (result, cacheWriteFailed) ->
+                    ensureActiveSession()
+                    recordCacheWriteFailure(cacheWriteFailed)
+                    when (result) {
+                        is PurchaseResult.Success -> {
+                            updateDisplayed(detail.id, result.value.purchase)
+                            updateDetail { it.copy(details = result.value, loading = false, message = afterRefresh) }
+                        }
 
-                    PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND) -> {
-                        updateDisplayed(detail.id, null)
-                        updateDetail { it.copy(loading = false, message = PurchaseMessage.PURCHASE_REMOVED) }
-                    }
+                        PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND) -> {
+                            updateDisplayed(detail.id, null)
+                            updateDetail { it.copy(loading = false, message = PurchaseMessage.PURCHASE_REMOVED) }
+                        }
 
-                    else -> {
-                        updateDetail { it.copy(loading = false, message = PurchaseMessage.DETAILS_FAILED) }
+                        else -> {
+                            updateDetail { it.copy(loading = false, message = PurchaseMessage.DETAILS_FAILED) }
+                        }
                     }
                 }
             }
@@ -315,9 +318,9 @@ internal class PurchaseViewModel(
         details: PurchaseDetails,
         submissionId: UUID,
         checking: Boolean,
-    ) {
-        val result = repository.delete(details.purchase.id, details.version, submissionId)
+    ) = repository.delete(details.purchase.id, details.version, submissionId) { (result, cacheWriteFailed) ->
         ensureActiveSession()
+        recordCacheWriteFailure(cacheWriteFailed)
         when (result) {
             is PurchaseResult.Success -> {
                 onSaved(result.value)
@@ -397,20 +400,22 @@ internal class PurchaseViewModel(
         updateForm { it.copy(conflict = EditConflict(loading = true)) }
         detailsJob =
             viewModelScope.launch {
-                val result = repository.details(id)
-                ensureActiveSession()
-                when (result) {
-                    is PurchaseResult.Success -> {
-                        updateDisplayed(id, result.value.purchase)
-                        updateForm { it.copy(conflict = EditConflict(latest = result.value)) }
-                    }
+                repository.details(id) { (result, cacheWriteFailed) ->
+                    ensureActiveSession()
+                    recordCacheWriteFailure(cacheWriteFailed)
+                    when (result) {
+                        is PurchaseResult.Success -> {
+                            updateDisplayed(id, result.value.purchase)
+                            updateForm { it.copy(conflict = EditConflict(latest = result.value)) }
+                        }
 
-                    PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND) -> {
-                        editRemoved(id)
-                    }
+                        PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND) -> {
+                            editRemoved(id)
+                        }
 
-                    else -> {
-                        updateForm { it.copy(conflict = EditConflict(failed = true)) }
+                        else -> {
+                            updateForm { it.copy(conflict = EditConflict(failed = true)) }
+                        }
                     }
                 }
             }
@@ -428,12 +433,15 @@ internal class PurchaseViewModel(
         if (!hasAccess()) return
         val current = form() ?: return
         val latest = current.conflict?.latest ?: return
+        val rejectedDraft = DraftReference(current.draft, current.options)
+        val firstDraft = current.earlierDraft ?: rejectedDraft
         updateForm {
             it.copy(
                 baseline = latest,
                 conflict = null,
                 draft = latest.purchase.toDraft(),
-                earlierDraft = DraftReference(current.draft, current.options),
+                earlierDraft = firstDraft,
+                lastRejectedDraft = rejectedDraft.takeUnless { it == firstDraft },
                 message = null,
                 options = null,
                 recipientNeedsChoice = false,
@@ -446,7 +454,17 @@ internal class PurchaseViewModel(
         if (!hasAccess()) return
         val form = form() ?: return
         if (form.message != PurchaseMessage.EDIT_REMOVED) return
-        mutableState.update { it.copy(page = PurchasePage.Form(draft = form.draft, recipientNeedsChoice = form.recipientNeedsChoice)) }
+        mutableState.update {
+            it.copy(
+                page =
+                    PurchasePage.Form(
+                        draft = form.draft,
+                        recipientNeedsChoice = form.recipientNeedsChoice,
+                        earlierDraft = form.earlierDraft,
+                        lastRejectedDraft = form.lastRejectedDraft,
+                    ),
+            )
+        }
         refreshOptions()
     }
 
@@ -602,13 +620,24 @@ internal class PurchaseViewModel(
         checking: Boolean,
     ) {
         val baseline = form()?.baseline
-        val result =
-            if (baseline == null) {
-                repository.create(pending.id, pending.purchase)
-            } else {
-                repository.edit(baseline.purchase.id, baseline.version, pending.id, pending.purchase)
-            }
-        ensureActiveSession()
+        val onResult: suspend (PurchaseOperationResult<ConfirmedPurchase>) -> Unit = { (result, cacheWriteFailed) ->
+            ensureActiveSession()
+            recordCacheWriteFailure(cacheWriteFailed)
+            handleSubmitResult(result, baseline, pending, checking)
+        }
+        if (baseline == null) {
+            repository.create(pending.id, pending.purchase, onResult)
+        } else {
+            repository.edit(baseline.purchase.id, baseline.version, pending.id, pending.purchase, onResult)
+        }
+    }
+
+    private fun handleSubmitResult(
+        result: PurchaseResult<ConfirmedPurchase>,
+        baseline: PurchaseDetails?,
+        pending: PendingPurchase,
+        checking: Boolean,
+    ) {
         when (result) {
             is PurchaseResult.Success -> {
                 val notice = PurchaseMessage.EDIT_SAVED_THEN_REMOVED.takeIf { result.value.purchase == null }
@@ -676,10 +705,13 @@ internal class PurchaseViewModel(
             it.copy(
                 page = PurchasePage.List,
                 purchases = it.purchases.withPurchase(confirmed.purchaseId, confirmed.purchase),
-                cacheWriteFailed = it.cacheWriteFailed || !confirmed.cached,
                 notice = notice,
             )
         }
+    }
+
+    private fun recordCacheWriteFailure(failed: Boolean) {
+        if (failed) mutableState.update { it.copy(cacheWriteFailed = true) }
     }
 
     private fun editRemoved(purchaseId: Long) {

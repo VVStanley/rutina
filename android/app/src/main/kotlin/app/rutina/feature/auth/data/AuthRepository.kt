@@ -104,6 +104,10 @@ internal class AuthRepository(
             }
         }
 
+    suspend fun recheckSession(token: String) {
+        requestSession(token, ::rejectSession)
+    }
+
     suspend fun storedToken(): String? = withSessionStorage("read_token", null) { store.read().token }
 
     suspend fun purchaseSession(): LocalSession? =

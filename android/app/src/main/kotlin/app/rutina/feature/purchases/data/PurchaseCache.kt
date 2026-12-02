@@ -1,5 +1,6 @@
 package app.rutina.feature.purchases.data
 
+import android.database.sqlite.SQLiteException
 import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Embedded
@@ -20,6 +21,10 @@ internal data class PurchaseSnapshot(
     val purchases: List<Purchase>,
     val refreshedAt: Instant?,
 )
+
+internal class PurchaseCacheException(
+    override val cause: Throwable,
+) : RuntimeException(cause)
 
 internal interface PurchaseCache {
     suspend fun read(owner: PurchaseOwner): PurchaseSnapshot
@@ -105,16 +110,18 @@ internal class RoomPurchaseCache(
     private val queries: PurchaseCacheQueries,
 ) : PurchaseCache {
     override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot =
-        database.withTransaction {
-            val purchases = queries.list(owner.accountId, owner.homeId)
-            val stamp = queries.refreshedAt(owner.accountId, owner.homeId)?.let(Instant::ofEpochMilli)
-            PurchaseSnapshot(purchases.map(CachedPurchase::toPurchase), stamp)
+        access {
+            database.withTransaction {
+                val purchases = queries.list(owner.accountId, owner.homeId)
+                val stamp = queries.refreshedAt(owner.accountId, owner.homeId)?.let(Instant::ofEpochMilli)
+                PurchaseSnapshot(purchases.map(CachedPurchase::toPurchase), stamp)
+            }
         }
 
     override suspend fun replace(
         owner: PurchaseOwner,
         snapshot: PurchaseSnapshot,
-    ) {
+    ) = access {
         val stamp = requireNotNull(snapshot.refreshedAt).toEpochMilli()
         database.withTransaction {
             queries.clear(owner.accountId, owner.homeId)
@@ -126,16 +133,23 @@ internal class RoomPurchaseCache(
     override suspend fun save(
         owner: PurchaseOwner,
         purchase: Purchase,
-    ) {
+    ) = access {
         queries.upsert(listOf(purchase.cachedFor(owner)))
     }
 
     override suspend fun remove(
         owner: PurchaseOwner,
         purchaseId: Long,
-    ) {
+    ) = access {
         queries.remove(owner.accountId, owner.homeId, purchaseId)
     }
+
+    private suspend fun <T> access(action: suspend () -> T): T =
+        try {
+            action()
+        } catch (error: SQLiteException) {
+            throw PurchaseCacheException(error)
+        }
 }
 
 private fun Purchase.cachedFor(owner: PurchaseOwner): CachedPurchase =

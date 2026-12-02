@@ -32,7 +32,7 @@
     <string name="purchase_refresh_list">Обновить список покупок</string>
     <string name="purchase_refresh_failed">Не удалось обновить.</string>
     <string name="purchase_refresh_failed_cached">Не удалось обновить. Доступен просмотр сохранённых покупок.</string>
-    <string name="purchase_cache_write_failed">Сервер подтвердил изменение. Обновите список, чтобы обновить копию на телефоне.</string>
+    <string name="purchase_cache_write_failed">Не удалось обновить копию на телефоне. Обновите список покупок.</string>
     <string name="purchase_updated">Обновлено %1$s</string>
     <string name="purchase_bought_list">Купленные</string>
     <string name="purchase_bought">Куплена</string>
@@ -79,6 +79,7 @@
     <string name="purchase_current">Актуальная запись</string>
     <string name="purchase_your_input">Ваш ввод</string>
     <string name="purchase_earlier_input">Мой прежний ввод</string>
+    <string name="purchase_last_rejected_input">Моя последняя отклонённая попытка</string>
     <string name="purchase_current_failed">Не удалось загрузить актуальную запись. Ваш ввод сохранён в открытой форме.</string>
     <string name="purchase_view_current">Посмотреть актуальную запись</string>
     <string name="purchase_edit_current">Редактировать актуальную</string>

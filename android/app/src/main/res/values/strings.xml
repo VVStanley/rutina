@@ -32,7 +32,7 @@
     <string name="purchase_refresh_list">Refresh purchase list</string>
     <string name="purchase_refresh_failed">Could not refresh.</string>
     <string name="purchase_refresh_failed_cached">Could not refresh. Saved purchases are available.</string>
-    <string name="purchase_cache_write_failed">The server confirmed the change. Refresh the list to update the copy on this phone.</string>
+    <string name="purchase_cache_write_failed">Could not update the copy on this phone. Refresh the purchase list.</string>
     <string name="purchase_updated">Updated %1$s</string>
     <string name="purchase_bought_list">Purchased</string>
     <string name="purchase_bought">Purchased</string>
@@ -79,6 +79,7 @@
     <string name="purchase_current">Current purchase</string>
     <string name="purchase_your_input">Your input</string>
     <string name="purchase_earlier_input">Your earlier input</string>
+    <string name="purchase_last_rejected_input">Your last rejected attempt</string>
     <string name="purchase_current_failed">Could not load the current purchase. Your input is still in the open form.</string>
     <string name="purchase_view_current">View current purchase</string>
     <string name="purchase_edit_current">Edit current purchase</string>

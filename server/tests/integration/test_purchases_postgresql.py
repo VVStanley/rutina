@@ -1,4 +1,4 @@
-from asyncio import gather, run
+from asyncio import Event, create_task, gather, run, wait_for
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -6,12 +6,13 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, func, insert, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
 
 from rutina.config import Settings
+from rutina.db.queries.purchases import get_purchase, lock_submission
 from rutina.db.session import build_engine
 from rutina.features.auth.demo_data import (
     DEMO_ADMIN,
@@ -20,9 +21,11 @@ from rutina.features.auth.demo_data import (
     DEMO_SEED_LOCK_ID,
     DemoAccount,
 )
-from rutina.features.auth.models import Account, Home, LoginAttemptCounter
+from rutina.features.auth.models import Account, AuthSession, Home, LoginAttemptCounter
+from rutina.features.auth.service import digest_token
+from rutina.features.purchases import service as purchase_service
 from rutina.features.purchases.demo_data import DEMO_ACCOUNTING_START, seed_demo_purchases
-from rutina.features.purchases.errors import PurchaseVersionConflictError
+from rutina.features.purchases.errors import PurchaseNotFoundError, PurchaseVersionConflictError
 from rutina.features.purchases.models import Category, FamilyCard, Purchase, PurchaseSubmission
 from rutina.features.purchases.schemas import (
     CreatePurchaseRequest,
@@ -33,7 +36,7 @@ from rutina.features.purchases.schemas import (
     PurchaseResponse,
 )
 from rutina.features.purchases.service import PurchaseService
-from rutina.features.purchases.types import PurchaseStatus
+from rutina.features.purchases.types import PurchaseDetails, PurchaseStatus
 from rutina.main import create_app
 
 pytestmark = pytest.mark.integration
@@ -323,6 +326,245 @@ def test_only_one_parallel_purchase_edit_is_applied(
             await engine.dispose()
 
     assert run(edit_both()) == [2]
+
+
+def saved_purchase_for_mutation(
+    api: PurchaseTestApi,
+) -> tuple[str, PurchaseResponse, CreatePurchaseRequest]:
+    token = api.login(DEMO_ADMIN)
+    request = CreatePurchaseRequest(
+        submission_id=api.issue(token),
+        name="Покупка для проверки повторов",
+        amount_kopecks=125,
+        purchased_on=HOME_TODAY,
+        category_id=api.form(token).categories[0].id,
+    )
+    return token, api.save(token, request), request
+
+
+@pytest.mark.parametrize("first", ["edit", "delete"])
+def test_parallel_edit_and_delete_respect_the_first_accepted_version(
+    purchase_api: PurchaseTestApi, database: Settings, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    token, item, request = saved_purchase_for_mutation(purchase_api)
+    edit_id, delete_id = purchase_api.issue(token), purchase_api.issue(token)
+
+    async def compete() -> None:
+        engine = build_engine(database)
+        service = PurchaseService(engine, purchase_api.clock)
+        first_locked, second_reached, release = Event(), Event(), Event()
+        backends: list[int] = []
+
+        async def coordinated_lookup(
+            session: AsyncSession, home_id: int, purchase_id: int, *, lock: bool = False
+        ) -> tuple[Purchase, str, str | None] | None:
+            backend = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(backend, int)
+            backends.append(backend)
+            if len(backends) == 1:
+                row = await get_purchase(session, home_id, purchase_id, lock=lock)
+                first_locked.set()
+                await release.wait()
+                return row
+            second_reached.set()
+            return await get_purchase(session, home_id, purchase_id, lock=lock)
+
+        async def apply(operation: str) -> PurchaseDetails | None:
+            if operation == "edit":
+                return await service.edit(token, item.id, edit_id, 1, request.draft())
+            await service.delete(token, item.id, delete_id, 1)
+            return None
+
+        monkeypatch.setattr(purchase_service, "get_purchase", coordinated_lookup)
+        tasks = [create_task(apply(first))]
+        try:
+            await wait_for(first_locked.wait(), 5)
+            tasks.append(create_task(apply("delete" if first == "edit" else "edit")))
+            await wait_for(second_reached.wait(), 5)
+            assert len(set(backends)) == 2
+            release.set()
+            result, error = await gather(*tasks, return_exceptions=True)
+            if first == "edit":
+                assert isinstance(result, PurchaseDetails) and result.version == 2
+                assert isinstance(error, PurchaseVersionConflictError)
+            else:
+                assert result is None
+                assert isinstance(error, PurchaseNotFoundError)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await gather(*tasks, return_exceptions=True)
+            await engine.dispose()
+
+    run(compete())
+
+
+@pytest.mark.parametrize("operation", ["edit", "delete"])
+def test_parallel_mutation_replays_with_the_same_submission_have_one_effect(
+    purchase_api: PurchaseTestApi,
+    database: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    token, purchase, request = saved_purchase_for_mutation(purchase_api)
+    submission = purchase_api.issue(token)
+
+    async def repeat() -> None:
+        engine = build_engine(database)
+        service = PurchaseService(engine, purchase_api.clock)
+        both_reached = Event()
+        backends: list[int] = []
+
+        async def coordinated_lock(
+            session: AsyncSession, submission_id: UUID, home_id: int, account_id: int
+        ) -> PurchaseSubmission | None:
+            backend = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(backend, int)
+            backends.append(backend)
+            if len(backends) == 2:
+                both_reached.set()
+            await wait_for(both_reached.wait(), 5)
+            return await lock_submission(session, submission_id, home_id, account_id)
+
+        monkeypatch.setattr(purchase_service, "lock_submission", coordinated_lock)
+        try:
+            if operation == "edit":
+                responses = await gather(
+                    *(
+                        service.edit(token, purchase.id, submission, 1, request.draft())
+                        for _ in range(2)
+                    )
+                )
+                assert [item.version for item in responses if item is not None] == [2, 2]
+            else:
+                await gather(*(service.delete(token, purchase.id, submission, 1) for _ in range(2)))
+            assert len(set(backends)) == 2
+        finally:
+            await engine.dispose()
+
+    run(repeat())
+    details = purchase_api.client.get(f"/purchases/{purchase.id}", headers=headers(token))
+    if operation == "edit":
+        assert details.json()["version"] == 2
+    else:
+        assert details.json() == {"code": "purchase_not_found"}
+
+
+def test_edit_rolls_back_purchase_and_confirmation_together(
+    purchase_api: PurchaseTestApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = purchase_api
+    token, item, request = saved_purchase_for_mutation(api)
+    path = f"/purchases/{item.id}"
+    body = request.model_dump(mode="json") | {
+        "submission_id": str(api.issue(token)),
+        "expected_version": 1,
+        "comment": "Правка после отката",
+    }
+    original_flush = Session.flush
+
+    def fail_after_flush(session: Session, objects: Sequence[object] | None = None) -> None:
+        dirty = set(session.dirty)
+        original_flush(session, objects)
+        if any(isinstance(row, Purchase) for row in dirty):
+            assert any(isinstance(row, PurchaseSubmission) for row in dirty)
+            raise RuntimeError("Test failure after flushing purchase and submission")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "flush", fail_after_flush)
+        assert api.client.post(f"{path}/edit", headers=headers(token), json=body).status_code == 500
+    original = api.client.get(path, headers=headers(token)).json()
+    assert original["version"] == 1
+    assert original["purchase"]["comment"] == item.comment
+    confirmed = api.client.post(f"{path}/edit", headers=headers(token), json=body).json()
+    assert confirmed["details"]["version"] == 2
+    assert confirmed["details"]["purchase"]["comment"] == body["comment"]
+
+
+@pytest.mark.parametrize("operation", ["edit", "delete"])
+def test_mutation_replay_checks_command_and_current_access(
+    purchase_api: PurchaseTestApi, database: Settings, operation: str
+) -> None:
+    api = purchase_api
+    token, item, request = saved_purchase_for_mutation(api)
+    _, another, _ = saved_purchase_for_mutation(api)
+    path = f"/purchases/{item.id}/{operation}"
+    alternate_target = f"/purchases/{another.id}/{operation}"
+    command = {"submission_id": str(api.issue(token)), "expected_version": 1}
+    draft = request.model_dump(mode="json")
+    body = draft | command if operation == "edit" else command
+    unavailable = {"code": "purchase_result_unavailable"}
+    assert (
+        api.client.post(
+            path, headers=headers(token), json=body | {"submission_id": str(uuid4())}
+        ).json()
+        == unavailable
+    )
+    assert api.client.post(path, headers=headers(token), json=body).status_code == 200
+    assert (
+        api.client.post(path, headers=headers(token), json=body | {"expected_version": 2}).json()
+        == unavailable
+    )
+    assert (
+        api.client.post(alternate_target, headers=headers(token), json=body).json() == unavailable
+    )
+    other_operation = "delete" if operation == "edit" else "edit"
+    other_body = command if operation == "edit" else draft | command
+    assert (
+        api.client.post(
+            f"/purchases/{item.id}/{other_operation}", headers=headers(token), json=other_body
+        ).json()
+        == unavailable
+    )
+
+    async def change_account_access(active: bool) -> None:
+        engine = build_engine(database)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    update(Account)
+                    .where(Account.normalized_email == DEMO_ADMIN.email)
+                    .values(is_active=active)
+                )
+        finally:
+            await engine.dispose()
+
+    async def expire_session() -> None:
+        engine = build_engine(database)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    update(AuthSession)
+                    .where(AuthSession.token_hash == digest_token(token))
+                    .values(expires_at=api.clock.now)
+                )
+        finally:
+            await engine.dispose()
+
+    run(change_account_access(False))
+    try:
+        assert api.client.post(path, headers=headers(token), json=body).json() == {
+            "code": "auth_inactive_account"
+        }
+    finally:
+        run(change_account_access(True))
+
+    unused = api.issue(token)
+    api.clock.now += timedelta(hours=24)
+    assert api.client.post(path, headers=headers(token), json=body).json() == unavailable
+    assert (
+        api.client.post(
+            alternate_target, headers=headers(token), json=body | {"submission_id": str(unused)}
+        ).json()
+        == unavailable
+    )
+
+    api.clock.now -= timedelta(hours=24)
+    assert api.client.post(path, headers=headers(token), json=body).status_code == 200
+    run(expire_session())
+    assert api.client.post(path, headers=headers(token), json=body).json() == {
+        "code": "auth_invalid_session"
+    }
 
 
 def test_purchase_delete_checks_role_version_and_replays_after_removal(

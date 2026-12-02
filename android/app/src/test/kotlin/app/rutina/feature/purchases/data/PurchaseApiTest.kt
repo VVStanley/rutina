@@ -2,6 +2,7 @@ package app.rutina.feature.purchases.data
 
 import app.rutina.core.network.ApiClient
 import app.rutina.core.network.ErrorCode
+import app.rutina.feature.auth.data.AuthApiClient
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -81,7 +82,10 @@ class PurchaseApiTest {
                     socket.bind(InetSocketAddress("127.0.0.1", 0))
                     socket.localPort
                 }
-            assertEquals(PurchaseResult.Unavailable, purchaseClient(port).create(SUBMISSION_ID, DRAFT))
+            val client = purchaseClient(port)
+            assertEquals(PurchaseResult.Unavailable, client.create(SUBMISSION_ID, DRAFT))
+            assertEquals(PurchaseResult.Unavailable, client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT))
+            assertEquals(PurchaseResult.Unavailable, client.delete(PURCHASE.id, 1, SUBMISSION_ID))
         }
 
     @Test
@@ -201,12 +205,52 @@ class PurchaseApiTest {
         }
 
     @Test
+    fun streamedUnauthorizedMutationRechecksOriginalSessionWithoutRepeatingPost() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val rejections = mutableListOf<Pair<String, ErrorCode>>()
+                val client = server.client { token, code -> rejections.add(token to code) }
+                for (operation in listOf("edit", "delete")) {
+                    server.reply(401, "")
+                    server.reply(401, """{"code":"auth_invalid_session"}""")
+                    val response =
+                        if (operation == "edit") {
+                            client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT)
+                        } else {
+                            client.delete(PURCHASE.id, 1, SUBMISSION_ID)
+                        }
+                    assertEquals(PurchaseResult.Unknown, response)
+                    assertEquals("POST /purchases/${PURCHASE.id}/$operation", server.request().operation)
+                    val sessionCheck = server.request()
+                    assertEquals("GET /auth/session", sessionCheck.operation)
+                    assertEquals("Bearer $TOKEN", sessionCheck.authorization)
+                }
+                assertEquals(List(2) { TOKEN to ErrorCode.AUTH_INVALID_SESSION }, rejections)
+            }
+        }
+
+    @Test
+    fun unconfirmedUnauthorizedMutationKeepsSessionAndUnknownResult() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val rejections = mutableListOf<Pair<String, ErrorCode>>()
+                val client = server.client { token, code -> rejections.add(token to code) }
+                server.reply(401, "")
+                server.reply(401, """{"code":"unknown_code"}""")
+
+                assertEquals(PurchaseResult.Unknown, client.delete(PURCHASE.id, 1, SUBMISSION_ID))
+                assertEquals("POST /purchases/${PURCHASE.id}/delete", server.request().operation)
+                assertEquals("GET /auth/session", server.request().operation)
+                assertEquals(emptyList<Pair<String, ErrorCode>>(), rejections)
+            }
+        }
+
+    @Test
     fun reportsConfirmedSessionOrMembershipRejection() =
         runBlocking {
             PurchaseServer().use { server ->
                 val rejections = mutableListOf<Pair<String, ErrorCode>>()
                 val client = server.client { token, code -> rejections.add(token to code) }
-                // On OpenJDK, a streamed POST loses the 401 response body in HttpURLConnection.
                 server.reply(401, """{"code":"unknown_code"}""")
                 assertEquals(PurchaseResult.Unknown, client.list())
                 server.reply(403, """{"code":"auth_invalid_session"}""")
@@ -298,7 +342,11 @@ private data class RecordedRequest(
 private fun purchaseClient(
     port: Int,
     onRejected: (String, ErrorCode) -> Unit = { _, _ -> },
-): PurchaseApi = PurchaseApi(ApiClient("http://127.0.0.1:$port"), { TOKEN }, onRejected)
+): PurchaseApi {
+    val api = ApiClient("http://127.0.0.1:$port")
+    val auth = AuthApiClient(api)
+    return PurchaseApi(api, { TOKEN }, { token -> auth.session(token, onRejected) }, onRejected)
+}
 
 private const val TOKEN = "demo-test-token"
 private val SUBMISSION_ID = UUID.fromString("1186bde0-5fb2-4a84-855b-253683d9b17f")

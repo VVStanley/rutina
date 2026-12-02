@@ -4,11 +4,11 @@ import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.AuthOutcome
 import app.rutina.feature.auth.data.LocalSession
 import app.rutina.feature.auth.data.SessionAccess
-import app.rutina.feature.purchases.data.ConfirmedPurchase
 import app.rutina.feature.purchases.data.EditedPurchase
 import app.rutina.feature.purchases.data.NewPurchase
 import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.purchases.data.PurchaseCache
+import app.rutina.feature.purchases.data.PurchaseCacheException
 import app.rutina.feature.purchases.data.PurchaseDetails
 import app.rutina.feature.purchases.data.PurchaseOption
 import app.rutina.feature.purchases.data.PurchaseOptions
@@ -21,8 +21,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -44,6 +44,7 @@ class PurchaseViewModelTest {
     private val remote = FakeRemote()
     private val sessionAccess = MutableStateFlow(SessionAccess())
     private val cache = FakeCache()
+    private val cacheErrors = mutableListOf<String>()
     private var session = LocalSession(accountId = 7, token = "demo", homeId = 2)
     private lateinit var viewModel: PurchaseViewModel
 
@@ -150,7 +151,7 @@ class PurchaseViewModelTest {
         }
 
     @Test
-    fun purchaseConfirmedDuringSnapshotReplacementRemainsVisible() =
+    fun creationWaitsForSnapshotReplacementAndRemainsVisible() =
         runTest(dispatcher) {
             val replacing = CompletableDeferred<Unit>()
             val finishReplacement = CompletableDeferred<Unit>()
@@ -168,11 +169,12 @@ class PurchaseViewModelTest {
             remote.createResults.add(PurchaseResult.Success(ITEM))
             viewModel.save()
             runCurrent()
-            assertEquals(1, remote.creates.size)
+            assertEquals(0, remote.creates.size)
             assertTrue(currentForm().submitting)
 
             finishReplacement.complete(Unit)
             runCurrent()
+            assertEquals(1, remote.creates.size)
             assertEquals(PurchasePage.List, viewModel.state.value.page)
             assertEquals(listOf(ITEM), viewModel.state.value.purchases)
             assertEquals(STAMP, viewModel.state.value.refreshedAt)
@@ -401,32 +403,164 @@ class PurchaseViewModelTest {
         }
 
     @Test
-    fun delayedListCannotRestoreAStaleOrRemovedPurchaseAfterConfirmedEdit() =
+    fun editWaitsForListAndCannotOverwriteItsNewerPurchase() =
         runTest(dispatcher) {
-            val repository = newRepository()
-            val changed = ITEM.copy(comment = "Updated note")
-            val draft = NewPurchase(ITEM.name, ITEM.amountKopecks, TODAY, CATEGORY.id, null, "Updated note")
-            val submission = UUID(0, 1)
-            for (current in listOf(PurchaseDetails(changed, version = 2, canDelete = false), null)) {
-                val pending = CompletableDeferred<PurchaseResult<List<Purchase>>>()
-                remote.listResult = { pending.await() }
-                var list: PurchaseSnapshot? = null
-                val refresh = launch { repository.refresh { list = it } }
-                runCurrent()
+            openLoadedEdit()
+            val latest = ITEM.copy(amountKopecks = 30_000)
+            val pendingList = CompletableDeferred<PurchaseResult<List<Purchase>>>()
+            remote.listResult = { pendingList.await() }
+            viewModel.refresh()
+            runCurrent()
 
-                remote.editResult = PurchaseResult.Success(EditedPurchase(current))
-                assertEquals(
-                    PurchaseResult.Success(ConfirmedPurchase(ITEM.id, current?.purchase, cached = true)),
-                    repository.edit(ITEM.id, 1, submission, draft),
-                )
-                val expected = listOfNotNull(current?.purchase)
-                assertEquals(expected, cache.snapshot.purchases)
+            remote.editResult = PurchaseResult.Rejected(ErrorCode.PURCHASE_VERSION_CONFLICT)
+            viewModel.edit { it.copy(comment = "My change") }
+            viewModel.save()
+            runCurrent()
+            assertTrue(remote.edits.isEmpty())
 
-                pending.complete(PurchaseResult.Success(listOf(ITEM)))
-                refresh.join()
-                assertEquals(PurchaseSnapshot(expected, STAMP), list)
-                assertEquals(list, cache.snapshot)
+            pendingList.complete(PurchaseResult.Success(listOf(latest)))
+            runCurrent()
+            assertEquals(1L, remote.edits.single().first)
+            assertEquals(PurchaseMessage.EDIT_CONFLICT, currentForm().message)
+            assertPurchases(listOf(latest))
+        }
+
+    @Test
+    fun listAfterDelayedEditKeepsNewerServerFields() =
+        runTest(dispatcher) {
+            verifyRefreshWaitsForEdit(listOf(ITEM.copy(amountKopecks = 30_000, comment = "Another edit")))
+        }
+
+    @Test
+    fun listAfterDelayedEditKeepsServerDeletion() =
+        runTest(dispatcher) {
+            verifyRefreshWaitsForEdit(emptyList())
+        }
+
+    private fun TestScope.verifyRefreshWaitsForEdit(latest: List<Purchase>) {
+        openLoadedEdit()
+        val changed = ITEM.copy(comment = "My change")
+        val pendingEdit = CompletableDeferred<PurchaseResult<EditedPurchase>>()
+        remote.editReply = { pendingEdit.await() }
+        viewModel.edit { it.copy(comment = changed.comment.orEmpty()) }
+        viewModel.save()
+        runCurrent()
+        assertEquals(1L, remote.edits.single().first)
+
+        remote.listResult = { PurchaseResult.Success(latest) }
+        viewModel.refresh()
+        runCurrent()
+        assertEquals(1, remote.listCalls)
+        assertPurchases(listOf(ITEM))
+
+        pendingEdit.complete(PurchaseResult.Success(EditedPurchase(PurchaseDetails(changed, 2, true))))
+        runCurrent()
+        assertEquals(2, remote.listCalls)
+        assertEquals(PurchasePage.List, viewModel.state.value.page)
+        assertPurchases(latest)
+    }
+
+    @Test
+    fun failedDetailCacheSaveReportsWarningUntilTheListIsUpdated() =
+        runTest(dispatcher) {
+            verifyDetailCacheFailure(removed = false)
+        }
+
+    @Test
+    fun failedDetailCacheRemovalReportsWarningUntilTheListIsUpdated() =
+        runTest(dispatcher) {
+            verifyDetailCacheFailure(removed = true)
+        }
+
+    private fun TestScope.verifyDetailCacheFailure(removed: Boolean) {
+        remote.listResult = { PurchaseResult.Success(listOf(ITEM)) }
+        viewModel.openList()
+        runCurrent()
+        val updated = ITEM.copy(comment = "Updated on another phone")
+        cache.failRemove = removed
+        cache.failSave = !removed
+        remote.detailResult =
+            if (removed) {
+                PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND)
+            } else {
+                PurchaseResult.Success(PurchaseDetails(updated, 2, false))
             }
+        viewModel.openDetail(ITEM.id)
+        runCurrent()
+        val expected = if (removed) emptyList() else listOf(updated)
+        assertEquals(1, cacheErrors.size)
+        assertEquals(expected, viewModel.state.value.purchases)
+        assertEquals(listOf(ITEM), cache.snapshot.purchases)
+        assertTrue(viewModel.state.value.cacheWriteFailed)
+
+        remote.listResult = { PurchaseResult.Unavailable }
+        val restarted = newViewModel()
+        restarted.openList()
+        runCurrent()
+        assertEquals(listOf(ITEM), restarted.state.value.purchases)
+
+        remote.listResult = { PurchaseResult.Success(expected) }
+        viewModel.refresh()
+        runCurrent()
+        assertPurchases(expected)
+        assertFalse(viewModel.state.value.cacheWriteFailed)
+    }
+
+    @Test
+    fun confirmedEditWithFailedCacheSaveStillClosesFormAndWarns() =
+        runTest(dispatcher) {
+            openLoadedEdit()
+            val changed = ITEM.copy(comment = "Saved on the server")
+            viewModel.edit { it.copy(comment = changed.comment.orEmpty()) }
+            cache.failSave = true
+            remote.editResult = PurchaseResult.Success(EditedPurchase(PurchaseDetails(changed, 2, true)))
+            viewModel.save()
+            runCurrent()
+            assertEquals(PurchasePage.List, viewModel.state.value.page)
+            assertEquals(listOf(changed), viewModel.state.value.purchases)
+            assertEquals(listOf(ITEM), cache.snapshot.purchases)
+            assertEquals(1, cacheErrors.size)
+            assertTrue(viewModel.state.value.cacheWriteFailed)
+        }
+
+    @Test
+    fun failedCacheRemovalAfterEditNotFoundKeepsDraftAndWarns() =
+        runTest(dispatcher) {
+            openLoadedEdit()
+            val comment = "Keep this edit"
+            viewModel.edit { it.copy(comment = comment) }
+            cache.failRemove = true
+            remote.editResult = PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND)
+            viewModel.save()
+            runCurrent()
+            assertEquals(PurchaseMessage.EDIT_REMOVED, currentForm().message)
+            assertEquals(comment, currentForm().draft.comment)
+            assertTrue(
+                viewModel.state.value.purchases
+                    .isEmpty(),
+            )
+            assertEquals(listOf(ITEM), cache.snapshot.purchases)
+            assertEquals(1, cacheErrors.size)
+            assertTrue(viewModel.state.value.cacheWriteFailed)
+        }
+
+    @Test
+    fun failedCacheRemovalAfterDeleteNotFoundReportsBothOutcomes() =
+        runTest(dispatcher) {
+            openLoadedDetail()
+            cache.failRemove = true
+            remote.deleteResult = PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND)
+            viewModel.askDelete()
+            viewModel.confirmDelete()
+            runCurrent()
+            assertEquals(PurchaseMessage.PURCHASE_REMOVED, currentDetail().message)
+            assertTrue(
+                viewModel.state.value.purchases
+                    .isEmpty(),
+            )
+            assertEquals(listOf(ITEM), cache.snapshot.purchases)
+            assertEquals(1, cacheErrors.size)
+            assertTrue(viewModel.state.value.cacheWriteFailed)
         }
 
     @Test
@@ -658,6 +792,137 @@ class PurchaseViewModelTest {
             assertTrue(cache.snapshot.purchases.isEmpty())
         }
 
+    @Test
+    fun firstAndLastRejectedInputsSurviveRebaseAndCreationAfterRemoval() =
+        runTest(dispatcher) {
+            openLoadedEdit()
+            viewModel.edit { it.copy(comment = "First comment", name = "My name") }
+            val original = currentForm().draft
+            remote.editResult = PurchaseResult.Rejected(ErrorCode.PURCHASE_VERSION_CONFLICT)
+            for (version in 2L..3L) {
+                val rejectedDraft = currentForm().draft
+                viewModel.save()
+                runCurrent()
+                assertEquals(PurchaseMessage.EDIT_CONFLICT, currentForm().message)
+                val latest = ITEM.copy(amountKopecks = 10_000 * version)
+                remote.detailResult = PurchaseResult.Success(PurchaseDetails(latest, version, true))
+                viewModel.viewCurrentPurchase()
+                runCurrent()
+                viewModel.editCurrentPurchase()
+                runCurrent()
+                assertEquals(original, currentForm().earlierDraft?.draft)
+                assertEquals(rejectedDraft.takeUnless { it == original }, currentForm().lastRejectedDraft?.draft)
+                if (version == 2L) viewModel.edit { it.copy(name = original.name, comment = "Comment added after first conflict") }
+            }
+            assertEquals(ITEM.comment, currentForm().draft.comment)
+            assertEquals("Comment added after first conflict", currentForm().lastRejectedDraft?.draft?.comment)
+            val lastAttempt = currentForm().draft
+            val lastRejected = currentForm().lastRejectedDraft
+            remote.editResult = PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND)
+            viewModel.save()
+            runCurrent()
+            assertEquals(PurchaseMessage.EDIT_REMOVED, currentForm().message)
+            assertEquals(original, currentForm().earlierDraft?.draft)
+            assertEquals(lastRejected, currentForm().lastRejectedDraft)
+            viewModel.createFromRemoved()
+            runCurrent()
+            assertEquals(lastAttempt, currentForm().draft)
+            assertEquals(original, currentForm().earlierDraft?.draft)
+            assertEquals(lastRejected, currentForm().lastRejectedDraft)
+            assertNull(currentForm().baseline)
+            assertTrue(remote.creates.isEmpty())
+        }
+
+    @Test
+    fun editRetryKeepsOriginalVersionSubmissionAndFields() =
+        runTest(dispatcher) {
+            openLoadedEdit()
+            viewModel.edit { it.copy(comment = "With the original payload") }
+            remote.editResult = PurchaseResult.Unknown
+            viewModel.save()
+            runCurrent()
+            assertEquals(PurchaseMessage.UNKNOWN_RESULT, currentForm().message)
+            val submission = currentForm().pending?.id
+            assertEquals(submission, remote.editSubmissions.single())
+
+            val current = ITEM.copy(comment = "Already edited again")
+            remote.editResult = PurchaseResult.Success(EditedPurchase(PurchaseDetails(current, 3, true)))
+            viewModel.checkResult()
+            runCurrent()
+            assertEquals(1, remote.issues)
+            assertEquals(listOf(submission, submission), remote.editSubmissions)
+            assertEquals(remote.edits.first(), remote.edits.last())
+            assertEquals(PurchasePage.List, viewModel.state.value.page)
+            assertPurchases(listOf(current))
+        }
+
+    @Test
+    fun revokedAccessDuringEditDiscardsDraftAndLateReply() =
+        runTest(dispatcher) {
+            openLoadedEdit()
+            val pendingEdit = CompletableDeferred<PurchaseResult<EditedPurchase>>()
+            remote.editReply = { pendingEdit.await() }
+            viewModel.edit { it.copy(comment = "Local draft") }
+            viewModel.save()
+            runCurrent()
+            assertTrue(currentForm().submitting)
+
+            revokeAccess()
+            pendingEdit.complete(PurchaseResult.Success(EditedPurchase(PurchaseDetails(ITEM.copy(comment = "Late"), 2, true))))
+            runCurrent()
+            assertEquals(PurchaseState(), viewModel.state.value)
+            assertEquals(listOf(ITEM), cache.snapshot.purchases)
+        }
+
+    @Test
+    fun revokedAccessWhileCheckingDeletionDiscardsPendingResult() =
+        runTest(dispatcher) {
+            openLoadedDetail()
+            remote.deleteResult = PurchaseResult.Unknown
+            viewModel.askDelete()
+            viewModel.confirmDelete()
+            runCurrent()
+            assertTrue(currentDetail().deletion is Deletion.Unknown)
+
+            val pendingDelete = CompletableDeferred<PurchaseResult<Unit>>()
+            remote.deleteReply = { pendingDelete.await() }
+            viewModel.checkDeleteResult()
+            runCurrent()
+            assertEquals(Deletion.Submitting, currentDetail().deletion)
+
+            revokeAccess()
+            pendingDelete.complete(PurchaseResult.Success(Unit))
+            runCurrent()
+            assertEquals(PurchaseState(), viewModel.state.value)
+            assertEquals(listOf(ITEM), cache.snapshot.purchases)
+        }
+
+    private fun TestScope.openLoadedDetail() {
+        remote.listResult = { PurchaseResult.Success(listOf(ITEM)) }
+        viewModel.openList()
+        runCurrent()
+        remote.detailResult = PurchaseResult.Success(PurchaseDetails(ITEM, 1, true))
+        viewModel.openDetail(ITEM.id)
+        runCurrent()
+    }
+
+    private fun TestScope.openLoadedEdit() {
+        openLoadedDetail()
+        viewModel.openEdit()
+        runCurrent()
+    }
+
+    private fun assertPurchases(expected: List<Purchase>) {
+        assertEquals(expected, viewModel.state.value.purchases)
+        assertEquals(expected, cache.snapshot.purchases)
+    }
+
+    private fun TestScope.revokeAccess() {
+        session = LocalSession(accountId = session.accountId)
+        sessionAccess.value = SessionAccess(AuthOutcome.INVALID_SESSION)
+        runCurrent()
+    }
+
     private fun newViewModel(): PurchaseViewModel = PurchaseViewModel(newRepository(), sessionAccess)
 
     private fun newRepository(): PurchaseRepository =
@@ -673,7 +938,10 @@ class PurchaseViewModelTest {
                     false
                 }
             },
-            logError = { error(it) },
+            logError = {
+                check(cache.failSave || cache.failRemove) { it }
+                cacheErrors.add(it)
+            },
             now = { STAMP },
         )
 
@@ -700,10 +968,13 @@ class PurchaseViewModelTest {
         var listResult: suspend () -> PurchaseResult<List<Purchase>> = { PurchaseResult.Success(emptyList()) }
         var formResult: suspend () -> PurchaseResult<PurchaseOptions> = { PurchaseResult.Success(options) }
         var editResult: PurchaseResult<EditedPurchase> = PurchaseResult.Unavailable
+        var editReply: suspend () -> PurchaseResult<EditedPurchase> = { editResult }
         var detailResult: PurchaseResult<PurchaseDetails> = PurchaseResult.Unavailable
         var detailsResult: suspend () -> PurchaseResult<PurchaseDetails> = { detailResult }
         var deleteResult: PurchaseResult<Unit> = PurchaseResult.Unavailable
+        var deleteReply: suspend () -> PurchaseResult<Unit> = { deleteResult }
         val edits = mutableListOf<Pair<Long, NewPurchase>>()
+        val editSubmissions = mutableListOf<UUID>()
         val deletes = mutableListOf<Pair<Long, UUID>>()
 
         override suspend fun list(): PurchaseResult<List<Purchase>> {
@@ -741,7 +1012,8 @@ class PurchaseViewModelTest {
             purchase: NewPurchase,
         ): PurchaseResult<EditedPurchase> {
             edits.add(expectedVersion to purchase)
-            return editResult
+            editSubmissions.add(id)
+            return editReply()
         }
 
         override suspend fun delete(
@@ -750,7 +1022,7 @@ class PurchaseViewModelTest {
             id: UUID,
         ): PurchaseResult<Unit> {
             deletes.add(expectedVersion to id)
-            return deleteResult
+            return deleteReply()
         }
     }
 
@@ -758,6 +1030,8 @@ class PurchaseViewModelTest {
         var snapshot = PurchaseSnapshot(emptyList(), null)
             private set
         var beforeReplace: suspend () -> Unit = {}
+        var failSave = false
+        var failRemove = false
 
         override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot = snapshot
 
@@ -773,6 +1047,7 @@ class PurchaseViewModelTest {
             owner: PurchaseOwner,
             purchase: Purchase,
         ) {
+            if (failSave) throw PurchaseCacheException(IllegalStateException("Test cache save failed"))
             snapshot = snapshot.copy(purchases = listOf(purchase) + snapshot.purchases.filterNot { it.id == purchase.id })
         }
 
@@ -780,6 +1055,7 @@ class PurchaseViewModelTest {
             owner: PurchaseOwner,
             purchaseId: Long,
         ) {
+            if (failRemove) throw PurchaseCacheException(IllegalStateException("Test cache remove failed"))
             snapshot = snapshot.copy(purchases = snapshot.purchases.filterNot { it.id == purchaseId })
         }
     }

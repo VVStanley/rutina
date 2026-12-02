@@ -1,21 +1,22 @@
 package app.rutina.feature.purchases.data
 
-import android.database.sqlite.SQLiteException
 import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.LocalSession
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.util.UUID
 
 internal data class ConfirmedPurchase(
     val purchaseId: Long,
     val purchase: Purchase?,
-    val cached: Boolean,
+)
+
+internal data class PurchaseOperationResult<out T>(
+    val result: PurchaseResult<T>,
+    val cacheWriteFailed: Boolean = false,
 )
 
 internal class PurchaseRepository(
@@ -26,55 +27,42 @@ internal class PurchaseRepository(
     private val logError: (String) -> Unit,
     private val now: () -> Instant = Instant::now,
 ) {
-    // The list has no row versions. Order list and detail reads through cache application.
-    private val reads = Mutex()
-    private val writes = Mutex()
-    private var pendingRefresh: PendingRefresh? = null
+    // The list has no row versions. Order requests through cache and UI publication.
+    private val operations = Mutex()
 
-    suspend fun cached(): PurchaseSnapshot? {
-        val access = session()?.takeIf { it.offlineAllowed } ?: return null
-        val snapshot = cacheOperation("read") { cache.read(access.owner()) } ?: return null
-        return snapshot.takeIf { it.refreshedAt != null && session() == access }
-    }
-
-    suspend fun refresh(onApplied: (PurchaseSnapshot) -> Unit): PurchaseResult<Unit> {
-        val access = session() ?: return PurchaseResult.Unavailable
-        return reads.withLock {
-            if (!isCurrent(access)) return@withLock PurchaseResult.Unavailable
-            refreshList(access, onApplied)
+    suspend fun refresh(
+        loadCached: Boolean,
+        onCached: (PurchaseSnapshot) -> Unit,
+        onResult: suspend (PurchaseOperationResult<PurchaseSnapshot>) -> Unit,
+    ) = ordered(onResult) { access ->
+        if (loadCached && access.offlineAllowed) {
+            val snapshot = cacheOperation("read") { cache.read(access.owner()) }
+            if (snapshot?.refreshedAt != null && session() == access) onCached(snapshot)
         }
-    }
-
-    private suspend fun refreshList(
-        access: LocalSession,
-        onApplied: (PurchaseSnapshot) -> Unit,
-    ): PurchaseResult<Unit> {
-        val refresh = PendingRefresh(access)
-        writes.withLock { pendingRefresh = refresh }
-        try {
-            return when (val result = remote.list()) {
-                is PurchaseResult.Success -> {
-                    applyList(refresh, result.value, onApplied)
-                }
-
-                is PurchaseResult.Rejected -> {
-                    if (result.code == ErrorCode.PURCHASE_HOME_NOT_CONFIGURED) setOfflineAccess(access, false)
-                    result
-                }
-
-                PurchaseResult.Unavailable -> {
-                    PurchaseResult.Unavailable
-                }
-
-                PurchaseResult.Unknown -> {
-                    PurchaseResult.Unknown
+        val result = remote.list()
+        if (!isCurrent(access)) return@ordered PurchaseOperationResult(PurchaseResult.Unavailable)
+        when (result) {
+            is PurchaseResult.Success -> {
+                val snapshot = PurchaseSnapshot(orderedPurchases(result.value), now())
+                val replaced = cacheOperation("replace") { cache.replace(access.owner(), snapshot) } != null
+                if (replaced && setOfflineAccess(access, true)) {
+                    PurchaseOperationResult(PurchaseResult.Success(snapshot))
+                } else {
+                    PurchaseOperationResult(PurchaseResult.Unavailable)
                 }
             }
-        } finally {
-            withContext(NonCancellable) {
-                writes.withLock {
-                    if (pendingRefresh === refresh) pendingRefresh = null
-                }
+
+            is PurchaseResult.Rejected -> {
+                if (result.code == ErrorCode.PURCHASE_HOME_NOT_CONFIGURED) setOfflineAccess(access, false)
+                PurchaseOperationResult(result)
+            }
+
+            PurchaseResult.Unavailable -> {
+                PurchaseOperationResult(PurchaseResult.Unavailable)
+            }
+
+            PurchaseResult.Unknown -> {
+                PurchaseOperationResult(PurchaseResult.Unknown)
             }
         }
     }
@@ -83,47 +71,28 @@ internal class PurchaseRepository(
 
     suspend fun issueSubmission(): PurchaseResult<UUID> = remote.issueSubmission()
 
-    suspend fun details(purchaseId: Long): PurchaseResult<PurchaseDetails> {
-        val access = session() ?: return PurchaseResult.Unavailable
-        return reads.withLock {
-            if (!isCurrent(access)) return@withLock PurchaseResult.Unavailable
-            val result = remote.details(purchaseId)
-            writes.withLock {
-                if (!isCurrent(access)) return PurchaseResult.Unavailable
-                when {
-                    result is PurchaseResult.Success -> cachePurchase(access.owner(), purchaseId, result.value.purchase)
-                    result == PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND) -> cachePurchase(access.owner(), purchaseId, null)
-                }
-                result
+    suspend fun details(
+        purchaseId: Long,
+        onResult: suspend (PurchaseOperationResult<PurchaseDetails>) -> Unit,
+    ) = ordered(onResult) { access ->
+        val result = remote.details(purchaseId)
+        if (!isCurrent(access)) return@ordered PurchaseOperationResult(PurchaseResult.Unavailable)
+        val cached =
+            when {
+                result is PurchaseResult.Success -> cachePurchase(access.owner(), purchaseId, result.value.purchase)
+                result == PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND) -> cachePurchase(access.owner(), purchaseId, null)
+                else -> true
             }
-        }
+        PurchaseOperationResult(result, cacheWriteFailed = !cached)
     }
 
     suspend fun create(
         id: UUID,
         purchase: NewPurchase,
-    ): PurchaseResult<ConfirmedPurchase> {
-        val access = session() ?: return PurchaseResult.Unavailable
-        return when (val result = remote.create(id, purchase)) {
-            is PurchaseResult.Success -> {
-                writes.withLock {
-                    if (!isCurrent(access)) return PurchaseResult.Unavailable
-                    PurchaseResult.Success(applyConfirmed(access, result.value.id, result.value))
-                }
-            }
-
-            is PurchaseResult.Rejected -> {
-                result
-            }
-
-            PurchaseResult.Unavailable -> {
-                PurchaseResult.Unavailable
-            }
-
-            PurchaseResult.Unknown -> {
-                PurchaseResult.Unknown
-            }
-        }
+        onResult: suspend (PurchaseOperationResult<ConfirmedPurchase>) -> Unit,
+    ) = ordered(onResult) { access ->
+        val result = remote.create(id, purchase)
+        finishMutation(access, result) { ConfirmedPurchase(it.id, it) }
     }
 
     suspend fun edit(
@@ -131,60 +100,68 @@ internal class PurchaseRepository(
         expectedVersion: Long,
         id: UUID,
         purchase: NewPurchase,
-    ): PurchaseResult<ConfirmedPurchase> {
-        val access = session() ?: return PurchaseResult.Unavailable
+        onResult: suspend (PurchaseOperationResult<ConfirmedPurchase>) -> Unit,
+    ) = ordered(onResult) { access ->
         val result = remote.edit(purchaseId, expectedVersion, id, purchase)
-        return finishMutation(access, purchaseId, result) { it.details?.purchase }
+        finishMutation(access, result, missingId = purchaseId) { ConfirmedPurchase(purchaseId, it.details?.purchase) }
     }
 
     suspend fun delete(
         purchaseId: Long,
         expectedVersion: Long,
         id: UUID,
-    ): PurchaseResult<ConfirmedPurchase> {
-        val access = session() ?: return PurchaseResult.Unavailable
-        return finishMutation(access, purchaseId, remote.delete(purchaseId, expectedVersion, id)) { null }
+        onResult: suspend (PurchaseOperationResult<ConfirmedPurchase>) -> Unit,
+    ) = ordered(onResult) { access ->
+        val result = remote.delete(purchaseId, expectedVersion, id)
+        finishMutation(access, result, missingId = purchaseId) { ConfirmedPurchase(purchaseId, null) }
+    }
+
+    private suspend fun <T> ordered(
+        onResult: suspend (PurchaseOperationResult<T>) -> Unit,
+        operation: suspend (LocalSession) -> PurchaseOperationResult<T>,
+    ) {
+        val expected = session()
+        operations.withLock {
+            val current = session()?.takeIf { expected != null && it.matches(expected) }
+            val result =
+                if (current == null) PurchaseOperationResult(PurchaseResult.Unavailable) else operation(current)
+            currentCoroutineContext().ensureActive()
+            onResult(result)
+        }
     }
 
     private suspend fun <T> finishMutation(
         access: LocalSession,
-        purchaseId: Long,
         result: PurchaseResult<T>,
-        currentPurchase: (T) -> Purchase?,
-    ): PurchaseResult<ConfirmedPurchase> =
-        when (result) {
+        missingId: Long? = null,
+        confirmed: (T) -> ConfirmedPurchase,
+    ): PurchaseOperationResult<ConfirmedPurchase> {
+        if (!isCurrent(access)) return PurchaseOperationResult(PurchaseResult.Unavailable)
+        return when (result) {
             is PurchaseResult.Success -> {
-                writes.withLock {
-                    if (!isCurrent(access)) return@withLock PurchaseResult.Unavailable
-                    PurchaseResult.Success(applyConfirmed(access, purchaseId, currentPurchase(result.value)))
-                }
+                val change = confirmed(result.value)
+                val cached = cachePurchase(access.owner(), change.purchaseId, change.purchase)
+                PurchaseOperationResult(PurchaseResult.Success(change), cacheWriteFailed = !cached)
             }
 
             is PurchaseResult.Rejected -> {
-                if (result.code == ErrorCode.PURCHASE_NOT_FOUND) {
-                    writes.withLock {
-                        if (isCurrent(access)) applyConfirmed(access, purchaseId, null)
+                val cached =
+                    if (missingId != null && result.code == ErrorCode.PURCHASE_NOT_FOUND) {
+                        cachePurchase(access.owner(), missingId, null)
+                    } else {
+                        true
                     }
-                }
-                result
+                PurchaseOperationResult(result, cacheWriteFailed = !cached)
             }
 
             PurchaseResult.Unavailable -> {
-                PurchaseResult.Unavailable
+                PurchaseOperationResult(PurchaseResult.Unavailable)
             }
 
             PurchaseResult.Unknown -> {
-                PurchaseResult.Unknown
+                PurchaseOperationResult(PurchaseResult.Unknown)
             }
         }
-
-    private suspend fun applyConfirmed(
-        access: LocalSession,
-        purchaseId: Long,
-        purchase: Purchase?,
-    ): ConfirmedPurchase {
-        pendingRefresh?.takeIf { it.access.token == access.token }?.confirmed?.set(purchaseId, purchase)
-        return ConfirmedPurchase(purchaseId, purchase, cachePurchase(access.owner(), purchaseId, purchase))
     }
 
     private suspend fun cachePurchase(
@@ -198,30 +175,7 @@ internal class PurchaseRepository(
             cacheOperation("save") { cache.save(owner, purchase) } != null
         }
 
-    private suspend fun applyList(
-        refresh: PendingRefresh,
-        list: List<Purchase>,
-        onApplied: (PurchaseSnapshot) -> Unit,
-    ): PurchaseResult<Unit> =
-        writes.withLock {
-            val access = refresh.access
-            if (pendingRefresh !== refresh || !isCurrent(access)) return PurchaseResult.Unavailable
-            val confirmed = refresh.confirmed
-            val purchases = list.filterNot { it.id in confirmed } + confirmed.values.filterNotNull()
-            val snapshot = PurchaseSnapshot(orderedPurchases(purchases), now())
-            cacheOperation("replace") { cache.replace(access.owner(), snapshot) }
-                ?: return PurchaseResult.Unavailable
-            if (!setOfflineAccess(access, true)) return PurchaseResult.Unavailable
-            currentCoroutineContext().ensureActive()
-            // Publish before a waiting save can update the list shown to the user.
-            onApplied(snapshot)
-            PurchaseResult.Success(Unit)
-        }
-
-    private suspend fun isCurrent(expected: LocalSession): Boolean =
-        session()?.let { current ->
-            current.token == expected.token && current.accountId == expected.accountId && current.homeId == expected.homeId
-        } == true
+    private suspend fun isCurrent(expected: LocalSession): Boolean = session()?.matches(expected) == true
 
     private suspend fun <Result> cacheOperation(
         operation: String,
@@ -229,16 +183,14 @@ internal class PurchaseRepository(
     ): Result? =
         try {
             action()
-        } catch (error: SQLiteException) {
-            logError("event=purchase_cache_failed operation=$operation exception_type=${error.javaClass.simpleName}")
+        } catch (error: PurchaseCacheException) {
+            logError("event=purchase_cache_failed operation=$operation exception_type=${error.cause.javaClass.simpleName}")
             null
         }
-
-    private class PendingRefresh(
-        val access: LocalSession,
-        val confirmed: MutableMap<Long, Purchase?> = mutableMapOf(),
-    )
 }
+
+private fun LocalSession.matches(other: LocalSession): Boolean =
+    token == other.token && accountId == other.accountId && homeId == other.homeId
 
 private fun LocalSession.owner(): PurchaseOwner = PurchaseOwner(checkNotNull(accountId), checkNotNull(homeId))
 

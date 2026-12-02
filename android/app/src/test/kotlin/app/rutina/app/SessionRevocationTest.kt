@@ -112,7 +112,7 @@ class SessionRevocationTest {
         authUi.state.first { it == AuthState.SignedIn }
 
         val api =
-            PurchaseApi(client(code), auth::storedToken) { token, error ->
+            PurchaseApi(client(code), auth::storedToken, auth::recheckSession) { token, error ->
                 if (!pauseAfterWrite) barrier.pause()
                 auth.rejectSession(token, error)
             }

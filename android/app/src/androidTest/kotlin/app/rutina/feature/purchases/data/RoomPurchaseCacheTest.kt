@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
@@ -69,7 +70,8 @@ class RoomPurchaseCacheTest {
             try {
                 cache.replace(OWNER, PurchaseSnapshot(emptyList(), STAMP.plusSeconds(1)))
                 fail("Expected the test trigger to abort replacement")
-            } catch (_: SQLiteException) {
+            } catch (error: PurchaseCacheException) {
+                assertTrue(error.cause is SQLiteException)
                 assertEquals(snapshot, cache.read(OWNER))
             }
         }

@@ -91,6 +91,9 @@ internal fun PurchaseScreen(viewModel: PurchaseViewModel) {
             )
         }
         HorizontalDivider()
+        if (state.cacheWriteFailed) {
+            StatusText(R.string.purchase_cache_write_failed, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+        }
         when (page) {
             PurchasePage.Home -> {
                 PurchaseHome(state, viewModel)
@@ -184,7 +187,6 @@ private fun PurchaseList(
                     if (state.refreshedAt == null) R.string.purchase_refresh_failed else R.string.purchase_refresh_failed_cached,
                 )
             }
-            if (state.cacheWriteFailed) StatusText(R.string.purchase_cache_write_failed)
             state.notice?.let { StatusText(it.resource()) }
             if (state.homeNotConfigured) {
                 StatusText(R.string.purchase_home_not_configured)
@@ -291,7 +293,7 @@ private fun PurchaseForm(
         )
         form.message?.let { StatusText(it.resource()) }
         if (form.loadingOptions || form.submitting) StatusText(R.string.purchase_loading)
-        form.earlierDraft?.let { DraftFacts(R.string.purchase_earlier_input, it) }
+        EarlierDrafts(form)
         when {
             form.pending != null -> {
                 Button(onClick = viewModel::checkResult, enabled = !form.submitting, modifier = Modifier.fillMaxWidth()) {
@@ -551,7 +553,9 @@ private fun PurchaseConflict(
             Text(stringResource(R.string.purchase_current), style = MaterialTheme.typography.titleMedium)
             PurchaseFacts(latest.purchase)
         }
-        DraftFacts(R.string.purchase_your_input, DraftReference(form.draft, form.options))
+        val currentInput = DraftReference(form.draft, form.options)
+        DraftFacts(R.string.purchase_your_input, currentInput)
+        EarlierDrafts(form, currentInput)
         if (conflict.failed) StatusText(R.string.purchase_current_failed)
         if (latest == null) {
             if (conflict.loading) StatusText(R.string.purchase_loading)
@@ -567,6 +571,15 @@ private fun PurchaseConflict(
             }
         }
     }
+}
+
+@Composable
+private fun EarlierDrafts(
+    form: PurchasePage.Form,
+    currentInput: DraftReference? = null,
+) {
+    form.earlierDraft?.takeUnless { it == currentInput }?.let { DraftFacts(R.string.purchase_earlier_input, it) }
+    form.lastRejectedDraft?.takeUnless { it == currentInput }?.let { DraftFacts(R.string.purchase_last_rejected_input, it) }
 }
 
 @Composable
@@ -628,8 +641,11 @@ private fun formatRubles(kopecks: Long): String =
         }.format(BigDecimal.valueOf(kopecks, 2))
 
 @Composable
-private fun StatusText(message: Int) {
-    Text(stringResource(message), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+private fun StatusText(
+    message: Int,
+    modifier: Modifier = Modifier,
+) {
+    Text(stringResource(message), modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite })
 }
 
 private fun PurchaseMessage.resource(): Int =
