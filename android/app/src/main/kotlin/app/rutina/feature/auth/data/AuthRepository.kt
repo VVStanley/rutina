@@ -30,6 +30,10 @@ internal class SessionAccess(
     val rejection: AuthOutcome? = null,
 )
 
+internal class PurchaseHomeAccess(
+    val blocked: Boolean = false,
+)
+
 internal class AuthRepository(
     private val requestLogin: suspend (String, String) -> AuthApiResult<LoginResponse>,
     private val requestSession: suspend (String, (String, ErrorCode) -> Unit) -> AuthApiResult<SessionResponse>,
@@ -40,6 +44,8 @@ internal class AuthRepository(
 
     private val mutableSessionAccess = MutableStateFlow(SessionAccess())
     val sessionAccess: StateFlow<SessionAccess> = mutableSessionAccess.asStateFlow()
+    private val mutablePurchaseHomeAccess = MutableStateFlow(PurchaseHomeAccess())
+    val purchaseHomeAccess: StateFlow<PurchaseHomeAccess> = mutablePurchaseHomeAccess.asStateFlow()
 
     suspend fun signIn(
         email: String,
@@ -50,6 +56,7 @@ internal class AuthRepository(
                 is AuthApiResult.Success -> {
                     synchronized(store) {
                         if (store.save(response.data)) {
+                            mutablePurchaseHomeAccess.value = PurchaseHomeAccess()
                             mutableSessionAccess.value = SessionAccess()
                             AuthOutcome.SIGNED_IN
                         } else {
@@ -118,12 +125,36 @@ internal class AuthRepository(
     suspend fun setOfflineAccess(
         expected: LocalSession,
         allowed: Boolean,
-    ): Boolean = withSessionStorage("set_offline_access", false) { store.setOfflineAccess(expected, allowed) }
+        homeAccess: PurchaseHomeAccess,
+    ): Boolean =
+        withSessionStorage("set_offline_access", false) {
+            synchronized(store) {
+                if (mutablePurchaseHomeAccess.value !== homeAccess) return@synchronized false
+                store.setOfflineAccess(expected, allowed).also { saved ->
+                    if (saved && allowed && homeAccess.blocked) mutablePurchaseHomeAccess.value = PurchaseHomeAccess()
+                }
+            }
+        }
 
     fun rejectSession(
         token: String,
         code: ErrorCode,
     ) {
+        if (code == ErrorCode.PURCHASE_HOME_NOT_CONFIGURED) {
+            sessionStorage("restrict_purchase_cache", Unit) {
+                synchronized(store) {
+                    val current = store.read()
+                    if (current.token == token && current.homeId != null) {
+                        try {
+                            store.setOfflineAccess(current, false)
+                        } finally {
+                            mutablePurchaseHomeAccess.value = PurchaseHomeAccess(blocked = true)
+                        }
+                    }
+                }
+            }
+            return
+        }
         val reason =
             when (code) {
                 ErrorCode.AUTH_INVALID_SESSION -> AuthOutcome.INVALID_SESSION
@@ -133,6 +164,7 @@ internal class AuthRepository(
         // Called synchronously on the HTTP I/O dispatcher before the result can be lost to cancellation.
         sessionStorage("invalidate_token", Unit) {
             store.invalidate(token) {
+                mutablePurchaseHomeAccess.value = PurchaseHomeAccess()
                 mutableSessionAccess.value = SessionAccess(rejection = reason)
             }
         }

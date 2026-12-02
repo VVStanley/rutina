@@ -15,6 +15,8 @@ from rutina.features.purchases.schemas import (
     PurchaseListResponse,
     PurchaseResponse,
     PurchaseSubmissionResponse,
+    PurchaseSyncInput,
+    PurchaseSyncResponse,
 )
 from rutina.features.purchases.service import PurchaseService
 from rutina.features.purchases.types import MAX_AMOUNT_KOPECKS
@@ -58,6 +60,13 @@ def build_purchase_router(service: PurchaseService) -> APIRouter:
         return PurchaseListResponse(
             purchases=[PurchaseResponse.model_validate(item) for item in items]
         )
+
+    @router.post("/sync")
+    async def sync_purchases(
+        payload: PurchaseSyncInput, credentials: Credentials, response: Response
+    ) -> PurchaseSyncResponse:
+        result = await service.sync(token_from(credentials, response), payload.request())
+        return PurchaseSyncResponse.from_result(result)
 
     @router.get("/form")
     async def purchase_form(credentials: Credentials, response: Response) -> PurchaseFormResponse:
@@ -129,6 +138,7 @@ def build_purchase_router(service: PurchaseService) -> APIRouter:
             body.submission_id,
             body.expected_version,
             body.draft(),
+            expected_generation=body.expected_generation,
         )
         return EditPurchaseResponse(
             details=PurchaseDetailsResponse.model_validate(details) if details is not None else None
@@ -153,6 +163,7 @@ def build_purchase_router(service: PurchaseService) -> APIRouter:
             purchase_id,
             body.submission_id,
             body.expected_version,
+            expected_generation=body.expected_generation,
         )
         return DeletePurchaseResponse()
 

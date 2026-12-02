@@ -3,24 +3,32 @@ package app.rutina.feature.purchases.ui
 import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.AuthOutcome
 import app.rutina.feature.auth.data.LocalSession
+import app.rutina.feature.auth.data.PurchaseHomeAccess
 import app.rutina.feature.auth.data.SessionAccess
 import app.rutina.feature.purchases.data.EditedPurchase
 import app.rutina.feature.purchases.data.NewPurchase
 import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.purchases.data.PurchaseCache
 import app.rutina.feature.purchases.data.PurchaseCacheException
+import app.rutina.feature.purchases.data.PurchaseCachePosition
 import app.rutina.feature.purchases.data.PurchaseDetails
 import app.rutina.feature.purchases.data.PurchaseOption
 import app.rutina.feature.purchases.data.PurchaseOptions
 import app.rutina.feature.purchases.data.PurchaseOwner
+import app.rutina.feature.purchases.data.PurchasePeriod
 import app.rutina.feature.purchases.data.PurchaseRemote
 import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.PurchaseResult
 import app.rutina.feature.purchases.data.PurchaseSnapshot
+import app.rutina.feature.purchases.data.PurchaseSyncMonth
+import app.rutina.feature.purchases.data.PurchaseSyncRequest
+import app.rutina.feature.purchases.data.PurchaseSyncResponse
+import app.rutina.feature.purchases.data.recentPurchaseMonths
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.resetMain
@@ -36,6 +44,7 @@ import org.junit.Before
 import org.junit.Test
 import java.time.Instant
 import java.time.LocalDate
+import java.time.YearMonth
 import java.util.UUID
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -180,6 +189,28 @@ class PurchaseViewModelTest {
             assertEquals(STAMP, viewModel.state.value.refreshedAt)
             assertFalse(viewModel.state.value.refreshing)
             assertEquals(PurchaseSnapshot(listOf(ITEM), STAMP), cache.snapshot)
+        }
+
+    @Test
+    fun overlappingBackgroundAndScreenRefreshUseOneExchange() =
+        runTest(dispatcher) {
+            val pending = CompletableDeferred<PurchaseResult<List<Purchase>>>()
+            val repo = newRepository()
+            val screen = PurchaseViewModel(repo, sessionAccess)
+            remote.listResult = { pending.await() }
+
+            val background = launch { assertFalse(repo.retryBackgroundRefresh()) }
+            runCurrent()
+            screen.refresh()
+            runCurrent()
+            assertEquals(1, remote.listCalls)
+
+            pending.complete(PurchaseResult.Success(listOf(ITEM)))
+            runCurrent()
+            background.join()
+            assertEquals(1, remote.listCalls)
+            assertEquals(listOf(ITEM), screen.state.value.purchases)
+            assertEquals(STAMP, screen.state.value.refreshedAt)
         }
 
     @Test
@@ -588,6 +619,11 @@ class PurchaseViewModelTest {
             )
             assertTrue(cache.snapshot.purchases.isEmpty())
             assertNull(currentDetail().details)
+            assertEquals(PurchaseMessage.DETAILS_REFRESH_REQUIRED, currentDetail().message)
+
+            remote.detailsResult = { PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND) }
+            viewModel.refreshDetails()
+            runCurrent()
             assertEquals(PurchaseMessage.PURCHASE_REMOVED, currentDetail().message)
         }
 
@@ -923,16 +959,91 @@ class PurchaseViewModelTest {
         runCurrent()
     }
 
+    @Test
+    fun reviewBackgroundRecoveryIsVisibleOnOfflineReturn() =
+        runTest(dispatcher) {
+            val permissions = MutableStateFlow(PurchaseHomeAccess())
+            val repository = newRepository(permissions)
+            viewModel = PurchaseViewModel(repository, sessionAccess)
+            remote.listResult = { PurchaseResult.Success(listOf(ITEM)) }
+            viewModel.openList()
+            runCurrent()
+            session = session.copy(offlineAllowed = false)
+            permissions.value = PurchaseHomeAccess(blocked = true)
+            runCurrent()
+            assertTrue(viewModel.state.value.homeNotConfigured)
+            assertFalse(repository.retryBackgroundRefresh())
+            assertTrue(session.offlineAllowed)
+            assertFalse(permissions.value.blocked)
+            remote.listResult = { PurchaseResult.Unavailable }
+            viewModel.refresh()
+            runCurrent()
+            assertEquals(listOf(ITEM), viewModel.state.value.purchases)
+            assertFalse("A successful background full sync should unlock the cached screen", viewModel.state.value.homeNotConfigured)
+        }
+
+    @Test
+    fun reviewFirstPurchaseInNewMonthAppearsAfterSave() =
+        runTest(dispatcher) {
+            cache.emulatePositions = true
+            viewModel.openList()
+            runCurrent()
+            assertEquals(YearMonth.of(2026, 11), viewModel.state.value.currentMonth)
+            val december = LocalDate.of(2026, 12, 1)
+            remote.options = OPTIONS.copy(today = december)
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            val saved = ITEM.copy(purchasedOn = december)
+            remote.createResults.add(PurchaseResult.Success(saved))
+            remote.listResult = { PurchaseResult.Unavailable }
+            viewModel.save()
+            runCurrent()
+            assertEquals(
+                december,
+                remote.creates
+                    .single()
+                    .second.purchasedOn,
+            )
+            assertEquals(PurchasePage.List, viewModel.state.value.page)
+            assertEquals(listOf(saved), viewModel.state.value.displayedPurchases)
+            assertEquals(2, remote.listCalls)
+        }
+
+    @Test
+    fun reviewGenerationChangePreservesUnknownCreateResult() =
+        runTest(dispatcher) {
+            cache.emulatePositions = true
+            viewModel.openList()
+            runCurrent()
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            remote.createResults.add(PurchaseResult.Unknown)
+            viewModel.save()
+            runCurrent()
+            assertTrue(currentForm().uncertain)
+            remote.generation = UUID(0, 2)
+            remote.listResult = { PurchaseResult.Success(listOf(ITEM)) }
+            viewModel.refresh()
+            runCurrent()
+            assertEquals(listOf(ITEM), viewModel.state.value.purchases)
+            assertTrue("A changed generation does not prove the uncertain create was rolled back", currentForm().uncertain)
+        }
+
     private fun newViewModel(): PurchaseViewModel = PurchaseViewModel(newRepository(), sessionAccess)
 
-    private fun newRepository(): PurchaseRepository =
+    private fun newRepository(
+        permissions: MutableStateFlow<PurchaseHomeAccess> = MutableStateFlow(PurchaseHomeAccess()),
+    ): PurchaseRepository =
         PurchaseRepository(
             remote,
             cache,
             session = { session.takeIf { it.token != null } },
-            setOfflineAccess = { expected, allowed ->
+            setOfflineAccess = { expected, allowed, _ ->
                 if (expected.token == session.token) {
                     session = session.copy(offlineAllowed = allowed)
+                    if (allowed && permissions.value.blocked) permissions.value = PurchaseHomeAccess()
                     true
                 } else {
                     false
@@ -942,6 +1053,7 @@ class PurchaseViewModelTest {
                 check(cache.failSave || cache.failRemove) { it }
                 cacheErrors.add(it)
             },
+            homeAccess = permissions,
             now = { STAMP },
         )
 
@@ -965,6 +1077,7 @@ class PurchaseViewModelTest {
             private set
         val creates = mutableListOf<Pair<UUID, NewPurchase>>()
         val createResults = ArrayDeque<PurchaseResult<Purchase>>()
+        var generation = UUID(0, 1)
         var listResult: suspend () -> PurchaseResult<List<Purchase>> = { PurchaseResult.Success(emptyList()) }
         var formResult: suspend () -> PurchaseResult<PurchaseOptions> = { PurchaseResult.Success(options) }
         var editResult: PurchaseResult<EditedPurchase> = PurchaseResult.Unavailable
@@ -977,9 +1090,38 @@ class PurchaseViewModelTest {
         val editSubmissions = mutableListOf<UUID>()
         val deletes = mutableListOf<Pair<Long, UUID>>()
 
-        override suspend fun list(): PurchaseResult<List<Purchase>> {
+        override suspend fun sync(sync: PurchaseSyncRequest): PurchaseResult<PurchaseSyncResponse> {
             listCalls += 1
-            return listResult()
+            return when (val result = listResult()) {
+                is PurchaseResult.Success -> {
+                    val current = YearMonth.from(TODAY)
+                    val months = recentPurchaseMonths(current) + listOfNotNull(sync.requestedMonth)
+                    PurchaseResult.Success(
+                        PurchaseSyncResponse(
+                            2,
+                            current,
+                            generation,
+                            0,
+                            STAMP,
+                            months.map { month ->
+                                PurchaseSyncMonth(month, true, result.value.filter { YearMonth.from(it.purchasedOn) == month }, emptyList())
+                            },
+                        ),
+                    )
+                }
+
+                PurchaseResult.Unavailable -> {
+                    PurchaseResult.Unavailable
+                }
+
+                PurchaseResult.Unknown -> {
+                    PurchaseResult.Unknown
+                }
+
+                is PurchaseResult.Rejected -> {
+                    result
+                }
+            }
         }
 
         override suspend fun form(): PurchaseResult<PurchaseOptions> {
@@ -1010,6 +1152,7 @@ class PurchaseViewModelTest {
             expectedVersion: Long,
             id: UUID,
             purchase: NewPurchase,
+            expectedGeneration: UUID?,
         ): PurchaseResult<EditedPurchase> {
             edits.add(expectedVersion to purchase)
             editSubmissions.add(id)
@@ -1020,6 +1163,7 @@ class PurchaseViewModelTest {
             purchaseId: Long,
             expectedVersion: Long,
             id: UUID,
+            expectedGeneration: UUID?,
         ): PurchaseResult<Unit> {
             deletes.add(expectedVersion to id)
             return deleteReply()
@@ -1030,18 +1174,40 @@ class PurchaseViewModelTest {
         var snapshot = PurchaseSnapshot(emptyList(), null)
             private set
         var beforeReplace: suspend () -> Unit = {}
+        var emulatePositions = false
         var failSave = false
         var failRemove = false
 
         override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot = snapshot
 
-        override suspend fun replace(
+        override suspend fun position(owner: PurchaseOwner): PurchaseCachePosition = snapshot.position
+
+        override suspend fun apply(
             owner: PurchaseOwner,
-            snapshot: PurchaseSnapshot,
+            response: PurchaseSyncResponse,
+            viewedMonth: YearMonth?,
+            now: Instant,
         ) {
             beforeReplace()
-            this.snapshot = snapshot
+            val position =
+                if (emulatePositions) {
+                    PurchaseCachePosition(
+                        response.currentMonth,
+                        response.generation,
+                        response.revision,
+                        response.months.map { PurchasePeriod(it.month, response.refreshedAt, null) },
+                    )
+                } else {
+                    PurchaseCachePosition()
+                }
+            snapshot = PurchaseSnapshot(response.months.flatMap(PurchaseSyncMonth::purchases), response.refreshedAt, position)
         }
+
+        override suspend fun viewed(
+            owner: PurchaseOwner,
+            month: YearMonth,
+            now: Instant,
+        ) = Unit
 
         override suspend fun save(
             owner: PurchaseOwner,

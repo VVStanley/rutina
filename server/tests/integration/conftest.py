@@ -18,7 +18,14 @@ from rutina.features.auth.service import digest_token
 from rutina.main import create_app
 
 AUTH_TABLES = {"accounts", "homes", "sessions", "login_attempt_counters"}
-PURCHASE_TABLES = {"categories", "family_cards", "purchases", "purchase_submissions"}
+PURCHASE_TABLES = {
+    "categories",
+    "family_cards",
+    "purchases",
+    "purchase_submissions",
+    "purchase_sync_changes",
+    "purchase_sync_state",
+}
 MIGRATION_CLOCK = datetime(2026, 11, 29, tzinfo=UTC)
 MIGRATION_TOKEN = "demo-session-created-before-purchases"
 

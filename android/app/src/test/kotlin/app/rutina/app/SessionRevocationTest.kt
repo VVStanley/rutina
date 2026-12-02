@@ -15,12 +15,15 @@ import app.rutina.feature.auth.ui.AuthViewModel
 import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.purchases.data.PurchaseApi
 import app.rutina.feature.purchases.data.PurchaseCache
+import app.rutina.feature.purchases.data.PurchaseCachePosition
 import app.rutina.feature.purchases.data.PurchaseOption
 import app.rutina.feature.purchases.data.PurchaseOwner
 import app.rutina.feature.purchases.data.PurchaseRemote
 import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.PurchaseResult
 import app.rutina.feature.purchases.data.PurchaseSnapshot
+import app.rutina.feature.purchases.data.PurchaseSyncRequest
+import app.rutina.feature.purchases.data.PurchaseSyncResponse
 import app.rutina.feature.purchases.ui.PurchaseState
 import app.rutina.feature.purchases.ui.PurchaseViewModel
 import kotlinx.coroutines.CompletableDeferred
@@ -42,6 +45,7 @@ import org.junit.rules.TemporaryFolder
 import java.net.HttpURLConnection
 import java.time.Instant
 import java.time.LocalDate
+import java.time.YearMonth
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.crypto.spec.SecretKeySpec
@@ -118,10 +122,11 @@ class SessionRevocationTest {
             }
         val remote =
             object : PurchaseRemote by api {
-                override suspend fun list(): PurchaseResult<List<Purchase>> = PurchaseResult.Unavailable
+                override suspend fun sync(sync: PurchaseSyncRequest): PurchaseResult<PurchaseSyncResponse> = PurchaseResult.Unavailable
             }
         val cache = OfflineCache()
-        val purchases = PurchaseRepository(remote, cache, auth::purchaseSession, auth::setOfflineAccess, { error(it) })
+        val purchases =
+            PurchaseRepository(remote, cache, auth::purchaseSession, auth::setOfflineAccess, { error(it) }, auth.purchaseHomeAccess)
         val purchaseUi = PurchaseViewModel(purchases, auth.sessionAccess)
         purchaseUi.refresh()
         purchaseUi.state.first { it.refreshFailed }
@@ -203,9 +208,19 @@ class SessionRevocationTest {
     private class OfflineCache : PurchaseCache {
         override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot = SNAPSHOT
 
-        override suspend fun replace(
+        override suspend fun position(owner: PurchaseOwner): PurchaseCachePosition = SNAPSHOT.position
+
+        override suspend fun viewed(
             owner: PurchaseOwner,
-            snapshot: PurchaseSnapshot,
+            month: YearMonth,
+            now: Instant,
+        ): Unit = error("Unexpected period view")
+
+        override suspend fun apply(
+            owner: PurchaseOwner,
+            response: PurchaseSyncResponse,
+            viewedMonth: YearMonth?,
+            now: Instant,
         ): Unit = error("Unexpected cache replacement")
 
         override suspend fun save(

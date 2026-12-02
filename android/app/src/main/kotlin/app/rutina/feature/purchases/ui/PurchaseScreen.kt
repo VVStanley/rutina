@@ -36,6 +36,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -49,6 +50,7 @@ import app.rutina.feature.purchases.data.PurchaseOptions
 import java.math.BigDecimal
 import java.text.NumberFormat
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
@@ -94,6 +96,15 @@ internal fun PurchaseScreen(viewModel: PurchaseViewModel) {
         if (state.cacheWriteFailed) {
             StatusText(R.string.purchase_cache_write_failed, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
         }
+        if (state.homeNotConfigured) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatusText(R.string.purchase_home_not_configured)
+                OutlinedButton(onClick = viewModel::refresh, enabled = !state.refreshing) {
+                    Text(stringResource(R.string.purchase_refresh))
+                }
+            }
+            return@Column
+        }
         when (page) {
             PurchasePage.Home -> {
                 PurchaseHome(state, viewModel)
@@ -127,12 +138,11 @@ private fun PurchaseHome(
         if (state.refreshedAt == null) {
             val message =
                 when {
-                    state.homeNotConfigured -> R.string.purchase_home_not_configured
                     state.refreshFailed -> R.string.purchase_refresh_failed
                     else -> R.string.purchase_loading
                 }
             StatusText(message)
-            if (!state.refreshing && (state.homeNotConfigured || state.refreshFailed)) {
+            if (!state.refreshing && state.refreshFailed) {
                 OutlinedButton(onClick = viewModel::refresh) {
                     Text(stringResource(R.string.purchase_refresh))
                 }
@@ -153,19 +163,36 @@ private fun PurchaseList(
     state: PurchaseState,
     viewModel: PurchaseViewModel,
 ) {
+    var choosingMonth by remember { mutableStateOf(false) }
+    val locale = LocalConfiguration.current.locales[0]
+    val purchases = state.displayedPurchases
+    val stamp = state.listStamp
+    if (choosingMonth) {
+        val latest = state.currentMonth ?: YearMonth.now()
+        PurchaseMonthDialog(state.selectedMonth ?: latest, latest, onDismiss = { choosingMonth = false }) { month ->
+            choosingMonth = false
+            viewModel.selectMonth(month)
+        }
+    }
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(onClick = { choosingMonth = true }) {
+                    Text(state.selectedMonth?.formatMonth() ?: stringResource(R.string.purchase_choose_month))
+                }
+                if (state.selectedMonth != null) {
+                    TextButton(onClick = { viewModel.selectMonth(null) }) { Text(stringResource(R.string.purchase_recent_months)) }
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val stamp = state.refreshedAt
                 if (stamp != null) {
-                    val locale = LocalConfiguration.current.locales[0]
                     val formatted =
                         DateTimeFormatter
                             .ofLocalizedDateTime(FormatStyle.SHORT)
@@ -184,32 +211,29 @@ private fun PurchaseList(
             }
             if (state.refreshFailed) {
                 StatusText(
-                    if (state.refreshedAt == null) R.string.purchase_refresh_failed else R.string.purchase_refresh_failed_cached,
+                    if (stamp == null) R.string.purchase_refresh_failed else R.string.purchase_refresh_failed_cached,
                 )
             }
             state.notice?.let { StatusText(it.resource()) }
-            if (state.homeNotConfigured) {
-                StatusText(R.string.purchase_home_not_configured)
-            } else {
+            Text(
+                stringResource(R.string.purchase_bought_list),
+                modifier = Modifier.semantics { heading() },
+                style = MaterialTheme.typography.titleMedium,
+            )
+            if (purchases.isEmpty()) {
                 Text(
-                    stringResource(R.string.purchase_bought_list),
-                    modifier = Modifier.semantics { heading() },
-                    style = MaterialTheme.typography.titleMedium,
+                    stringResource(
+                        when {
+                            state.refreshing && stamp == null -> R.string.purchase_loading
+                            stamp == null && state.selectedMonth != null -> R.string.purchase_month_not_loaded
+                            stamp == null -> R.string.purchase_list_unknown
+                            else -> R.string.purchase_list_empty
+                        },
+                    ),
                 )
-                if (state.purchases.isEmpty()) {
-                    Text(
-                        stringResource(
-                            when {
-                                state.refreshing && state.refreshedAt == null -> R.string.purchase_loading
-                                state.refreshedAt == null -> R.string.purchase_list_unknown
-                                else -> R.string.purchase_list_empty
-                            },
-                        ),
-                    )
-                }
             }
         }
-        items(state.purchases, key = Purchase::id) { purchase ->
+        items(purchases, key = Purchase::id) { purchase ->
             Row(
                 modifier = Modifier.fillMaxWidth().clickable { viewModel.openDetail(purchase.id) }.padding(vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -223,7 +247,7 @@ private fun PurchaseList(
             }
             HorizontalDivider()
         }
-        if (!state.homeNotConfigured && state.suspendedForm == null) {
+        if (state.suspendedForm == null) {
             item {
                 Button(onClick = viewModel::openForm, modifier = Modifier.fillMaxWidth()) {
                     Text(stringResource(R.string.purchase_add))
@@ -232,6 +256,48 @@ private fun PurchaseList(
         }
     }
 }
+
+@Composable
+private fun PurchaseMonthDialog(
+    initial: YearMonth,
+    latest: YearMonth,
+    onDismiss: () -> Unit,
+    onChoose: (YearMonth) -> Unit,
+) {
+    var month by remember(initial, latest) { mutableStateOf(minOf(initial, latest)) }
+    val previous = stringResource(R.string.purchase_previous_month)
+    val next = stringResource(R.string.purchase_next_month)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.purchase_choose_month)) },
+        text = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                TextButton(
+                    onClick = { month = month.minusMonths(1) },
+                    enabled = month > YearMonth.of(1, 1),
+                    modifier = Modifier.semantics { contentDescription = previous },
+                ) { Text("‹") }
+                Text(month.formatMonth())
+                TextButton(
+                    onClick = { month = month.plusMonths(1) },
+                    enabled = month < latest,
+                    modifier = Modifier.semantics { contentDescription = next },
+                ) { Text("›") }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onChoose(month) }) { Text(stringResource(R.string.purchase_show_month)) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.purchase_cancel)) } },
+    )
+}
+
+@Composable
+private fun YearMonth.formatMonth(): String = format(DateTimeFormatter.ofPattern("LLLL yyyy", LocalConfiguration.current.locales[0]))
 
 @Composable
 private fun PurchaseForm(
@@ -529,7 +595,13 @@ private fun PurchaseDetailActions(
             }
         }
 
-        !page.loading && (hasPurchase || page.message == PurchaseMessage.DETAILS_FAILED) -> {
+        !page.loading && (
+            hasPurchase || page.message in
+                setOf(
+                    PurchaseMessage.DETAILS_FAILED,
+                    PurchaseMessage.DETAILS_REFRESH_REQUIRED,
+                )
+        ) -> {
             OutlinedButton(onClick = viewModel::refreshDetails, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.purchase_refresh))
             }
@@ -547,7 +619,7 @@ private fun PurchaseConflict(
         modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        StatusText(R.string.purchase_edit_conflict)
+        StatusText(form.message?.resource() ?: R.string.purchase_edit_conflict)
         val latest = conflict.latest
         if (latest != null) {
             Text(stringResource(R.string.purchase_current), style = MaterialTheme.typography.titleMedium)
@@ -663,7 +735,9 @@ private fun PurchaseMessage.resource(): Int =
         PurchaseMessage.UNKNOWN_RESULT -> R.string.purchase_unknown
         PurchaseMessage.RESULT_UNAVAILABLE -> R.string.purchase_result_unavailable
         PurchaseMessage.DETAILS_FAILED -> R.string.purchase_details_failed
+        PurchaseMessage.DETAILS_REFRESH_REQUIRED -> R.string.purchase_details_refresh_required
         PurchaseMessage.EDIT_CONFLICT -> R.string.purchase_edit_conflict
+        PurchaseMessage.EDIT_REFRESH_REQUIRED -> R.string.purchase_edit_refresh_required
         PurchaseMessage.EDIT_REMOVED -> R.string.purchase_edit_removed
         PurchaseMessage.PURCHASE_REMOVED -> R.string.purchase_removed
         PurchaseMessage.DELETE_CHANGED -> R.string.purchase_delete_changed

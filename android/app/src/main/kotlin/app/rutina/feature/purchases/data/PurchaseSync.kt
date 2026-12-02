@@ -1,0 +1,93 @@
+package app.rutina.feature.purchases.data
+
+import java.time.Instant
+import java.time.YearMonth
+import java.util.UUID
+
+internal data class PurchaseSyncCursor(
+    val homeId: Long,
+    val month: YearMonth,
+    val generation: UUID,
+    val revision: Long,
+)
+
+internal data class PurchaseSyncRequest(
+    val cursors: List<PurchaseSyncCursor>,
+    val retainedMonths: List<YearMonth>,
+    val requestedMonth: YearMonth?,
+) {
+    fun accepts(
+        response: PurchaseSyncResponse,
+        homeId: Long,
+    ): Boolean {
+        if (response.homeId != homeId) return false
+        val current = response.currentMonth
+        val expected =
+            recentPurchaseMonths(current) + retainedMonths.filter { it <= current } +
+                listOfNotNull(requestedMonth?.takeIf { it <= current })
+        val known = cursors.associateBy(PurchaseSyncCursor::month)
+        return response.months.map(PurchaseSyncMonth::month).toSet() == expected &&
+            response.months.size == expected.size &&
+            response.months.all { result ->
+                val cursor = known[result.month]
+                result.full || (cursor?.generation == response.generation && cursor.revision <= response.revision)
+            }
+    }
+}
+
+internal data class PurchaseSyncMonth(
+    val month: YearMonth,
+    val full: Boolean,
+    val purchases: List<Purchase>,
+    val removedIds: List<Long>,
+)
+
+internal data class PurchaseSyncResponse(
+    val homeId: Long,
+    val currentMonth: YearMonth,
+    val generation: UUID,
+    val revision: Long,
+    val refreshedAt: Instant,
+    val months: List<PurchaseSyncMonth>,
+)
+
+internal data class PurchasePeriod(
+    val month: YearMonth,
+    val refreshedAt: Instant,
+    val lastViewedAt: Instant?,
+)
+
+internal data class PurchaseCachePosition(
+    val currentMonth: YearMonth? = null,
+    val generation: UUID? = null,
+    val revision: Long? = null,
+    val periods: List<PurchasePeriod> = emptyList(),
+) {
+    fun request(
+        owner: PurchaseOwner,
+        allowDelta: Boolean,
+        requestedMonth: YearMonth?,
+        now: Instant,
+    ): PurchaseSyncRequest {
+        val recent = currentMonth?.let(::recentPurchaseMonths).orEmpty()
+        val retained =
+            periods.filter { period ->
+                period.month == requestedMonth || period.lastViewedAt?.isAfter(now.minusSeconds(ARCHIVE_LIFETIME_SECONDS)) == true
+            }
+        val covered = periods.filter { it.month in recent } + retained
+        return PurchaseSyncRequest(
+            cursors =
+                if (allowDelta && generation != null && revision != null) {
+                    covered.distinctBy(PurchasePeriod::month).map { PurchaseSyncCursor(owner.homeId, it.month, generation, revision) }
+                } else {
+                    emptyList()
+                },
+            retainedMonths = retained.map(PurchasePeriod::month),
+            requestedMonth = requestedMonth,
+        )
+    }
+}
+
+private const val ARCHIVE_LIFETIME_SECONDS = 7 * 24 * 60 * 60L
+
+internal fun recentPurchaseMonths(current: YearMonth): Set<YearMonth> = setOf(current, current.minusMonths(1), current.minusMonths(2))

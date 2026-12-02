@@ -12,7 +12,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
 
 from rutina.config import Settings
-from rutina.db.queries.purchases import get_purchase, lock_submission
+from rutina.db.queries.purchases import (
+    get_purchase,
+    lock_purchase_sync_state,
+    lock_submission,
+    mark_purchase_sync_change,
+)
 from rutina.db.session import build_engine
 from rutina.features.auth.demo_data import (
     DEMO_ADMIN,
@@ -26,7 +31,13 @@ from rutina.features.auth.service import digest_token
 from rutina.features.purchases import service as purchase_service
 from rutina.features.purchases.demo_data import DEMO_ACCOUNTING_START, seed_demo_purchases
 from rutina.features.purchases.errors import PurchaseNotFoundError, PurchaseVersionConflictError
-from rutina.features.purchases.models import Category, FamilyCard, Purchase, PurchaseSubmission
+from rutina.features.purchases.models import (
+    Category,
+    FamilyCard,
+    Purchase,
+    PurchaseSubmission,
+    PurchaseSyncState,
+)
 from rutina.features.purchases.schemas import (
     CreatePurchaseRequest,
     EditPurchaseRequest,
@@ -34,9 +45,16 @@ from rutina.features.purchases.schemas import (
     PurchaseDetailsResponse,
     PurchaseFormResponse,
     PurchaseResponse,
+    PurchaseSyncMonthResponse,
+    PurchaseSyncResponse,
 )
 from rutina.features.purchases.service import PurchaseService
-from rutina.features.purchases.types import PurchaseDetails, PurchaseStatus
+from rutina.features.purchases.types import (
+    PurchaseDetails,
+    PurchaseStatus,
+    PurchaseSyncCursor,
+    PurchaseSyncRequest,
+)
 from rutina.main import create_app
 
 pytestmark = pytest.mark.integration
@@ -87,9 +105,40 @@ class PurchaseTestApi:
         assert response.status_code == 200
         return [PurchaseResponse.model_validate(item) for item in response.json()["purchases"]]
 
+    def sync(
+        self,
+        token: str,
+        previous: PurchaseSyncResponse | None = None,
+        requested: str | None = None,
+    ) -> PurchaseSyncResponse:
+        cursors = (
+            [
+                {
+                    "home_id": previous.home_id,
+                    "month": month.month,
+                    "generation": str(previous.generation),
+                    "revision": previous.revision,
+                }
+                for month in previous.months
+            ]
+            if previous is not None
+            else []
+        )
+        response = self.client.post(
+            "/purchases/sync",
+            headers=headers(token),
+            json={"cursors": cursors, "requested_month": requested},
+        )
+        assert response.status_code == 200, response.json()
+        return PurchaseSyncResponse.model_validate(response.json())
+
 
 def headers(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
+
+
+def synced_month(response: PurchaseSyncResponse, month: str) -> PurchaseSyncMonthResponse:
+    return next(period for period in response.months if period.month == month)
 
 
 async def seed(database: Settings) -> None:
@@ -190,6 +239,174 @@ def test_purchase_household_and_date_boundaries(purchase_api: PurchaseTestApi) -
     assert api.client.get(endpoint).status_code == 401
 
 
+def test_purchase_sync_snapshots_deltas_movements_and_restore(
+    purchase_api: PurchaseTestApi, database: Settings
+) -> None:
+    api = purchase_api
+    admin, member, other = (api.login(a) for a in (DEMO_ADMIN, DEMO_MEMBER, DEMO_OTHER_ADMIN))
+    first = api.sync(member, requested="2024-12")
+    assert first.current_month == "2026-11"
+    assert {month.month for month in first.months} == {"2026-11", "2026-10", "2026-09", "2024-12"}
+    assert all(month.full and not month.removed_ids for month in first.months)
+    assert synced_month(first, "2024-12").purchases == []
+    empty = api.sync(member, first, "2024-12")
+    assert empty.revision == first.revision
+    assert all(
+        not month.full and not month.purchases and not month.removed_ids for month in empty.months
+    )
+    assert all(month.full for month in api.sync(other, first).months)
+
+    request = CreatePurchaseRequest(
+        submission_id=api.issue(admin),
+        name="Покупка для проверки обмена",
+        amount_kopecks=150,
+        purchased_on=HOME_TODAY,
+        category_id=api.form(admin).categories[0].id,
+    )
+    added = api.save(admin, request)
+    assert api.save(admin, request) == added
+    delta = api.sync(member, empty)
+    assert delta.revision == first.revision + 1
+    assert synced_month(delta, "2026-11").purchases == [added]
+    assert all(item.id != added.id for month in api.sync(other).months for item in month.purchases)
+
+    changed = request.model_copy(
+        update={"submission_id": api.issue(admin), "purchased_on": date(2026, 10, 31)}
+    )
+    response = api.client.post(
+        f"/purchases/{added.id}/edit",
+        headers=headers(admin),
+        json=changed.model_dump(mode="json") | {"expected_version": 1},
+    )
+    assert response.status_code == 200
+    details = EditPurchaseResponse.model_validate(response.json()).details
+    assert details is not None
+    moved = api.sync(member, delta)
+    assert moved.revision == delta.revision + 1
+    assert synced_month(moved, "2026-11").removed_ids == [added.id]
+    assert synced_month(moved, "2026-10").purchases == [details.purchase]
+
+    response = api.client.post(
+        f"/purchases/{added.id}/delete",
+        headers=headers(admin),
+        json={"submission_id": str(api.issue(admin)), "expected_version": details.version},
+    )
+    assert response.status_code == 200
+    removed = api.sync(member, moved)
+    assert synced_month(removed, "2026-10").removed_ids == [added.id]
+    assert removed.revision == moved.revision + 1
+
+    async def rotate_test_generation() -> None:
+        engine = build_engine(database)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "UPDATE purchase_sync_state SET generation = gen_random_uuid() "
+                        "WHERE home_id = :home"
+                    ),
+                    {"home": first.home_id},
+                )
+        finally:
+            await engine.dispose()
+
+    run(rotate_test_generation())
+    restored = api.sync(member, removed)
+    assert restored.generation != removed.generation
+    assert restored.revision == removed.revision
+    assert all(month.full for month in restored.months)
+    assert all(item.id != added.id for month in restored.months for item in month.purchases)
+    api.clock.now = datetime(2026, 12, 31, 16, tzinfo=UTC)
+    rollover = api.sync(member, restored)
+    assert rollover.current_month == "2027-01"
+    assert {month.month for month in rollover.months} == {"2027-01", "2026-12", "2026-11"}
+    assert synced_month(rollover, "2027-01").full
+
+
+def test_purchase_exchange_cannot_advance_past_an_uncommitted_change(
+    purchase_api: PurchaseTestApi, database: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = purchase_api
+    admin = api.login(DEMO_ADMIN)
+    initial = api.sync(admin)
+    first_id, second_id = api.issue(admin), api.issue(admin)
+    draft = CreatePurchaseRequest(
+        submission_id=first_id,
+        name="Одновременный обмен",
+        amount_kopecks=110,
+        purchased_on=HOME_TODAY,
+        category_id=api.form(admin).categories[0].id,
+    ).draft()
+    month = HOME_TODAY.replace(day=1)
+    initial_cursor = PurchaseSyncCursor(
+        initial.home_id, month, initial.generation, initial.revision
+    )
+
+    async def exchange_during_writes() -> None:
+        engine = build_engine(database)
+        service = PurchaseService(engine, api.clock)
+        first_marked, release, read_reached, second_reached = Event(), Event(), Event(), Event()
+
+        async def hold_first_mark(
+            session: AsyncSession,
+            state: PurchaseSyncState,
+            period: date,
+            purchase_id: int,
+            *,
+            removed: bool,
+        ) -> None:
+            await mark_purchase_sync_change(session, state, period, purchase_id, removed=removed)
+            if not first_marked.is_set():
+                first_marked.set()
+                await release.wait()
+
+        async def trace_sync_lock(
+            session: AsyncSession, home_id: int, *, write: bool = False
+        ) -> PurchaseSyncState:
+            if not write:
+                read_reached.set()
+            elif first_marked.is_set():
+                second_reached.set()
+            return await lock_purchase_sync_state(session, home_id, write=write)
+
+        monkeypatch.setattr(purchase_service, "mark_purchase_sync_change", hold_first_mark)
+        monkeypatch.setattr(purchase_service, "lock_purchase_sync_state", trace_sync_lock)
+        first = create_task(service.create(admin, first_id, draft))
+        try:
+            await wait_for(first_marked.wait(), 5)
+            read = create_task(service.sync(admin, PurchaseSyncRequest([initial_cursor], [], None)))
+            second = create_task(service.create(admin, second_id, draft))
+            try:
+                await wait_for(gather(read_reached.wait(), second_reached.wait()), 5)
+                assert not read.done() and not second.done()
+                release.set()
+                added_first, during, added_second = await wait_for(gather(first, read, second), 5)
+                assert during.revision in (initial.revision + 1, initial.revision + 2)
+                cursor = PurchaseSyncCursor(
+                    initial.home_id, month, during.generation, during.revision
+                )
+                after = await service.sync(admin, PurchaseSyncRequest([cursor], [], None))
+                assert after.revision == initial.revision + 2
+                received = [
+                    item.id
+                    for result in (during, after)
+                    for period in result.months
+                    if period.month == month
+                    for item in period.purchases
+                ]
+                assert sorted(received) == sorted((added_first.id, added_second.id))
+            finally:
+                read.cancel()
+                second.cancel()
+                await gather(read, second, return_exceptions=True)
+        finally:
+            first.cancel()
+            await gather(first, return_exceptions=True)
+            await engine.dispose()
+
+    run(exchange_during_writes())
+
+
 def test_purchase_edit_conflict_and_repeat(purchase_api: PurchaseTestApi) -> None:
     api = purchase_api
     admin, member, other = (
@@ -208,7 +425,7 @@ def test_purchase_edit_conflict_and_repeat(purchase_api: PurchaseTestApi) -> Non
     initial = api.client.get(details_path, headers=headers(member))
     assert initial.status_code == 200
     assert PurchaseDetailsResponse.model_validate(initial.json()) == PurchaseDetailsResponse(
-        purchase=saved, version=1, can_delete=False
+        purchase=saved, version=1, can_delete=False, generation=api.sync(member).generation
     )
     assert api.client.get(details_path, headers=headers(admin)).json()["can_delete"] is True
     missing = {"code": "purchase_not_found"}
@@ -342,6 +559,56 @@ def saved_purchase_for_mutation(
     return token, api.save(token, request), request
 
 
+def test_stale_generation_rejects_edit_and_delete_at_same_version(
+    purchase_api: PurchaseTestApi, database: Settings
+) -> None:
+    api = purchase_api
+    token, item, request = saved_purchase_for_mutation(api)
+    path = f"/purchases/{item.id}"
+    before = PurchaseDetailsResponse.model_validate(
+        api.client.get(path, headers=headers(token)).json()
+    )
+
+    async def restore() -> None:
+        engine = build_engine(database)
+        try:
+            async with engine.begin() as connection:
+                home = api_home
+                await connection.execute(
+                    update(PurchaseSyncState)
+                    .where(PurchaseSyncState.home_id == home)
+                    .values(generation=uuid4())
+                )
+                await connection.execute(
+                    update(Purchase)
+                    .where(Purchase.id == item.id)
+                    .values(name="Восстановленная покупка")
+                )
+        finally:
+            await engine.dispose()
+
+    api_home = api.sync(token).home_id
+    run(restore())
+    restored = PurchaseDetailsResponse.model_validate(
+        api.client.get(path, headers=headers(token)).json()
+    )
+    assert restored.version == before.version and restored.generation != before.generation
+    for action in ("edit", "delete"):
+        body = request.model_dump(mode="json") if action == "edit" else {}
+        body.update(
+            submission_id=str(api.issue(token)),
+            expected_version=before.version,
+            expected_generation=str(before.generation),
+        )
+        response = api.client.post(f"{path}/{action}", headers=headers(token), json=body)
+        assert response.status_code == 409
+        assert response.json() == {"code": "purchase_version_conflict"}
+    final = PurchaseDetailsResponse.model_validate(
+        api.client.get(path, headers=headers(token)).json()
+    )
+    assert final == restored
+
+
 @pytest.mark.parametrize("first", ["edit", "delete"])
 def test_parallel_edit_and_delete_respect_the_first_accepted_version(
     purchase_api: PurchaseTestApi, database: Settings, monkeypatch: pytest.MonkeyPatch, first: str
@@ -455,6 +722,7 @@ def test_edit_rolls_back_purchase_and_confirmation_together(
 ) -> None:
     api = purchase_api
     token, item, request = saved_purchase_for_mutation(api)
+    before = api.sync(token)
     path = f"/purchases/{item.id}"
     body = request.model_dump(mode="json") | {
         "submission_id": str(api.issue(token)),
@@ -476,6 +744,9 @@ def test_edit_rolls_back_purchase_and_confirmation_together(
     original = api.client.get(path, headers=headers(token)).json()
     assert original["version"] == 1
     assert original["purchase"]["comment"] == item.comment
+    after = api.sync(token, before)
+    assert after.revision == before.revision
+    assert all(not month.purchases and not month.removed_ids for month in after.months)
     confirmed = api.client.post(f"{path}/edit", headers=headers(token), json=body).json()
     assert confirmed["details"]["version"] == 2
     assert confirmed["details"]["purchase"]["comment"] == body["comment"]

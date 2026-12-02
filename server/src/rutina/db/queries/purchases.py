@@ -1,12 +1,20 @@
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
 from sqlalchemy import Select, and_, delete, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from rutina.features.auth.models import Home
-from rutina.features.purchases.models import Category, FamilyCard, Purchase, PurchaseSubmission
+from rutina.features.purchases.models import (
+    Category,
+    FamilyCard,
+    Purchase,
+    PurchaseSubmission,
+    PurchaseSyncChange,
+    PurchaseSyncState,
+)
 from rutina.features.purchases.types import PurchaseOption
 
 
@@ -63,6 +71,95 @@ async def list_purchases(
 ) -> Sequence[tuple[Purchase, str, str | None]]:
     query = _select_purchases(home_id).order_by(Purchase.purchased_on.desc(), Purchase.id.desc())
     return (await session.execute(query)).tuples().all()
+
+
+async def lock_purchase_sync_state(
+    session: AsyncSession, home_id: int, *, write: bool = False
+) -> PurchaseSyncState:
+    query = (
+        select(PurchaseSyncState)
+        .where(PurchaseSyncState.home_id == home_id)
+        .with_for_update(read=not write)
+    )
+    state = await session.scalar(query)
+    if state is not None:
+        return state
+    await session.execute(
+        insert(PurchaseSyncState).values(home_id=home_id).on_conflict_do_nothing()
+    )
+    return (await session.scalars(query)).one()
+
+
+async def purchase_month_snapshot(
+    session: AsyncSession, home_id: int, month: date, next_month: date
+) -> Sequence[tuple[Purchase, str, str | None]]:
+    query = (
+        _select_purchases(home_id)
+        .where(Purchase.purchased_on >= month, Purchase.purchased_on < next_month)
+        .order_by(Purchase.purchased_on.desc(), Purchase.id.desc())
+    )
+    return (await session.execute(query)).tuples().all()
+
+
+async def changed_month_purchases(
+    session: AsyncSession, home_id: int, month: date, after_revision: int
+) -> Sequence[tuple[Purchase, str, str | None]]:
+    query = (
+        _select_purchases(home_id)
+        .join(
+            PurchaseSyncChange,
+            and_(
+                PurchaseSyncChange.home_id == Purchase.home_id,
+                PurchaseSyncChange.purchase_id == Purchase.id,
+            ),
+        )
+        .where(
+            PurchaseSyncChange.month == month,
+            PurchaseSyncChange.revision > after_revision,
+            PurchaseSyncChange.removed.is_(False),
+        )
+        .order_by(Purchase.purchased_on.desc(), Purchase.id.desc())
+    )
+    return (await session.execute(query)).tuples().all()
+
+
+async def removed_month_purchase_ids(
+    session: AsyncSession, home_id: int, month: date, after_revision: int
+) -> list[int]:
+    query = (
+        select(PurchaseSyncChange.purchase_id)
+        .where(
+            PurchaseSyncChange.home_id == home_id,
+            PurchaseSyncChange.month == month,
+            PurchaseSyncChange.revision > after_revision,
+            PurchaseSyncChange.removed.is_(True),
+        )
+        .order_by(PurchaseSyncChange.purchase_id)
+    )
+    return list(await session.scalars(query))
+
+
+async def mark_purchase_sync_change(
+    session: AsyncSession,
+    state: PurchaseSyncState,
+    month: date,
+    purchase_id: int,
+    *,
+    removed: bool,
+) -> None:
+    statement = insert(PurchaseSyncChange).values(
+        home_id=state.home_id,
+        month=month,
+        purchase_id=purchase_id,
+        revision=state.revision,
+        removed=removed,
+    )
+    await session.execute(
+        statement.on_conflict_do_update(
+            constraint="pk_purchase_sync_changes",
+            set_={"revision": statement.excluded.revision, "removed": statement.excluded.removed},
+        )
+    )
 
 
 async def get_purchase(

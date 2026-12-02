@@ -23,6 +23,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        schedulePurchaseSync(this)
         enableEdgeToEdge()
         setContent {
             val authState by authViewModel.state.collectAsStateWithLifecycle()
@@ -35,6 +36,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        rutina.purchaseScreenVisible = true
+    }
+
+    override fun onStop() {
+        rutina.purchaseScreenVisible = false
+        super.onStop()
     }
 
     override fun onRestart() {

@@ -11,7 +11,9 @@ import java.io.DataInputStream
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
+import java.time.Instant
 import java.time.LocalDate
+import java.time.YearMonth
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -19,13 +21,34 @@ import java.util.concurrent.TimeUnit
 
 class PurchaseApiTest {
     @Test
-    fun readsPurchaseListFormAndServerSubmissionId() =
+    fun readsPurchaseExchangeFormAndServerSubmissionId() =
         runBlocking {
             PurchaseServer().use { server ->
                 val client = server.client()
-                server.reply(200, """{"purchases":[$PURCHASE_JSON]}""")
-                assertEquals(PurchaseResult.Success(listOf(PURCHASE)), client.list())
-                assertEquals("GET /purchases", server.request().operation)
+                val month = YearMonth.from(DATE)
+                val generation = UUID(0, 1)
+                val stamp = Instant.parse("2026-11-30T00:00:00Z")
+                server.reply(
+                    200,
+                    """{"home_id":5,"generation":"$generation","revision":9,"refreshed_at":"$stamp",
+                    "current_month":"$month","months":[{"month":"$month","full":false,"purchases":[$PURCHASE_JSON],"removed_ids":[2]}]}""",
+                )
+                val exchange = PurchaseSyncRequest(listOf(PurchaseSyncCursor(5, month, generation, 8)), emptyList(), null)
+                val result =
+                    PurchaseSyncResponse(
+                        5,
+                        month,
+                        generation,
+                        9,
+                        stamp,
+                        listOf(PurchaseSyncMonth(month, false, listOf(PURCHASE), listOf(2))),
+                    )
+                assertEquals(PurchaseResult.Success(result), client.sync(exchange))
+                val request = server.request()
+                assertEquals("POST /purchases/sync", request.operation)
+                val cursor = JSONObject(request.body).getJSONArray("cursors").getJSONObject(0)
+                assertEquals(month.toString(), cursor.getString("month"))
+                assertEquals(8, cursor.getInt("revision"))
 
                 server.reply(
                     200,
@@ -105,33 +128,43 @@ class PurchaseApiTest {
         runBlocking {
             PurchaseServer().use { server ->
                 val client = server.client()
-                val details = PurchaseDetails(PURCHASE, 2, true)
-                val detailsBody = """{"purchase":$PURCHASE_JSON,"version":2,"can_delete":true}"""
+                val details = PurchaseDetails(PURCHASE, 2, true, UUID(0, 1))
+                val detailsBody =
+                    """
+                    {"purchase":$PURCHASE_JSON,"version":2,"can_delete":true,"generation":"${details.generation}"}
+                    """.trimIndent()
 
                 server.reply(200, detailsBody)
                 assertEquals(PurchaseResult.Success(details), client.details(PURCHASE.id))
                 assertEquals("GET /purchases/${PURCHASE.id}", server.request().operation)
 
                 server.dropResponse()
-                assertEquals(PurchaseResult.Unknown, client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT))
+                assertEquals(PurchaseResult.Unknown, client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT, details.generation))
                 val original = server.request()
                 assertEquals("POST /purchases/${PURCHASE.id}/edit", original.operation)
                 val body = JSONObject(original.body)
                 assertEquals(1L, body.getLong("expected_version"))
+                assertEquals(details.generation.toString(), body.getString("expected_generation"))
                 assertEquals(SUBMISSION_ID.toString(), body.getString("submission_id"))
 
                 server.reply(200, """{"details":$detailsBody}""")
-                assertEquals(PurchaseResult.Success(EditedPurchase(details)), client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT))
+                assertEquals(
+                    PurchaseResult.Success(EditedPurchase(details)),
+                    client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT, details.generation),
+                )
                 assertEquals(original, server.request())
 
                 server.reply(200, """{"details":null}""")
-                assertEquals(PurchaseResult.Success(EditedPurchase(null)), client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT))
+                assertEquals(
+                    PurchaseResult.Success(EditedPurchase(null)),
+                    client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT, details.generation),
+                )
                 assertEquals(original, server.request())
 
                 server.reply(409, """{"code":"purchase_version_conflict"}""")
                 assertEquals(
                     PurchaseResult.Rejected(ErrorCode.PURCHASE_VERSION_CONFLICT),
-                    client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT),
+                    client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT, details.generation),
                 )
             }
         }
@@ -252,15 +285,15 @@ class PurchaseApiTest {
                 val rejections = mutableListOf<Pair<String, ErrorCode>>()
                 val client = server.client { token, code -> rejections.add(token to code) }
                 server.reply(401, """{"code":"unknown_code"}""")
-                assertEquals(PurchaseResult.Unknown, client.list())
+                assertEquals(PurchaseResult.Unknown, client.form())
                 server.reply(403, """{"code":"auth_invalid_session"}""")
-                assertEquals(PurchaseResult.Unknown, client.list())
+                assertEquals(PurchaseResult.Unknown, client.form())
                 assertEquals(emptyList<Pair<String, ErrorCode>>(), rejections)
 
                 server.reply(401, """{"code":"auth_invalid_session"}""")
-                assertEquals(PurchaseResult.Rejected(ErrorCode.AUTH_INVALID_SESSION), client.list())
+                assertEquals(PurchaseResult.Rejected(ErrorCode.AUTH_INVALID_SESSION), client.form())
                 server.reply(403, """{"code":"auth_inactive_account"}""")
-                assertEquals(PurchaseResult.Rejected(ErrorCode.AUTH_INACTIVE_ACCOUNT), client.list())
+                assertEquals(PurchaseResult.Rejected(ErrorCode.AUTH_INACTIVE_ACCOUNT), client.form())
                 assertEquals(listOf(TOKEN to ErrorCode.AUTH_INVALID_SESSION, TOKEN to ErrorCode.AUTH_INACTIVE_ACCOUNT), rejections)
             }
         }

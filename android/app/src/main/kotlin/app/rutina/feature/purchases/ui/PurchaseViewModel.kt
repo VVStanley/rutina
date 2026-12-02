@@ -15,7 +15,9 @@ import app.rutina.feature.purchases.data.PurchaseOperationResult
 import app.rutina.feature.purchases.data.PurchaseOptions
 import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.PurchaseResult
+import app.rutina.feature.purchases.data.PurchaseSnapshot
 import app.rutina.feature.purchases.data.orderedPurchases
+import app.rutina.feature.purchases.data.recentPurchaseMonths
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -28,6 +30,7 @@ import kotlinx.coroutines.launch
 import java.math.BigDecimal
 import java.time.Instant
 import java.time.LocalDate
+import java.time.YearMonth
 import java.util.UUID
 
 internal data class Draft(
@@ -79,7 +82,9 @@ internal enum class PurchaseMessage {
     UNKNOWN_RESULT,
     RESULT_UNAVAILABLE,
     DETAILS_FAILED,
+    DETAILS_REFRESH_REQUIRED,
     EDIT_CONFLICT,
+    EDIT_REFRESH_REQUIRED,
     EDIT_REMOVED,
     PURCHASE_REMOVED,
     DELETE_CHANGED,
@@ -130,7 +135,38 @@ internal data class PurchaseState(
     val homeNotConfigured: Boolean = false,
     val cacheWriteFailed: Boolean = false,
     val notice: PurchaseMessage? = null,
-)
+    val selectedMonth: YearMonth? = null,
+    val currentMonth: YearMonth? = null,
+    val periodStamps: Map<YearMonth, Instant> = emptyMap(),
+    val syncGeneration: UUID? = null,
+) {
+    val listStamp: Instant? get() = selectedMonth?.let(periodStamps::get) ?: refreshedAt.takeIf { selectedMonth == null }
+
+    val displayedPurchases: List<Purchase> get() {
+        val selected = selectedMonth
+        val recent = currentMonth?.let(::recentPurchaseMonths)
+        return when {
+            selected != null && listStamp == null -> {
+                emptyList()
+            }
+
+            selected != null -> {
+                purchases.filter { YearMonth.from(it.purchasedOn) == selected }
+            }
+
+            currentMonth != null -> {
+                purchases.filter {
+                    YearMonth.from(it.purchasedOn) in recent.orEmpty() ||
+                        YearMonth.from(it.purchasedOn) > currentMonth
+                }
+            }
+
+            else -> {
+                purchases
+            }
+        }
+    }
+}
 
 internal class PurchaseViewModel(
     private val repository: PurchaseRepository,
@@ -147,59 +183,107 @@ internal class PurchaseViewModel(
 
     init {
         viewModelScope.launch { sessionAccess.collect { synchronizeSession() } }
+        viewModelScope.launch { repository.homeAccess.collect { if (it.blocked && hasAccess()) blockHome() } }
     }
 
     fun refresh() {
         synchronizeSession()
-        if (!hasAccess() || mutableState.value.refreshing) return
+        val current = mutableState.value
+        if (!hasAccess() || current.refreshing) return
+        val requestedMonth = current.selectedMonth.takeIf { current.page == PurchasePage.List }
         mutableState.update { it.copy(refreshing = true, refreshFailed = false) }
         listJob =
             viewModelScope.launch {
                 repository.refresh(
                     loadCached = mutableState.value.refreshedAt == null,
                     onCached = { snapshot ->
-                        if (hasAccess()) {
+                        if (hasAccess() && !repository.homeAccess.value.blocked) {
+                            val wasBlocked = mutableState.value.homeNotConfigured
                             mutableState.update {
-                                it.copy(purchases = orderedPurchases(it.purchases + snapshot.purchases), refreshedAt = snapshot.refreshedAt)
+                                it
+                                    .withSnapshot(snapshot, orderedPurchases(it.purchases + snapshot.purchases))
+                                    .copy(homeNotConfigured = false)
                             }
+                            if (wasBlocked) resumeAfterHomeRefresh()
                         }
                     },
+                    requestedMonth = requestedMonth,
                 ) { (result) ->
                     ensureActiveSession()
                     when (result) {
                         is PurchaseResult.Success -> {
                             val snapshot = result.value
+                            val previous = mutableState.value
+                            val generationChanged =
+                                previous.syncGeneration != null && previous.syncGeneration != snapshot.position.generation
+                            if (generationChanged) blockHome()
                             mutableState.update {
-                                it.copy(
+                                it.withSnapshot(snapshot).copy(
                                     page = it.page.afterListRefresh(snapshot.purchases),
-                                    purchases = snapshot.purchases,
-                                    refreshedAt = snapshot.refreshedAt,
                                     refreshing = false,
                                     homeNotConfigured = false,
                                     cacheWriteFailed = false,
                                 )
                             }
+                            if (previous.homeNotConfigured || generationChanged) resumeAfterHomeRefresh()
+                        }
+
+                        PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED) -> {
+                            blockHome()
+                            mutableState.update { it.copy(refreshing = false) }
                         }
 
                         else -> {
-                            val notConfigured = result == PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
-                            mutableState.update {
-                                it.copy(
-                                    purchases = if (notConfigured) emptyList() else it.purchases,
-                                    refreshedAt = if (notConfigured) null else it.refreshedAt,
-                                    refreshing = false,
-                                    refreshFailed = !notConfigured,
-                                    homeNotConfigured = notConfigured,
-                                )
-                            }
+                            mutableState.update { it.copy(refreshing = false, refreshFailed = true) }
                         }
                     }
                 }
+                val latest = mutableState.value
+                if (latest.page == PurchasePage.List && requestedMonth != latest.selectedMonth && !latest.homeNotConfigured) refresh()
             }
     }
 
+    fun selectMonth(month: YearMonth?) {
+        if (month == mutableState.value.selectedMonth) return
+        mutableState.update { it.copy(selectedMonth = month) }
+        refresh()
+    }
+
+    private fun blockHome() {
+        optionsJob?.cancel()
+        detailsJob?.cancel()
+        saveJob?.cancel()
+        mutableState.update { state ->
+            state.copy(
+                page =
+                    when (val page = state.page) {
+                        is PurchasePage.Form -> page.withoutHomeData()
+                        is PurchasePage.Detail -> PurchasePage.Detail(page.id)
+                        else -> page
+                    },
+                suspendedForm = state.suspendedForm?.withoutHomeData(),
+                purchases = emptyList(),
+                refreshedAt = null,
+                periodStamps = emptyMap(),
+                currentMonth = null,
+                homeNotConfigured = true,
+                cacheWriteFailed = false,
+                notice = null,
+            )
+        }
+    }
+
+    private fun resumeAfterHomeRefresh() {
+        updateForm { it.requiringCurrentPurchase() }
+        mutableState.update { it.copy(suspendedForm = it.suspendedForm?.requiringCurrentPurchase()) }
+        refreshOptions()
+        refreshDetails()
+    }
+
     fun backFromList() {
-        mutableState.update { it.copy(page = it.suspendedForm ?: PurchasePage.Home, suspendedForm = null) }
+        val resumed = mutableState.value.suspendedForm
+        mutableState.update { it.copy(page = it.suspendedForm ?: PurchasePage.Home, suspendedForm = null, selectedMonth = null) }
+        if (resumed != null && resumed.message == null && resumed.options == null) refreshOptions()
     }
 
     fun openList() {
@@ -215,7 +299,7 @@ internal class PurchaseViewModel(
     }
 
     fun openDetail(id: Long) {
-        if (!hasAccess()) return
+        if (!hasAccess() || mutableState.value.homeNotConfigured) return
         mutableState.update { it.copy(page = PurchasePage.Detail(id), notice = null) }
         refreshDetails()
     }
@@ -236,7 +320,7 @@ internal class PurchaseViewModel(
     fun refreshDetails() = loadDetails()
 
     private fun loadDetails(afterRefresh: PurchaseMessage? = null) {
-        if (!hasAccess()) return
+        if (!hasAccess() || mutableState.value.homeNotConfigured) return
         val detail = detail() ?: return
         if (detail.loading || detail.deletion != null) return
         updateDetail { it.copy(loading = true, details = null, message = null) }
@@ -318,7 +402,7 @@ internal class PurchaseViewModel(
         details: PurchaseDetails,
         submissionId: UUID,
         checking: Boolean,
-    ) = repository.delete(details.purchase.id, details.version, submissionId) { (result, cacheWriteFailed) ->
+    ) = repository.delete(details.purchase.id, details.version, submissionId, details.generation) { (result, cacheWriteFailed) ->
         ensureActiveSession()
         recordCacheWriteFailure(cacheWriteFailed)
         when (result) {
@@ -365,7 +449,7 @@ internal class PurchaseViewModel(
     fun openForm() {
         val state = mutableState.value
         val page = state.page
-        if (page is PurchasePage.Form || state.suspendedForm != null) return
+        if (state.homeNotConfigured || page is PurchasePage.Form || state.suspendedForm != null) return
         mutableState.update { it.copy(page = PurchasePage.Form(returnsHome = page == PurchasePage.Home)) }
         refreshOptions()
     }
@@ -376,7 +460,7 @@ internal class PurchaseViewModel(
         optionsJob?.cancel()
         detailsJob?.cancel()
         val baseline = form.baseline
-        if (baseline != null && form.message != PurchaseMessage.EDIT_REMOVED) {
+        if (baseline != null && form.message != PurchaseMessage.EDIT_REMOVED && !mutableState.value.homeNotConfigured) {
             openDetail(baseline.purchase.id)
             return
         }
@@ -500,7 +584,7 @@ internal class PurchaseViewModel(
     }
 
     private fun loadOptions(openDatePicker: Boolean) {
-        if (!hasAccess()) return
+        if (!hasAccess() || mutableState.value.homeNotConfigured) return
         val current = form() ?: return
         if (current.loadingOptions || !current.editable || current.datePickerOpen) return
         updateForm { it.copy(loadingOptions = true) }
@@ -556,7 +640,7 @@ internal class PurchaseViewModel(
     }
 
     fun save() {
-        if (!hasAccess()) return
+        if (!hasAccess() || mutableState.value.homeNotConfigured) return
         val current = form() ?: return
         val options = current.options ?: return
         if (!current.editable || current.loadingOptions || current.datePickerOpen || current.recipientNeedsChoice) {
@@ -628,7 +712,7 @@ internal class PurchaseViewModel(
         if (baseline == null) {
             repository.create(pending.id, pending.purchase, onResult)
         } else {
-            repository.edit(baseline.purchase.id, baseline.version, pending.id, pending.purchase, onResult)
+            repository.edit(baseline.purchase.id, baseline.version, pending.id, pending.purchase, baseline.generation, onResult)
         }
     }
 
@@ -701,13 +785,18 @@ internal class PurchaseViewModel(
         confirmed: ConfirmedPurchase,
         notice: PurchaseMessage? = null,
     ) {
+        val month = confirmed.purchase?.let { YearMonth.from(it.purchasedOn) }
+        val current = mutableState.value.currentMonth
+        val needsRefresh = month != null && current != null && month > current
         mutableState.update {
             it.copy(
                 page = PurchasePage.List,
+                selectedMonth = if (needsRefresh) null else it.selectedMonth,
                 purchases = it.purchases.withPurchase(confirmed.purchaseId, confirmed.purchase),
                 notice = notice,
             )
         }
+        if (needsRefresh) refresh()
     }
 
     private fun recordCacheWriteFailure(failed: Boolean) {
@@ -778,6 +867,38 @@ internal class PurchaseViewModel(
     }
 }
 
+private fun PurchaseState.withSnapshot(
+    snapshot: PurchaseSnapshot,
+    rows: List<Purchase> = snapshot.purchases,
+): PurchaseState =
+    copy(
+        purchases = rows,
+        refreshedAt = snapshot.refreshedAt,
+        currentMonth = snapshot.position.currentMonth,
+        periodStamps = snapshot.position.periods.associate { it.month to it.refreshedAt },
+        syncGeneration = snapshot.position.generation,
+    )
+
+private fun PurchasePage.Form.requiringCurrentPurchase(): PurchasePage.Form =
+    if (uncertain) {
+        copy(message = PurchaseMessage.RESULT_UNAVAILABLE)
+    } else {
+        copy(message = PurchaseMessage.EDIT_REFRESH_REQUIRED.takeIf { baseline != null }, conflict = baseline?.let { EditConflict() })
+    }
+
+private fun PurchasePage.Form.withoutHomeData(): PurchasePage.Form =
+    copy(
+        options = null,
+        loadingOptions = false,
+        datePickerOpen = false,
+        submitting = false,
+        pending = null,
+        conflict = null,
+        earlierDraft = earlierDraft?.copy(options = null),
+        lastRejectedDraft = lastRejectedDraft?.copy(options = null),
+        message = if (uncertain || submitting) PurchaseMessage.RESULT_UNAVAILABLE else PurchaseMessage.HOME_NOT_CONFIGURED,
+    )
+
 private fun PurchasePage.afterListRefresh(purchases: List<Purchase>): PurchasePage {
     if (this !is PurchasePage.Detail || details == null || deletion == Deletion.Submitting || deletion is Deletion.Unknown) {
         return this
@@ -789,7 +910,7 @@ private fun PurchasePage.afterListRefresh(purchases: List<Purchase>): PurchasePa
         deletion = null,
         message =
             when {
-                current == null -> PurchaseMessage.PURCHASE_REMOVED
+                current == null -> PurchaseMessage.DETAILS_REFRESH_REQUIRED
                 deletion == Deletion.Confirm -> PurchaseMessage.DELETE_CHANGED
                 else -> null
             },

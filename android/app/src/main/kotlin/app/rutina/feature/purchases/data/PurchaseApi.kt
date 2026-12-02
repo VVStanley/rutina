@@ -10,7 +10,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.time.Instant
 import java.time.LocalDate
+import java.time.YearMonth
 import java.time.format.DateTimeParseException
 import java.util.UUID
 
@@ -33,6 +35,7 @@ internal data class PurchaseDetails(
     val purchase: Purchase,
     val version: Long,
     val canDelete: Boolean,
+    val generation: UUID? = null,
 )
 
 internal data class EditedPurchase(
@@ -70,7 +73,7 @@ internal sealed interface PurchaseResult<out T> {
 }
 
 internal interface PurchaseRemote {
-    suspend fun list(): PurchaseResult<List<Purchase>>
+    suspend fun sync(sync: PurchaseSyncRequest): PurchaseResult<PurchaseSyncResponse>
 
     suspend fun form(): PurchaseResult<PurchaseOptions>
 
@@ -88,12 +91,14 @@ internal interface PurchaseRemote {
         expectedVersion: Long,
         id: UUID,
         purchase: NewPurchase,
+        expectedGeneration: UUID? = null,
     ): PurchaseResult<EditedPurchase>
 
     suspend fun delete(
         purchaseId: Long,
         expectedVersion: Long,
         id: UUID,
+        expectedGeneration: UUID? = null,
     ): PurchaseResult<Unit>
 }
 
@@ -103,19 +108,15 @@ internal class PurchaseApi(
     private val recheckSession: suspend (String) -> Unit,
     private val onRejected: (String, ErrorCode) -> Unit,
 ) : PurchaseRemote {
-    override suspend fun list(): PurchaseResult<List<Purchase>> =
-        request("/purchases") { it.optJSONArray("purchases")?.readObjects(::parsePurchase) }
+    override suspend fun sync(sync: PurchaseSyncRequest): PurchaseResult<PurchaseSyncResponse> =
+        request("/purchases/sync", sync.body(), parse = ::parseSync)
 
     override suspend fun form(): PurchaseResult<PurchaseOptions> = request("/purchases/form", parse = ::parseOptions)
 
     override suspend fun issueSubmission(): PurchaseResult<UUID> =
         request("/purchases/submissions", JSONObject(), expectedStatus = HttpURLConnection.HTTP_CREATED) {
             val value = it.opt("submission_id") as? String ?: return@request null
-            try {
-                UUID.fromString(value).takeIf { id -> id.toString() == value }
-            } catch (_: IllegalArgumentException) {
-                null
-            }
+            parseUuid(value)
         }
 
     override suspend fun create(
@@ -136,8 +137,12 @@ internal class PurchaseApi(
         expectedVersion: Long,
         id: UUID,
         purchase: NewPurchase,
+        expectedGeneration: UUID?,
     ): PurchaseResult<EditedPurchase> =
-        request("/purchases/$purchaseId/edit", purchase.body(id).put("expected_version", expectedVersion)) { response ->
+        request(
+            "/purchases/$purchaseId/edit",
+            purchase.body(id).put("expected_version", expectedVersion).put("expected_generation", expectedGeneration?.toString()),
+        ) { response ->
             when (val details = response.opt("details")) {
                 JSONObject.NULL -> EditedPurchase(null)
                 is JSONObject -> parseDetails(details, purchaseId)?.let(::EditedPurchase)
@@ -149,10 +154,16 @@ internal class PurchaseApi(
         purchaseId: Long,
         expectedVersion: Long,
         id: UUID,
+        expectedGeneration: UUID?,
     ): PurchaseResult<Unit> =
         request(
             "/purchases/$purchaseId/delete",
-            JSONObject().put("submission_id", id.toString()).put("expected_version", expectedVersion),
+            JSONObject()
+                .put(
+                    "submission_id",
+                    id.toString(),
+                ).put("expected_version", expectedVersion)
+                .put("expected_generation", expectedGeneration?.toString()),
         ) { if (it.opt("deleted") == true) Unit else null }
 
     private suspend fun <T> request(
@@ -211,6 +222,72 @@ internal class PurchaseApi(
     }
 }
 
+private fun PurchaseSyncRequest.body(): JSONObject {
+    val encodedCursors =
+        cursors.map { cursor ->
+            JSONObject()
+                .put("home_id", cursor.homeId)
+                .put("month", cursor.month.toString())
+                .put("generation", cursor.generation.toString())
+                .put("revision", cursor.revision)
+        }
+    return JSONObject()
+        .put("cursors", JSONArray(encodedCursors))
+        .put("retained_months", JSONArray(retainedMonths.map(YearMonth::toString)))
+        .put("requested_month", requestedMonth?.toString() ?: JSONObject.NULL)
+}
+
+private fun parseSync(body: JSONObject): PurchaseSyncResponse? {
+    val homeId = body.readId("home_id") ?: return null
+    val currentMonth = body.readMonth("current_month") ?: return null
+    val generation = (body.opt("generation") as? String)?.let(::parseUuid) ?: return null
+    val revision = body.readInteger("revision")?.takeIf { it >= 0 } ?: return null
+    val stamp = body.opt("refreshed_at") as? String ?: return null
+    val refreshedAt =
+        try {
+            Instant.parse(stamp)
+        } catch (_: DateTimeParseException) {
+            return null
+        }
+    val months = body.optJSONArray("months")?.readObjects(::parseSyncMonth) ?: return null
+    return PurchaseSyncResponse(homeId, currentMonth, generation, revision, refreshedAt, months)
+}
+
+private fun parseSyncMonth(body: JSONObject): PurchaseSyncMonth? {
+    val month = body.readMonth("month") ?: return null
+    val full = body.opt("full") as? Boolean ?: return null
+    val purchases = body.optJSONArray("purchases")?.readObjects(::parsePurchase) ?: return null
+    val removed = body.optJSONArray("removed_ids") ?: return null
+    val removedIds =
+        List(removed.length()) { index ->
+            when (val id = removed.opt(index)) {
+                is Int -> id.toLong()
+                is Long -> id
+                else -> return null
+            }.takeIf { it > 0 } ?: return null
+        }
+    val purchaseIds = purchases.map(Purchase::id).toSet()
+    if (purchases.any { YearMonth.from(it.purchasedOn) != month } || purchaseIds.size != purchases.size) return null
+    if ((full && removedIds.isNotEmpty()) || removedIds.any { it in purchaseIds }) return null
+    return PurchaseSyncMonth(month, full, purchases, removedIds)
+}
+
+private fun JSONObject.readMonth(field: String): YearMonth? {
+    val value = opt(field) as? String ?: return null
+    return try {
+        YearMonth.parse(value).takeIf { it.year in 1..9999 && it.toString() == value }
+    } catch (_: DateTimeParseException) {
+        null
+    }
+}
+
+private fun parseUuid(value: String): UUID? =
+    try {
+        UUID.fromString(value).takeIf { id -> id.toString() == value }
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+
 private fun NewPurchase.body(id: UUID): JSONObject =
     JSONObject()
         .put("submission_id", id.toString())
@@ -265,7 +342,8 @@ private fun parseDetails(
     if (purchase.id != purchaseId) return null
     val version = body.readId("version") ?: return null
     val canDelete = body.opt("can_delete") as? Boolean ?: return null
-    return PurchaseDetails(purchase, version, canDelete)
+    val generation = (body.opt("generation") as? String)?.let(::parseUuid) ?: return null
+    return PurchaseDetails(purchase, version, canDelete, generation)
 }
 
 private fun parsePurchase(body: JSONObject): Purchase? {

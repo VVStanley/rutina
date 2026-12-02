@@ -38,6 +38,14 @@
     <string name="purchase_bought">Куплена</string>
     <string name="purchase_list_empty">Купленных покупок пока нет.</string>
     <string name="purchase_list_unknown">Подключитесь к серверу и обновите список.</string>
+    <string name="purchase_choose_month">Выбрать месяц</string>
+    <string name="purchase_recent_months">Последние три месяца</string>
+    <string name="purchase_previous_month">Предыдущий месяц</string>
+    <string name="purchase_next_month">Следующий месяц</string>
+    <string name="purchase_show_month">Показать месяц</string>
+    <string name="purchase_month_not_loaded">Этот месяц ещё не загружен. Подключитесь к серверу, чтобы открыть его.</string>
+    <string name="purchase_details_refresh_required">Обновите карточку, чтобы проверить, доступна ли покупка.</string>
+    <string name="purchase_edit_refresh_required">Откройте актуальную покупку, чтобы продолжить редактирование.</string>
     <string name="purchase_loading">Обращение к серверу…</string>
     <string name="purchase_name">Название</string>
     <string name="purchase_amount">Сумма, ₽</string>

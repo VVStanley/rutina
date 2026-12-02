@@ -1,5 +1,6 @@
 package app.rutina.feature.purchases.data
 
+import android.content.Context
 import android.database.sqlite.SQLiteException
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -15,6 +16,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.time.Instant
 import java.time.LocalDate
+import java.time.YearMonth
 import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
@@ -39,40 +41,43 @@ class RoomPurchaseCacheTest {
     @Test
     fun reopensScopedPurchasesAndDistinguishesEmptyListFromFirstLoad() =
         runBlocking(Dispatchers.IO) {
-            val snapshot = PurchaseSnapshot(listOf(ITEM), STAMP)
             val otherAccount = PurchaseOwner(2, OWNER.homeId)
             val otherHome = PurchaseOwner(OWNER.accountId, 2)
             assertEquals(PurchaseSnapshot(emptyList(), null), cache.read(OWNER))
-            cache.replace(OWNER, snapshot)
-            cache.replace(otherAccount, PurchaseSnapshot(emptyList(), STAMP))
+            cache.apply(OWNER, snapshot(listOf(ITEM)), null, STAMP)
+            cache.apply(otherAccount, snapshot(emptyList()), null, STAMP)
+            val before = cache.read(OWNER)
             cache.save(OWNER, ITEM)
             cache.save(OWNER, ITEM)
 
             database.close()
             openDatabase()
 
-            assertEquals(snapshot, cache.read(OWNER))
-            assertEquals(PurchaseSnapshot(emptyList(), STAMP), cache.read(otherAccount))
+            assertEquals(before, cache.read(OWNER))
+            val empty = cache.read(otherAccount)
+            assertEquals(STAMP, empty.refreshedAt)
+            assertTrue(empty.purchases.isEmpty())
+            assertEquals(3, empty.position.periods.size)
             assertEquals(PurchaseSnapshot(emptyList(), null), cache.read(otherHome))
         }
 
     @Test
     fun failedReplacementRollsBackThePreviousListAndTimestamp() =
         runBlocking(Dispatchers.IO) {
-            val snapshot = PurchaseSnapshot(listOf(ITEM), STAMP)
-            cache.replace(OWNER, snapshot)
+            cache.apply(OWNER, snapshot(listOf(ITEM)), null, STAMP)
+            val before = cache.read(OWNER)
             database.openHelper.writableDatabase.execSQL(
                 """
-                CREATE TRIGGER reject_test_update BEFORE INSERT ON purchase_cache_updates
+                CREATE TRIGGER reject_test_update BEFORE INSERT ON purchase_sync_position
                 BEGIN SELECT RAISE(ABORT, 'test failure'); END
                 """.trimIndent(),
             )
             try {
-                cache.replace(OWNER, PurchaseSnapshot(emptyList(), STAMP.plusSeconds(1)))
+                cache.apply(OWNER, snapshot(emptyList(), STAMP.plusSeconds(1)), null, STAMP)
                 fail("Expected the test trigger to abort replacement")
             } catch (error: PurchaseCacheException) {
                 assertTrue(error.cause is SQLiteException)
-                assertEquals(snapshot, cache.read(OWNER))
+                assertEquals(before, cache.read(OWNER))
             }
         }
 
@@ -80,23 +85,99 @@ class RoomPurchaseCacheTest {
     fun confirmedEditAndRemovalAreScopedAndPreserveTheRefreshTimestamp() =
         runBlocking(Dispatchers.IO) {
             val otherAccount = PurchaseOwner(2, OWNER.homeId)
-            val original = PurchaseSnapshot(listOf(ITEM), STAMP)
             val edited = ITEM.copy(amountKopecks = 100)
-            cache.replace(OWNER, original)
-            cache.replace(otherAccount, original)
+            cache.apply(OWNER, snapshot(listOf(ITEM)), null, STAMP)
+            cache.apply(otherAccount, snapshot(listOf(ITEM)), null, STAMP)
+            val original = cache.read(OWNER)
             cache.save(OWNER, edited)
-            assertEquals(PurchaseSnapshot(listOf(edited), STAMP), cache.read(OWNER))
+            assertEquals(original.copy(purchases = listOf(edited)), cache.read(OWNER))
 
             cache.remove(OWNER, edited.id)
             database.close()
             openDatabase()
-            assertEquals(PurchaseSnapshot(emptyList(), STAMP), cache.read(OWNER))
+            assertEquals(original.copy(purchases = emptyList()), cache.read(OWNER))
             assertEquals(original, cache.read(otherAccount))
         }
+
+    @Test
+    fun appliesMovesBeforeUpsertsAndExpiresAnOldMonthAfterAWeek() =
+        runBlocking(Dispatchers.IO) {
+            val oldMonth = CURRENT.minusMonths(3)
+            val old = ITEM.copy(id = 4, purchasedOn = oldMonth.atDay(1))
+            cache.apply(OWNER, snapshot(listOf(ITEM, old), extra = oldMonth), oldMonth, STAMP)
+            cache.viewed(OWNER, oldMonth, STAMP.plusSeconds(10))
+            val weekLater = STAMP.plusSeconds(7 * 24 * 60 * 60)
+            assertEquals(listOf(oldMonth), cache.position(OWNER).request(OWNER, true, null, weekLater).retainedMonths)
+            assertEquals(emptyList<YearMonth>(), cache.position(OWNER).request(OWNER, true, null, weekLater.plusSeconds(10)).retainedMonths)
+            val moved = ITEM.copy(purchasedOn = CURRENT.minusMonths(1).atDay(1))
+            val response =
+                snapshot(emptyList(), weekLater.plusSeconds(10)).copy(
+                    months =
+                        listOf(
+                            PurchaseSyncMonth(CURRENT.minusMonths(1), false, listOf(moved), emptyList()),
+                            PurchaseSyncMonth(CURRENT, false, emptyList(), listOf(ITEM.id)),
+                            PurchaseSyncMonth(CURRENT.minusMonths(2), false, emptyList(), emptyList()),
+                        ),
+                )
+            repeat(2) { cache.apply(OWNER, response, null, weekLater.plusSeconds(10)) }
+            val stored = cache.read(OWNER)
+            assertEquals(listOf(moved), stored.purchases)
+            assertEquals(
+                recentPurchaseMonths(CURRENT),
+                stored.position.periods
+                    .map(PurchasePeriod::month)
+                    .toSet(),
+            )
+        }
+
+    @Test
+    fun migrationPreservesDownloadedRowsAndLegacyTimestamp() =
+        runBlocking(Dispatchers.IO) {
+            database.close()
+            context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                legacy.execSQL(
+                    "CREATE TABLE cached_purchases (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, purchase_id INTEGER NOT NULL, " +
+                        "name TEXT NOT NULL, amount_kopecks INTEGER NOT NULL, purchased_on_epoch_day INTEGER NOT NULL, comment TEXT, " +
+                        "category_id INTEGER NOT NULL, category_name TEXT NOT NULL, recipient_id INTEGER, recipient_name TEXT, " +
+                        "PRIMARY KEY(account_id, home_id, purchase_id))",
+                )
+                legacy.execSQL(
+                    "CREATE TABLE purchase_cache_updates (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, " +
+                        "refreshed_at_epoch_ms INTEGER NOT NULL, PRIMARY KEY(account_id, home_id))",
+                )
+                legacy.execSQL(
+                    "INSERT INTO cached_purchases VALUES (1,1,3,?,12540,?,?,2,?,NULL,NULL)",
+                    arrayOf<Any?>(ITEM.name, ITEM.purchasedOn.toEpochDay(), ITEM.comment, ITEM.category.name),
+                )
+                legacy.execSQL("INSERT INTO purchase_cache_updates VALUES (1,1,?)", arrayOf(STAMP.toEpochMilli()))
+                legacy.version = 1
+            }
+            openDatabase()
+            assertEquals(PurchaseSnapshot(listOf(ITEM), STAMP), cache.read(OWNER))
+            cache.apply(OWNER, snapshot(listOf(ITEM)), null, STAMP)
+            assertEquals(listOf(ITEM), cache.read(OWNER).purchases)
+        }
+
+    private fun snapshot(
+        items: List<Purchase>,
+        stamp: Instant = STAMP,
+        extra: YearMonth? = null,
+    ): PurchaseSyncResponse =
+        PurchaseSyncResponse(
+            OWNER.homeId,
+            CURRENT,
+            UUID(0, 1),
+            0,
+            stamp,
+            (recentPurchaseMonths(CURRENT) + listOfNotNull(extra)).map { month ->
+                PurchaseSyncMonth(month, true, items.filter { YearMonth.from(it.purchasedOn) == month }, emptyList())
+            },
+        )
 
     private companion object {
         val OWNER = PurchaseOwner(1, 1)
         val STAMP: Instant = Instant.parse("2026-11-30T06:00:00Z")
+        val CURRENT: YearMonth = YearMonth.of(2026, 11)
         val ITEM =
             Purchase(
                 id = 3,

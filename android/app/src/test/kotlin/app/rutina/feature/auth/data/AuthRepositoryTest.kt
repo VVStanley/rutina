@@ -175,7 +175,7 @@ class AuthRepositoryTest {
             assertEquals(AuthOutcome.SIGNED_IN, online.checkSession())
             val firstSession = checkNotNull(online.purchaseSession())
             assertFalse(firstSession.offlineAllowed)
-            assertTrue(online.setOfflineAccess(firstSession, true))
+            assertTrue(online.setOfflineAccess(firstSession, true, online.purchaseHomeAccess.value))
 
             val restarted = repository(createStore(), check = { AuthApiResult.Unavailable })
             assertEquals(AuthOutcome.SIGNED_IN, restarted.checkSession())
@@ -186,9 +186,9 @@ class AuthRepositoryTest {
             assertEquals(AuthOutcome.NO_SESSION, restarted.checkSession())
             assertEquals(AuthOutcome.SIGNED_IN, repository(store, login = success(NEW_TOKEN)).signIn(EMAIL, PASSWORD))
             assertEquals(AuthOutcome.SIGNED_IN, online.checkSession())
-            assertFalse(online.setOfflineAccess(firstSession, true))
+            assertFalse(online.setOfflineAccess(firstSession, true, online.purchaseHomeAccess.value))
             assertEquals(AuthOutcome.SERVER_UNAVAILABLE, restarted.checkSession())
-            assertTrue(online.setOfflineAccess(checkNotNull(online.purchaseSession()), true))
+            assertTrue(online.setOfflineAccess(checkNotNull(online.purchaseSession()), true, online.purchaseHomeAccess.value))
             assertEquals(AuthOutcome.SIGNED_IN, restarted.checkSession())
         }
 
@@ -297,4 +297,27 @@ class AuthRepositoryTest {
         val FIRST_TOKEN = "A".repeat(TOKEN_LENGTH)
         val NEW_TOKEN = "B".repeat(TOKEN_LENGTH)
     }
+
+    @Test
+    fun unconfiguredHomeKeepsTheSessionAndRejectsARefreshStartedBeforeRestriction() =
+        runTest {
+            val store = createStore()
+            store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
+            store.confirmHome(FIRST_TOKEN, ACCOUNT_ID, HOME_ID)
+            store.setOfflineAccess(store.read(), true)
+            val repository = repository(store)
+            val access = repository.sessionAccess.value
+            val signedIn = store.read()
+            val earlier = repository.purchaseHomeAccess.value
+
+            repository.rejectSession(FIRST_TOKEN, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
+
+            assertSame(access, repository.sessionAccess.value)
+            assertEquals(signedIn.copy(offlineAllowed = false), createStore().read())
+            assertTrue(repository.purchaseHomeAccess.value.blocked)
+            assertFalse(repository.setOfflineAccess(signedIn, true, earlier))
+            assertTrue(repository.setOfflineAccess(signedIn, true, repository.purchaseHomeAccess.value))
+            assertFalse(repository.purchaseHomeAccess.value.blocked)
+            assertEquals(signedIn, createStore().read())
+        }
 }

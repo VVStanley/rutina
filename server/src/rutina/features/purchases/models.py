@@ -3,6 +3,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     Date,
     DateTime,
@@ -126,3 +127,37 @@ class PurchaseSubmission(Base):
     # An accepted edit or deletion stays verifiable after the purchase has been deleted.
     mutation_target_id: Mapped[int | None] = mapped_column(BigInteger)
     fingerprint: Mapped[bytes | None] = mapped_column(LargeBinary)
+
+
+class PurchaseSyncState(Base):
+    __tablename__ = "purchase_sync_state"
+    __table_args__ = (
+        PrimaryKeyConstraint("home_id", name="pk_purchase_sync_state"),
+        CheckConstraint("revision >= 0", name="ck_purchase_sync_state_revision"),
+    )
+
+    home_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("homes.id", name="fk_purchase_sync_state_home_id")
+    )
+    generation: Mapped[UUID] = mapped_column(Uuid, server_default=text("gen_random_uuid()"))
+    revision: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+
+
+class PurchaseSyncChange(Base):
+    __tablename__ = "purchase_sync_changes"
+    __table_args__ = (
+        PrimaryKeyConstraint("home_id", "month", "purchase_id", name="pk_purchase_sync_changes"),
+        CheckConstraint("revision > 0", name="ck_purchase_sync_changes_revision"),
+        CheckConstraint("extract(day from month) = 1", name="ck_purchase_sync_changes_month"),
+        Index("ix_purchase_sync_changes_home_month_revision", "home_id", "month", "revision"),
+    )
+
+    home_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("purchase_sync_state.home_id", name="fk_purchase_sync_changes_home_id"),
+    )
+    month: Mapped[date] = mapped_column(Date)
+    # A removal must remain available after the purchase itself has been deleted.
+    purchase_id: Mapped[int] = mapped_column(BigInteger)
+    revision: Mapped[int] = mapped_column(BigInteger)
+    removed: Mapped[bool] = mapped_column(Boolean)

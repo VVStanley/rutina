@@ -38,6 +38,14 @@
     <string name="purchase_bought">Purchased</string>
     <string name="purchase_list_empty">No purchases recorded yet.</string>
     <string name="purchase_list_unknown">Connect to the server and refresh the list.</string>
+    <string name="purchase_choose_month">Choose month</string>
+    <string name="purchase_recent_months">Recent three months</string>
+    <string name="purchase_previous_month">Previous month</string>
+    <string name="purchase_next_month">Next month</string>
+    <string name="purchase_show_month">Show month</string>
+    <string name="purchase_month_not_loaded">This month hasn’t been downloaded. Connect to the server to open it.</string>
+    <string name="purchase_details_refresh_required">Refresh to check whether the purchase is still available.</string>
+    <string name="purchase_edit_refresh_required">Open the current purchase before continuing to edit.</string>
     <string name="purchase_loading">Contacting the server…</string>
     <string name="purchase_name">Name</string>
     <string name="purchase_amount">Amount, RUB</string>

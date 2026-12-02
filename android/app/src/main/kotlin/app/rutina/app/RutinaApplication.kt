@@ -12,6 +12,8 @@ import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.RoomPurchaseCache
 
 class RutinaApplication : Application() {
+    @Volatile internal var purchaseScreenVisible = false
+
     private val api by lazy { ApiClient(BuildConfig.API_BASE_URL) }
     internal val auth by lazy { AuthRepository(AuthApiClient(api), SessionStore(this)) }
     internal val purchases by lazy {
@@ -22,6 +24,7 @@ class RutinaApplication : Application() {
             session = auth::purchaseSession,
             setOfflineAccess = auth::setOfflineAccess,
             logError = { Log.e("RutinaPurchases", it) },
+            homeAccess = auth.purchaseHomeAccess,
         )
     }
 }
