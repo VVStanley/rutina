@@ -6,6 +6,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import app.rutina.feature.home.data.CachedFamilyCard
+import app.rutina.feature.home.data.HomeCache
 import app.rutina.feature.purchases.data.CachedPurchase
 import app.rutina.feature.purchases.data.PurchaseCacheQueries
 import app.rutina.feature.purchases.data.PurchaseCacheUpdate
@@ -13,20 +15,40 @@ import app.rutina.feature.purchases.data.PurchasePeriodRow
 import app.rutina.feature.purchases.data.PurchaseSyncPositionRow
 
 @Database(
-    entities = [CachedPurchase::class, PurchaseCacheUpdate::class, PurchaseSyncPositionRow::class, PurchasePeriodRow::class],
-    version = 2,
+    entities = [
+        CachedPurchase::class, PurchaseCacheUpdate::class, PurchaseSyncPositionRow::class, PurchasePeriodRow::class,
+        CachedFamilyCard::class,
+    ],
+    version = 3,
     exportSchema = true,
 )
 internal abstract class RutinaDatabase : RoomDatabase() {
     abstract fun purchases(): PurchaseCacheQueries
 
+    abstract fun home(): HomeCache
+
     companion object {
         fun open(
             context: Context,
             name: String = "rutina-purchases.db",
-        ): RutinaDatabase = Room.databaseBuilder(context, RutinaDatabase::class.java, name).addMigrations(PURCHASE_SYNC_MIGRATION).build()
+        ): RutinaDatabase =
+            Room
+                .databaseBuilder(context, RutinaDatabase::class.java, name)
+                .addMigrations(PURCHASE_SYNC_MIGRATION, FAMILY_CACHE_MIGRATION)
+                .build()
     }
 }
+
+private val FAMILY_CACHE_MIGRATION =
+    object : Migration(2, 3) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                "CREATE TABLE cached_home_cards (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, " +
+                    "card_id INTEGER NOT NULL, name TEXT NOT NULL, kind TEXT, has_account INTEGER NOT NULL, " +
+                    "PRIMARY KEY(account_id, home_id, card_id))",
+            )
+        }
+    }
 
 private val PURCHASE_SYNC_MIGRATION =
     object : Migration(1, 2) {

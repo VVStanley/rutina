@@ -1,0 +1,300 @@
+package app.rutina.feature.home.ui
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import app.rutina.core.network.ErrorCode
+import app.rutina.feature.home.data.FamilyCard
+import app.rutina.feature.home.data.FamilyCardDraft
+import app.rutina.feature.home.data.FamilyCardKind
+import app.rutina.feature.home.data.HomeData
+import app.rutina.feature.home.data.HomeResult
+import app.rutina.feature.home.data.HomeState
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import java.util.UUID
+
+internal enum class HomeNotice {
+    UNAVAILABLE,
+    OUTCOME_UNKNOWN,
+    INVALID_BALANCE,
+    ALREADY_CONFIGURED,
+    TIME_ZONE_MISSING,
+    FAMILY_FORBIDDEN,
+    CARD_IN_USE,
+    CARD_CHANGED,
+}
+
+internal data class HomeUiState(
+    val home: HomeState? = null,
+    val cards: List<FamilyCard> = emptyList(),
+    val busy: Boolean = false,
+    val loaded: Boolean = false,
+    val connected: Boolean = false,
+    val cabinet: Boolean = false,
+    val notice: HomeNotice? = null,
+    val pendingCard: FamilyCardDraft? = null,
+    val lastAddedCard: Long? = null,
+)
+
+internal class HomeViewModel(
+    private val repository: HomeData,
+) : ViewModel() {
+    private val mutableState = MutableStateFlow(HomeUiState())
+    val state: StateFlow<HomeUiState> = mutableState.asStateFlow()
+    private var operation: Job? = null
+    private var openPurchases = false
+
+    fun closeSession() {
+        operation?.cancel()
+        openPurchases = false
+        mutableState.value = HomeUiState()
+    }
+
+    fun takePurchaseRoute(): Boolean = openPurchases.also { openPurchases = false }
+
+    fun consumeAddedCard(id: Long): Boolean {
+        val current = mutableState.value
+        if (current.lastAddedCard != id) return false
+        mutableState.value = current.copy(lastAddedCard = null)
+        return true
+    }
+
+    fun onHomeRestricted() {
+        mutableState.value = mutableState.value.copy(cards = emptyList(), connected = false)
+        refresh()
+    }
+
+    fun openCabinet() {
+        mutableState.value = mutableState.value.copy(cabinet = true)
+        refresh()
+    }
+
+    fun closeCabinet() {
+        mutableState.value = mutableState.value.copy(cabinet = false, notice = null)
+    }
+
+    fun refresh() {
+        val active = operation
+        if (active?.isActive == true) {
+            viewModelScope.launch {
+                active.join()
+                if (!active.isCancelled) refresh()
+            }
+            return
+        }
+        runOperation {
+            readHome()
+            if (!readFamily() && mutableState.value.cards.isEmpty() && mutableState.value.notice != HomeNotice.FAMILY_FORBIDDEN) {
+                val cached = repository.cachedFamily()
+                mutableState.value = mutableState.value.copy(cards = cached)
+            }
+        }
+    }
+
+    fun setup(input: String) {
+        val amount = parseOpeningBalance(input)
+        if (amount == null) {
+            mutableState.value = mutableState.value.copy(notice = HomeNotice.INVALID_BALANCE)
+            return
+        }
+        if (!mutableState.value.connected) return
+        runOperation {
+            val result = repository.setup(amount)
+            when (result) {
+                is HomeResult.Success -> {
+                    acceptSetup(result.value, amount)
+                }
+
+                HomeResult.Unavailable -> {
+                    val actual = readHome()
+                    if (actual?.accountingStartsOn != null) {
+                        acceptSetup(actual, amount)
+                    } else {
+                        setNotice(HomeNotice.OUTCOME_UNKNOWN)
+                    }
+                }
+
+                is HomeResult.Rejected -> {
+                    setNotice(noticeFor(result.code))
+                }
+            }
+        }
+    }
+
+    fun addCard(
+        name: String,
+        kind: FamilyCardKind,
+    ) {
+        val state = mutableState.value
+        if (!state.connected || state.home?.canManage != true || name.isBlank()) return
+        val draft = state.pendingCard ?: FamilyCardDraft(UUID.randomUUID(), name.trim(), kind)
+        runOperation {
+            mutableState.value = mutableState.value.copy(pendingCard = draft)
+            when (val result = repository.add(draft)) {
+                is HomeResult.Success -> {
+                    mutableState.value = mutableState.value.copy(pendingCard = null, lastAddedCard = result.value.id)
+                    updateCard(result.value)
+                    readFamily()
+                }
+
+                HomeResult.Unavailable -> {
+                    setNotice(HomeNotice.OUTCOME_UNKNOWN, connected = false)
+                }
+
+                is HomeResult.Rejected -> {
+                    mutableState.value = mutableState.value.copy(pendingCard = null)
+                    readFamily()
+                    setNotice(noticeFor(result.code))
+                }
+            }
+        }
+    }
+
+    fun removeCard(id: Long) {
+        if (!mutableState.value.connected || mutableState.value.home?.canManage != true) return
+        runOperation {
+            when (val result = repository.remove(id)) {
+                is HomeResult.Success -> {
+                    discardCard(id)
+                    readFamily()
+                }
+
+                HomeResult.Unavailable -> {
+                    if (!readFamily() || mutableState.value.cards.any { it.id == id }) {
+                        setNotice(HomeNotice.OUTCOME_UNKNOWN)
+                    }
+                }
+
+                is HomeResult.Rejected -> {
+                    readFamily()
+                    setNotice(noticeFor(result.code))
+                }
+            }
+        }
+    }
+
+    private suspend fun readHome(): HomeState? =
+        when (val result = repository.state()) {
+            is HomeResult.Success -> {
+                val previous = mutableState.value
+                val completed = previous.home != null && previous.home.accountingStartsOn == null && result.value.accountingStartsOn != null
+                if (completed) openPurchases = true
+                val cards =
+                    if (result.value.accountingStartsOn == null && (!result.value.canManage || previous.home?.accountingStartsOn != null)) {
+                        emptyList()
+                    } else {
+                        previous.cards
+                    }
+                mutableState.value =
+                    previous.copy(
+                        home = result.value,
+                        cards = cards,
+                        loaded = true,
+                        connected = true,
+                        cabinet = previous.cabinet && !completed,
+                    )
+                result.value
+            }
+
+            else -> {
+                mutableState.value = mutableState.value.copy(loaded = true, connected = false)
+                setNotice(HomeNotice.UNAVAILABLE)
+                null
+            }
+        }
+
+    private suspend fun readFamily(): Boolean {
+        val state = mutableState.value
+        if (state.connected && (state.home?.accountingStartsOn != null || state.home?.canManage == true)) {
+            when (val result = repository.refreshFamily(configured = state.home.accountingStartsOn != null)) {
+                is HomeResult.Success -> {
+                    mutableState.value = mutableState.value.copy(cards = result.value)
+                    return true
+                }
+
+                is HomeResult.Rejected -> {
+                    if (result.code == ErrorCode.AUTH_HOME_FORBIDDEN) {
+                        mutableState.value =
+                            mutableState.value.copy(cards = emptyList(), connected = false, notice = HomeNotice.FAMILY_FORBIDDEN)
+                    } else {
+                        setNotice(HomeNotice.UNAVAILABLE, connected = false)
+                    }
+                }
+
+                else -> {
+                    setNotice(HomeNotice.UNAVAILABLE, connected = false)
+                }
+            }
+        }
+        return false
+    }
+
+    private fun acceptSetup(
+        home: HomeState,
+        attemptedAmount: Long,
+    ) {
+        openPurchases = true
+        val notice = if (home.openingBalanceKopecks == attemptedAmount) null else HomeNotice.ALREADY_CONFIGURED
+        mutableState.value = mutableState.value.copy(home = home, cabinet = false, notice = notice)
+    }
+
+    private fun discardCard(id: Long) {
+        val state = mutableState.value
+        mutableState.value = state.copy(cards = state.cards.filterNot { it.id == id })
+    }
+
+    private fun updateCard(card: FamilyCard) {
+        val state = mutableState.value
+        mutableState.value = state.copy(cards = (state.cards.filterNot { it.id == card.id } + card).sortedBy { it.name })
+    }
+
+    private fun setNotice(
+        notice: HomeNotice,
+        connected: Boolean = mutableState.value.connected,
+    ) {
+        mutableState.value = mutableState.value.copy(notice = notice, connected = connected)
+    }
+
+    private fun runOperation(action: suspend () -> Unit) {
+        if (operation?.isActive == true) return
+        operation =
+            viewModelScope.launch {
+                mutableState.value = mutableState.value.copy(busy = true, notice = null)
+                try {
+                    action()
+                } finally {
+                    mutableState.value = mutableState.value.copy(busy = false)
+                }
+            }
+    }
+
+    companion object {
+        fun factory(repository: HomeData): ViewModelProvider.Factory = viewModelFactory { initializer { HomeViewModel(repository) } }
+    }
+}
+
+private fun noticeFor(code: ErrorCode): HomeNotice =
+    when (code) {
+        ErrorCode.HOME_TIME_ZONE_MISSING -> HomeNotice.TIME_ZONE_MISSING
+        ErrorCode.FAMILY_CARD_IN_USE -> HomeNotice.CARD_IN_USE
+        ErrorCode.FAMILY_CARD_NOT_FOUND, ErrorCode.FAMILY_CARD_SUBMISSION_CONFLICT -> HomeNotice.CARD_CHANGED
+        else -> HomeNotice.UNAVAILABLE
+    }
+
+private val balancePattern = Regex("-?[0-9]+(?:[,.][0-9]{1,2})?")
+
+internal fun parseOpeningBalance(input: String): Long? {
+    val amount = input.trim().replace(',', '.')
+    if (!balancePattern.matches(amount)) return null
+    return try {
+        amount.toBigDecimal().movePointRight(2).longValueExact()
+    } catch (_: ArithmeticException) {
+        null
+    }
+}

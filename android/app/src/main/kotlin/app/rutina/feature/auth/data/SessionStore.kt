@@ -24,10 +24,12 @@ import javax.crypto.spec.GCMParameterSpec
 private const val FILE_NAME = "rutina-session"
 private const val LEGACY_FILE_VERSION = 1
 private const val OFFLINE_FILE_VERSION = 2
-private const val FILE_VERSION = 3
+private const val PURCHASE_BLOCK_FILE_VERSION = 3
+private const val FILE_VERSION = 4
 private const val NOT_LOADED = 0
 private const val OFFLINE_ALLOWED = 1
 private const val PURCHASES_BLOCKED = 2
+private const val FAMILY_OFFLINE_ALLOWED = 4
 private const val KEY_STORE = "AndroidKeyStore"
 private const val KEY_ALIAS = "rutina.auth-session"
 private const val KEY_SIZE_BITS = 256
@@ -42,6 +44,7 @@ internal data class LocalSession(
     val homeId: Long? = null,
     val offlineAllowed: Boolean = false,
     val purchasesBlocked: Boolean = false,
+    val familyOfflineAllowed: Boolean = false,
 ) {
     override fun toString(): String = "LocalSession(accountId=$accountId)"
 }
@@ -77,9 +80,17 @@ internal class SessionStore(
             val accountId = reader.readLong()
             if (accountId <= 0) throw IOException("Invalid account binding")
             val homeId = if (version >= OFFLINE_FILE_VERSION) reader.readLong().takeUnless { it == 0L } else null
-            val purchaseAccess = if (version >= OFFLINE_FILE_VERSION) reader.readUnsignedByte() else NOT_LOADED
-            val maxAccess = if (version == FILE_VERSION) PURCHASES_BLOCKED else OFFLINE_ALLOWED
-            if ((homeId != null && homeId <= 0) || purchaseAccess > maxAccess || (homeId == null && purchaseAccess != NOT_LOADED)) {
+            val storedAccess = if (version >= OFFLINE_FILE_VERSION) reader.readUnsignedByte() else NOT_LOADED
+            val maxAccess =
+                when (version) {
+                    FILE_VERSION -> FAMILY_OFFLINE_ALLOWED or PURCHASES_BLOCKED
+                    PURCHASE_BLOCK_FILE_VERSION -> PURCHASES_BLOCKED
+                    else -> OFFLINE_ALLOWED
+                }
+            val purchaseBits = storedAccess and (OFFLINE_ALLOWED or PURCHASES_BLOCKED)
+            if ((homeId != null && homeId <= 0) || storedAccess > maxAccess || purchaseBits == (OFFLINE_ALLOWED or PURCHASES_BLOCKED) ||
+                (homeId == null && storedAccess != NOT_LOADED)
+            ) {
                 throw IOException("Invalid home access")
             }
 
@@ -87,7 +98,7 @@ internal class SessionStore(
                 if (reader.readBoolean()) {
                     val iv = ByteArray(IV_LENGTH_BYTES).also(reader::readFully)
                     val ciphertext = ByteArray(CIPHERTEXT_LENGTH_BYTES).also(reader::readFully)
-                    decrypt(bindingBytes(version, accountId, homeId, purchaseAccess), iv, ciphertext)
+                    decrypt(bindingBytes(version, accountId, homeId, storedAccess), iv, ciphertext)
                 } else {
                     null
                 }
@@ -97,13 +108,14 @@ internal class SessionStore(
             } else {
                 currentLogin = LoginResponse(accountId, token)
                 // Version 2 used the same value for a missing copy and a known refusal.
-                val legacyRestriction = version == OFFLINE_FILE_VERSION && homeId != null && purchaseAccess == NOT_LOADED
+                val legacyRestriction = version == OFFLINE_FILE_VERSION && homeId != null && storedAccess == NOT_LOADED
                 LocalSession(
                     accountId,
                     token,
                     homeId,
-                    purchaseAccess == OFFLINE_ALLOWED,
-                    purchaseAccess == PURCHASES_BLOCKED || legacyRestriction,
+                    purchaseBits == OFFLINE_ALLOWED,
+                    purchaseBits == PURCHASES_BLOCKED || legacyRestriction,
+                    storedAccess and FAMILY_OFFLINE_ALLOWED != 0,
                 )
             }
         }
@@ -155,18 +167,49 @@ internal class SessionStore(
         purchasesBlocked: Boolean = false,
     ): Boolean {
         val current = read()
-        val accountId = current.accountId ?: return false
-        val token = current.token ?: return false
-        val homeId = current.homeId ?: return false
-        if (token != expected.token || accountId != expected.accountId || homeId != expected.homeId) return false
+        if (!current.matchesBinding(expected)) return false
         val blocked = !allowed && (purchasesBlocked || current.purchasesBlocked)
-        if (current.offlineAllowed == allowed && current.purchasesBlocked == blocked) return true
-        when {
-            allowed -> write(accountId, token, homeId, purchaseAccess = OFFLINE_ALLOWED)
-            blocked -> persistDenial(token) { write(accountId, token, homeId, purchaseAccess = PURCHASES_BLOCKED) }
-            else -> persistDenial(token) { write(accountId, token, homeId) }
-        }
+        val updated =
+            current.copy(
+                offlineAllowed = allowed,
+                purchasesBlocked = blocked,
+                familyOfflineAllowed = current.familyOfflineAllowed && allowed,
+            )
+        saveAccess(current, updated, denying = !allowed)
         return true
+    }
+
+    @Synchronized
+    fun setFamilyOfflineAccess(
+        expected: LocalSession,
+        allowed: Boolean,
+    ): Boolean {
+        val current = read()
+        if (!current.matchesBinding(expected)) return false
+        saveAccess(current, current.copy(familyOfflineAllowed = allowed), denying = !allowed)
+        return true
+    }
+
+    private fun LocalSession.matchesBinding(expected: LocalSession): Boolean =
+        token != null && accountId != null && homeId != null &&
+            token == expected.token && accountId == expected.accountId && homeId == expected.homeId
+
+    private fun saveAccess(
+        current: LocalSession,
+        updated: LocalSession,
+        denying: Boolean,
+    ) {
+        if (current == updated) return
+        val token = checkNotNull(current.token)
+        val purchaseBits =
+            when {
+                updated.offlineAllowed -> OFFLINE_ALLOWED
+                updated.purchasesBlocked -> PURCHASES_BLOCKED
+                else -> NOT_LOADED
+            }
+        val access = purchaseBits or if (updated.familyOfflineAllowed) FAMILY_OFFLINE_ALLOWED else NOT_LOADED
+        val save = { write(checkNotNull(current.accountId), token, current.homeId, offlineAccess = access) }
+        if (denying) persistDenial(token, save) else save()
     }
 
     private fun persistDenial(
@@ -194,15 +237,15 @@ internal class SessionStore(
         accountId: Long,
         token: String?,
         homeId: Long? = null,
-        purchaseAccess: Int = NOT_LOADED,
+        offlineAccess: Int = NOT_LOADED,
     ) {
-        val encryptedToken = token?.let { encrypt(it, bindingBytes(FILE_VERSION, accountId, homeId, purchaseAccess)) }
+        val encryptedToken = token?.let { encrypt(it, bindingBytes(FILE_VERSION, accountId, homeId, offlineAccess)) }
         writeFile(file) { stream ->
             val writer = DataOutputStream(stream)
             writer.writeInt(FILE_VERSION)
             writer.writeLong(accountId)
             writer.writeLong(homeId ?: 0L)
-            writer.writeByte(purchaseAccess)
+            writer.writeByte(offlineAccess)
             writer.writeBoolean(encryptedToken != null)
             encryptedToken?.let(writer::write)
             writer.flush()
@@ -243,7 +286,7 @@ internal class SessionStore(
         version: Int,
         accountId: Long,
         homeId: Long?,
-        purchaseAccess: Int,
+        offlineAccess: Int,
     ): ByteArray =
         if (version == LEGACY_FILE_VERSION) {
             ByteBuffer.allocate(Long.SIZE_BYTES).putLong(accountId).array()
@@ -253,7 +296,7 @@ internal class SessionStore(
                 .putInt(version)
                 .putLong(accountId)
                 .putLong(homeId ?: 0L)
-                .put(purchaseAccess.toByte())
+                .put(offlineAccess.toByte())
                 .array()
         }
 }

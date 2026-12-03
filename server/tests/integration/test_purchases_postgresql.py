@@ -28,12 +28,12 @@ from rutina.features.auth.demo_data import (
 )
 from rutina.features.auth.models import Account, AuthSession, Home, LoginAttemptCounter
 from rutina.features.auth.service import digest_token
+from rutina.features.homes.models import FamilyCard
 from rutina.features.purchases import service as purchase_service
 from rutina.features.purchases.demo_data import DEMO_ACCOUNTING_START, seed_demo_purchases
 from rutina.features.purchases.errors import PurchaseNotFoundError, PurchaseVersionConflictError
 from rutina.features.purchases.models import (
     Category,
-    FamilyCard,
     Purchase,
     PurchaseSubmission,
     PurchaseSyncState,
@@ -1080,12 +1080,20 @@ def test_database_links_money_and_revoked_confirmation(
                 ).scalar_one()
                 assert total == 200_005
                 assert home.opening_balance_kopecks - total < 0
+                other_home = (
+                    await session.scalars(
+                        select(Account.home_id).where(
+                            Account.normalized_email == DEMO_OTHER_ADMIN.email
+                        )
+                    )
+                ).one()
+                assert other_home != home.id
                 other_category = (
-                    await session.scalars(select(Category.id).where(Category.home_id != home.id))
+                    await session.scalars(select(Category.id).where(Category.home_id == other_home))
                 ).one()
                 other_recipient = (
                     await session.scalars(
-                        select(FamilyCard.id).where(FamilyCard.home_id != home.id)
+                        select(FamilyCard.id).where(FamilyCard.home_id == other_home)
                     )
                 ).one()
                 for statement, code in (

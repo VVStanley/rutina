@@ -56,7 +56,8 @@ internal class PurchaseRepository(
                 if (requestedMonth != null) cacheOperation("viewed") { cache.viewed(access.owner(), requestedMonth, now()) }
                 if (loadCached) {
                     val snapshot = cacheOperation("read") { cache.read(access.owner()) }
-                    if (snapshot?.refreshedAt != null && session() == access) {
+                    val latest = session()
+                    if (snapshot?.refreshedAt != null && latest?.matches(access) == true && latest.offlineAllowed) {
                         synchronized(homeAccess) {
                             if (homeAccess.value === expectedHome) onCached(snapshot)
                         }

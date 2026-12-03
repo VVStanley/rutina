@@ -57,7 +57,11 @@ import java.time.format.FormatStyle
 import java.util.Currency
 
 @Composable
-internal fun PurchaseScreen(viewModel: PurchaseViewModel) {
+internal fun PurchaseScreen(
+    viewModel: PurchaseViewModel,
+    openCabinet: (() -> Unit)? = null,
+    openSetup: (() -> Unit)? = null,
+) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val page = state.page
     val back: (() -> Unit)? =
@@ -91,6 +95,9 @@ internal fun PurchaseScreen(viewModel: PurchaseViewModel) {
                 modifier = Modifier.semantics { heading() },
                 style = MaterialTheme.typography.titleLarge,
             )
+            if ((page == PurchasePage.Home || page == PurchasePage.List) && openCabinet != null) {
+                TextButton(onClick = openCabinet) { Text(stringResource(R.string.home_cabinet)) }
+            }
         }
         HorizontalDivider()
         if (state.cacheWriteFailed) {
@@ -99,7 +106,7 @@ internal fun PurchaseScreen(viewModel: PurchaseViewModel) {
         if (state.homeNotConfigured) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 StatusText(R.string.purchase_home_not_configured)
-                OutlinedButton(onClick = viewModel::refresh, enabled = !state.refreshing) {
+                OutlinedButton(onClick = openSetup ?: viewModel::refresh, enabled = !state.refreshing) {
                     Text(stringResource(R.string.purchase_refresh))
                 }
             }

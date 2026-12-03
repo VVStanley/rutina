@@ -6,10 +6,10 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from rutina.db.queries.homes import get_home
 from rutina.db.queries.purchases import (
     changed_month_purchases,
     find_reference,
-    get_home,
     get_purchase,
     list_purchases,
     lock_purchase_sync_state,
@@ -23,6 +23,7 @@ from rutina.db.queries.purchases import (
 from rutina.db.session import connect
 from rutina.features.auth.service import require_session
 from rutina.features.auth.types import AccountRole, SessionContext
+from rutina.features.homes.models import FamilyCard
 from rutina.features.purchases.errors import (
     CategoryUnavailableError,
     DateOutOfRangeError,
@@ -35,7 +36,6 @@ from rutina.features.purchases.errors import (
 )
 from rutina.features.purchases.models import (
     Category,
-    FamilyCard,
     Purchase,
     PurchaseSubmission,
     PurchaseSyncState,
@@ -152,7 +152,7 @@ class PurchaseService:
         self, session: AsyncSession, token: str | None, *, lock_home: bool = False
     ) -> tuple[SessionContext, date, ZoneInfo]:
         account = await require_session(session, token, self._clock(), lock_access=True)
-        home = await get_home(session, account.home_id, lock=lock_home)
+        home = await get_home(session, account.home_id, lock="share" if lock_home else None)
         if home.accounting_starts_on is None or home.time_zone is None:
             raise HomeNotConfiguredError
         return account, home.accounting_starts_on, ZoneInfo(home.time_zone)

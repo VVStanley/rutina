@@ -7,23 +7,15 @@ from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import TableValuedAlias
 
-from rutina.features.auth.models import Home
+from rutina.features.homes.models import FamilyCard
 from rutina.features.purchases.models import (
     Category,
-    FamilyCard,
     Purchase,
     PurchaseSubmission,
     PurchaseSyncChange,
     PurchaseSyncState,
 )
 from rutina.features.purchases.types import PurchaseOption
-
-
-async def get_home(session: AsyncSession, home_id: int, *, lock: bool = False) -> Home:
-    query = select(Home).where(Home.id == home_id)
-    if lock:
-        query = query.with_for_update(read=True)
-    return (await session.scalars(query)).one()
 
 
 async def reference_options(

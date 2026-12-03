@@ -306,6 +306,10 @@ internal class PurchaseViewModel(
         refresh()
     }
 
+    fun openListAfterSetup() {
+        if (mutableState.value.page == PurchasePage.Home) openList() else refresh()
+    }
+
     fun updateListFromForm() {
         val form = form() ?: return
         if (form.message != PurchaseMessage.RESULT_UNAVAILABLE) return

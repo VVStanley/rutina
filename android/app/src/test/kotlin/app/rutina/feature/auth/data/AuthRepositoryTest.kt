@@ -193,6 +193,46 @@ class AuthRepositoryTest {
         }
 
     @Test
+    fun familySnapshotAllowsOfflineRestartWithoutAPurchaseSnapshot() =
+        runTest {
+            val store = createStore()
+            store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
+            store.confirmHome(FIRST_TOKEN, ACCOUNT_ID, HOME_ID)
+            val online = repository(store)
+            val original = checkNotNull(online.purchaseSession())
+            assertTrue(online.allowOfflineFamily(original, online.purchaseHomeAccess.value.epoch))
+
+            val restarted = repository(createStore(), check = { AuthApiResult.Unavailable })
+            assertEquals(AuthOutcome.SIGNED_IN, restarted.checkSession())
+            assertEquals(original.copy(familyOfflineAllowed = true), restarted.purchaseSession())
+            online.denyOfflineFamily(FIRST_TOKEN)
+            assertEquals(AuthOutcome.SERVER_UNAVAILABLE, restarted.checkSession())
+        }
+
+    @Test
+    fun homeRestrictionRevokesFamilyAndRejectsAnEarlierFamilyResponse() =
+        runTest {
+            val store = createStore()
+            store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
+            store.confirmHome(FIRST_TOKEN, ACCOUNT_ID, HOME_ID)
+            val online = repository(store)
+            val session = checkNotNull(online.purchaseSession())
+            val epoch = online.purchaseHomeAccess.value.epoch
+            assertTrue(online.allowOfflineFamily(session, epoch))
+
+            online.rejectSession(FIRST_TOKEN, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
+            assertFalse(online.allowOfflineFamily(session, epoch))
+            assertEquals(session.copy(purchasesBlocked = true), createStore().read())
+
+            assertTrue(online.allowOfflineFamily(session, online.purchaseHomeAccess.value.epoch))
+            assertEquals(session.copy(purchasesBlocked = true, familyOfflineAllowed = true), createStore().read())
+            assertTrue(online.setOfflineAccess(session, true, online.purchaseHomeAccess.value))
+            assertEquals(session.copy(offlineAllowed = true, familyOfflineAllowed = true), createStore().read())
+            online.denyOfflineFamily(FIRST_TOKEN)
+            assertEquals(session.copy(offlineAllowed = true), createStore().read())
+        }
+
+    @Test
     fun firstLaunchAfterUpdatingReadsTheLegacyBindingAndToken() =
         runTest {
             val store = createStore()
@@ -219,25 +259,25 @@ class AuthRepositoryTest {
         }
 
     @Test
-    fun versionTwoKeepsTheTokenAndRespectsItsOfflineAccess() =
+    fun olderSessionFilesKeepTheTokenAndRespectTheirPurchaseAccess() =
         runTest {
             val store = createStore()
             store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
-            for (allowed in listOf(false, true)) {
+            for ((version, value) in listOf(2 to 0, 2 to 1, 3 to 0, 3 to 1, 3 to 2)) {
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.ENCRYPT_MODE, checkNotNull(key))
-                val access: Byte = if (allowed) 1 else 0
+                val access = value.toByte()
                 val binding = ByteBuffer.allocate(Int.SIZE_BYTES + 2 * Long.SIZE_BYTES + 1)
                 cipher.updateAAD(
                     binding
-                        .putInt(2)
+                        .putInt(version)
                         .putLong(ACCOUNT_ID)
                         .putLong(HOME_ID)
                         .put(access)
                         .array(),
                 )
                 DataOutputStream(Files.newOutputStream(file)).use { writer ->
-                    writer.writeInt(2)
+                    writer.writeInt(version)
                     writer.writeLong(ACCOUNT_ID)
                     writer.writeLong(HOME_ID)
                     writer.writeByte(access.toInt())
@@ -245,7 +285,8 @@ class AuthRepositoryTest {
                     writer.write(cipher.iv)
                     writer.write(cipher.doFinal(FIRST_TOKEN.toByteArray()))
                 }
-                assertEquals(LocalSession(ACCOUNT_ID, FIRST_TOKEN, HOME_ID, allowed, !allowed), createStore().read())
+                val blocked = value == 2 || (version == 2 && value == 0)
+                assertEquals(LocalSession(ACCOUNT_ID, FIRST_TOKEN, HOME_ID, value == 1, blocked), createStore().read())
             }
         }
 

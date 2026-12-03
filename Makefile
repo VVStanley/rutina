@@ -6,7 +6,7 @@ GRADLE := android/gradlew -p android
 PYTHON := uv run --project server --locked
 ANDROID_ENUM_GENERATOR := PYTHONPATH=server/src $(PYTHON) python server/scripts/generate_android_api_enums.py
 
-.PHONY: help up down status logs migrate-local demo-local generate-android-api-enums generate-android-account-role fmt check test test-db apk
+.PHONY: help up down status logs migrate-local demo-local create-home-local generate-android-api-enums generate-android-account-role fmt check test test-db apk
 
 help:
 	@printf '%s\n' \
@@ -16,6 +16,7 @@ help:
 	  'make logs     Показать последние журналы локальных сервисов' \
 	  'make migrate-local  Применить миграции к локальной PostgreSQL' \
 	  'make demo-local     Подготовить вымышленные дома, аккаунты и данные формы покупки' \
+	  'make create-home-local  Создать дом и администратора через интерактивную CLI' \
 	  'make generate-android-api-enums  Обновить перечисления Android из OpenAPI' \
 	  'make fmt      Отформатировать Python и Kotlin' \
 	  'make check    Проверить код и актуальность перечислений API Android' \
@@ -40,6 +41,9 @@ migrate-local:
 
 demo-local:
 	$(COMPOSE) exec -T -e PYTHONPATH=src api python -m rutina.features.auth.demo_data
+
+create-home-local:
+	$(COMPOSE) exec -e PYTHONPATH=src api python -m rutina.features.homes.cli
 
 generate-android-api-enums:
 	$(ANDROID_ENUM_GENERATOR)

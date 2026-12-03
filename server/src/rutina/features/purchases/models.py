@@ -39,20 +39,6 @@ class Category(Base):
     name: Mapped[str] = mapped_column(Text)
 
 
-class FamilyCard(Base):
-    __tablename__ = "family_cards"
-    __table_args__ = (
-        PrimaryKeyConstraint("id", name="pk_family_cards"),
-        UniqueConstraint("home_id", "id", name="uq_family_cards_home_id_id"),
-    )
-
-    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
-    home_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("homes.id", name="fk_family_cards_home_id")
-    )
-    name: Mapped[str] = mapped_column(Text)
-
-
 class Purchase(Base):
     __tablename__ = "purchases"
     __table_args__ = (

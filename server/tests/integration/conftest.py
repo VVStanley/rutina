@@ -21,6 +21,7 @@ AUTH_TABLES = {"accounts", "homes", "sessions", "login_attempt_counters"}
 PURCHASE_TABLES = {
     "categories",
     "family_cards",
+    "family_card_submissions",
     "purchases",
     "purchase_submissions",
     "purchase_sync_changes",

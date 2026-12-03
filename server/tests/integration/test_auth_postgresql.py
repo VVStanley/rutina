@@ -20,7 +20,7 @@ from rutina.features.auth.demo_data import (
     seed_demo_accounts,
 )
 from rutina.features.auth.errors import HomeForbiddenError, LoginRateLimitedError
-from rutina.features.auth.models import Account, AuthSession, Home, LoginAttemptCounter
+from rutina.features.auth.models import Account, AuthSession, LoginAttemptCounter
 from rutina.features.auth.types import AttemptKey
 from rutina.main import create_app
 
@@ -43,14 +43,19 @@ def test_first_migration_and_demo_data(database: Settings) -> None:
             assert await seed_demo_accounts(engine)
             assert await seed_demo_accounts(engine)
             async with async_sessionmaker(engine).begin() as session:
-                homes = (await session.scalars(select(Home.id))).all()
-                assert len(homes) == 2
-                accounts = (await session.scalars(select(Account))).all()
-                assert {account.normalized_email for account in accounts} == {
+                expected_emails = {
                     DEMO_ADMIN.email,
                     DEMO_MEMBER.email,
                     DEMO_OTHER_ADMIN.email,
                 }
+                accounts = (
+                    await session.scalars(
+                        select(Account).where(Account.normalized_email.in_(expected_emails))
+                    )
+                ).all()
+                assert {account.normalized_email for account in accounts} == expected_emails
+                homes = {account.home_id for account in accounts}
+                assert len(homes) == 2
                 for home in homes:
                     assert (
                         sum(

@@ -3,8 +3,10 @@ from datetime import date
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from rutina.db.queries.auth import list_accounts_by_email, lock_demo_seed
-from rutina.db.queries.purchases import demo_reference_exists, get_home
-from rutina.features.purchases.models import Category, FamilyCard
+from rutina.db.queries.homes import get_home
+from rutina.db.queries.purchases import demo_reference_exists
+from rutina.features.homes.models import FamilyCard
+from rutina.features.purchases.models import Category
 
 DEMO_ACCOUNTING_START = date(2025, 1, 1)
 DEMO_OPENING_BALANCE = 100_000
