@@ -3,5 +3,19 @@
     xmlns:tools="http://schemas.android.com/tools">
     <application
         android:usesCleartextTraffic="true"
-        tools:replace="android:usesCleartextTraffic" />
+        tools:replace="android:usesCleartextTraffic">
+        <activity
+            android:name=".app.QaPurchaseSyncActivity"
+            android:enabled="${rutinaQaBackgroundShortcut}"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/qa_background_sync_label"
+            android:taskAffinity="${applicationId}.qa.background"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
 </manifest>

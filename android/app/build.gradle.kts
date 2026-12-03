@@ -66,6 +66,8 @@ android {
             applicationIdSuffix = ".test"
             signingConfig = testSigning
             buildConfigField("boolean", "SHOW_TEST_VERSION", "true")
+            manifestPlaceholders["rutinaQaBackgroundShortcut"] =
+                providers.gradleProperty("rutinaQaBackgroundShortcut").getOrElse("false").toBooleanStrict()
         }
     }
 
