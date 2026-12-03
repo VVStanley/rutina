@@ -30,8 +30,12 @@ internal class SessionAccess(
     val rejection: AuthOutcome? = null,
 )
 
+// Recovery opens the same epoch. Each new denial retires all results from the previous one.
+internal class PurchaseAccessEpoch
+
 internal class PurchaseHomeAccess(
     val blocked: Boolean = false,
+    val epoch: PurchaseAccessEpoch = PurchaseAccessEpoch(),
 )
 
 internal class AuthRepository(
@@ -56,7 +60,7 @@ internal class AuthRepository(
                 is AuthApiResult.Success -> {
                     synchronized(store) {
                         if (store.save(response.data)) {
-                            mutablePurchaseHomeAccess.value = PurchaseHomeAccess()
+                            updatePurchaseHomeAccess(PurchaseHomeAccess())
                             mutableSessionAccess.value = SessionAccess()
                             AuthOutcome.SIGNED_IN
                         } else {
@@ -81,7 +85,7 @@ internal class AuthRepository(
 
     suspend fun checkSession(): AuthOutcome =
         withSessionStorage("check_session", AuthOutcome.UNEXPECTED_FAILURE) {
-            val session = store.read()
+            val session = readPurchaseAccess()
             val token = session.token ?: return@withSessionStorage AuthOutcome.NO_SESSION
             when (val response = requestSession(token, ::rejectSession)) {
                 is AuthApiResult.Success -> {
@@ -119,7 +123,16 @@ internal class AuthRepository(
 
     suspend fun purchaseSession(): LocalSession? =
         withSessionStorage("read_purchase_access", null) {
-            store.read().takeIf { it.token != null && it.homeId != null }
+            readPurchaseAccess().takeIf { it.token != null && it.homeId != null }
+        }
+
+    private fun readPurchaseAccess(): LocalSession =
+        synchronized(store) {
+            store.read().also { session ->
+                if (session.purchasesBlocked && !purchaseHomeAccess.value.blocked) {
+                    updatePurchaseHomeAccess(PurchaseHomeAccess(blocked = true))
+                }
+            }
         }
 
     suspend fun setOfflineAccess(
@@ -131,7 +144,7 @@ internal class AuthRepository(
             synchronized(store) {
                 if (mutablePurchaseHomeAccess.value !== homeAccess) return@synchronized false
                 store.setOfflineAccess(expected, allowed).also { saved ->
-                    if (saved && allowed && homeAccess.blocked) mutablePurchaseHomeAccess.value = PurchaseHomeAccess()
+                    if (saved && allowed && homeAccess.blocked) updatePurchaseHomeAccess(PurchaseHomeAccess(epoch = homeAccess.epoch))
                 }
             }
         }
@@ -145,10 +158,13 @@ internal class AuthRepository(
                 synchronized(store) {
                     val current = store.read()
                     if (current.token == token && current.homeId != null) {
-                        try {
-                            store.setOfflineAccess(current, false)
-                        } finally {
-                            mutablePurchaseHomeAccess.value = PurchaseHomeAccess(blocked = true)
+                        // Do not publish old results during the write or acknowledge the block before it is durable.
+                        synchronized(purchaseHomeAccess) {
+                            try {
+                                store.setOfflineAccess(current, false, purchasesBlocked = true)
+                            } finally {
+                                mutablePurchaseHomeAccess.value = PurchaseHomeAccess(blocked = true)
+                            }
                         }
                     }
                 }
@@ -164,10 +180,14 @@ internal class AuthRepository(
         // Called synchronously on the HTTP I/O dispatcher before the result can be lost to cancellation.
         sessionStorage("invalidate_token", Unit) {
             store.invalidate(token) {
-                mutablePurchaseHomeAccess.value = PurchaseHomeAccess()
+                updatePurchaseHomeAccess(PurchaseHomeAccess())
                 mutableSessionAccess.value = SessionAccess(rejection = reason)
             }
         }
+    }
+
+    private fun updatePurchaseHomeAccess(access: PurchaseHomeAccess) {
+        synchronized(purchaseHomeAccess) { mutablePurchaseHomeAccess.value = access }
     }
 
     private fun unavailableSession(token: String): AuthOutcome {

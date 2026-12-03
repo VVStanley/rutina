@@ -2,9 +2,10 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from uuid import UUID
 
-from sqlalchemy import Select, and_, delete, select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import BigInteger, Date, Select, and_, cast, delete, func, select
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.selectable import TableValuedAlias
 
 from rutina.features.auth.models import Home
 from rutina.features.purchases.models import (
@@ -90,22 +91,47 @@ async def lock_purchase_sync_state(
     return (await session.scalars(query)).one()
 
 
-async def purchase_month_snapshot(
-    session: AsyncSession, home_id: int, month: date, next_month: date
-) -> Sequence[tuple[Purchase, str, str | None]]:
+async def purchase_month_snapshots(
+    session: AsyncSession, home_id: int, windows: Sequence[tuple[date, date]]
+) -> Sequence[tuple[Purchase, str, str | None, date]]:
+    periods = (
+        func.unnest(
+            cast([start for start, _ in windows], ARRAY(Date)),
+            cast([end for _, end in windows], ARRAY(Date)),
+        )
+        .table_valued("month", "end")
+        .render_derived()
+    )
     query = (
         _select_purchases(home_id)
-        .where(Purchase.purchased_on >= month, Purchase.purchased_on < next_month)
+        .add_columns(periods.c.month)
+        .join(
+            periods,
+            and_(Purchase.purchased_on >= periods.c.month, Purchase.purchased_on < periods.c.end),
+        )
         .order_by(Purchase.purchased_on.desc(), Purchase.id.desc())
     )
     return (await session.execute(query)).tuples().all()
 
 
+def _sync_revisions(after_revisions: dict[date, int]) -> TableValuedAlias:
+    return (
+        func.unnest(
+            cast(list(after_revisions), ARRAY(Date)),
+            cast(list(after_revisions.values()), ARRAY(BigInteger)),
+        )
+        .table_valued("month", "revision")
+        .render_derived()
+    )
+
+
 async def changed_month_purchases(
-    session: AsyncSession, home_id: int, month: date, after_revision: int
-) -> Sequence[tuple[Purchase, str, str | None]]:
+    session: AsyncSession, home_id: int, after_revisions: dict[date, int]
+) -> Sequence[tuple[Purchase, str, str | None, date]]:
+    periods = _sync_revisions(after_revisions)
     query = (
         _select_purchases(home_id)
+        .add_columns(PurchaseSyncChange.month)
         .join(
             PurchaseSyncChange,
             and_(
@@ -113,9 +139,9 @@ async def changed_month_purchases(
                 PurchaseSyncChange.purchase_id == Purchase.id,
             ),
         )
+        .join(periods, PurchaseSyncChange.month == periods.c.month)
         .where(
-            PurchaseSyncChange.month == month,
-            PurchaseSyncChange.revision > after_revision,
+            PurchaseSyncChange.revision > periods.c.revision,
             PurchaseSyncChange.removed.is_(False),
         )
         .order_by(Purchase.purchased_on.desc(), Purchase.id.desc())
@@ -124,19 +150,20 @@ async def changed_month_purchases(
 
 
 async def removed_month_purchase_ids(
-    session: AsyncSession, home_id: int, month: date, after_revision: int
-) -> list[int]:
+    session: AsyncSession, home_id: int, after_revisions: dict[date, int]
+) -> Sequence[tuple[date, int]]:
+    periods = _sync_revisions(after_revisions)
     query = (
-        select(PurchaseSyncChange.purchase_id)
+        select(PurchaseSyncChange.month, PurchaseSyncChange.purchase_id)
+        .join(periods, PurchaseSyncChange.month == periods.c.month)
         .where(
             PurchaseSyncChange.home_id == home_id,
-            PurchaseSyncChange.month == month,
-            PurchaseSyncChange.revision > after_revision,
+            PurchaseSyncChange.revision > periods.c.revision,
             PurchaseSyncChange.removed.is_(True),
         )
         .order_by(PurchaseSyncChange.purchase_id)
     )
-    return list(await session.scalars(query))
+    return (await session.execute(query)).tuples().all()
 
 
 async def mark_purchase_sync_change(

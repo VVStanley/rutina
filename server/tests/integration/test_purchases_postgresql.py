@@ -323,6 +323,56 @@ def test_purchase_sync_snapshots_deltas_movements_and_restore(
     assert synced_month(rollover, "2027-01").full
 
 
+def test_purchase_sync_combines_snapshots_and_deltas_for_distinct_months(
+    purchase_api: PurchaseTestApi,
+) -> None:
+    api = purchase_api
+    admin = api.login(DEMO_ADMIN)
+    before = api.sync(admin)
+    request = CreatePurchaseRequest(
+        submission_id=api.issue(admin),
+        name="Покупка для пакетного обмена",
+        amount_kopecks=150,
+        purchased_on=HOME_TODAY,
+        category_id=api.form(admin).categories[0].id,
+    )
+    added = api.save(admin, request)
+    cursor = {
+        "home_id": before.home_id,
+        "generation": str(before.generation),
+        "revision": before.revision,
+    }
+    response = api.client.post(
+        "/purchases/sync",
+        headers=headers(admin),
+        json={
+            "retained_months": ["2025-02", "2025-01", "2025-02"],
+            "cursors": [
+                cursor | {"month": "2026-11"},
+                cursor | {"month": "2026-11"},
+                cursor | {"month": "2026-10"},
+                cursor | {"month": "2026-10", "revision": before.revision + 1},
+                cursor | {"month": "2026-09", "revision": before.revision + 1},
+            ],
+        },
+    )
+    assert response.status_code == 200
+    result = PurchaseSyncResponse.model_validate(response.json())
+    assert [month.month for month in result.months] == [
+        "2026-11",
+        "2026-10",
+        "2026-09",
+        "2025-02",
+        "2025-01",
+    ]
+    delta = synced_month(result, "2026-11")
+    assert not delta.full and delta.purchases == [added]
+    assert synced_month(result, "2026-10").full
+    assert not synced_month(result, "2026-09").full
+    assert synced_month(result, "2025-01").full
+    assert synced_month(result, "2025-02").full
+
+
 def test_purchase_exchange_cannot_advance_past_an_uncommitted_change(
     purchase_api: PurchaseTestApi, database: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:

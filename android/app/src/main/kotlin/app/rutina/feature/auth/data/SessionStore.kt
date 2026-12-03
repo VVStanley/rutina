@@ -14,6 +14,7 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -22,7 +23,11 @@ import javax.crypto.spec.GCMParameterSpec
 
 private const val FILE_NAME = "rutina-session"
 private const val LEGACY_FILE_VERSION = 1
-private const val FILE_VERSION = 2
+private const val OFFLINE_FILE_VERSION = 2
+private const val FILE_VERSION = 3
+private const val NOT_LOADED = 0
+private const val OFFLINE_ALLOWED = 1
+private const val PURCHASES_BLOCKED = 2
 private const val KEY_STORE = "AndroidKeyStore"
 private const val KEY_ALIAS = "rutina.auth-session"
 private const val KEY_SIZE_BITS = 256
@@ -36,6 +41,7 @@ internal data class LocalSession(
     val token: String? = null,
     val homeId: Long? = null,
     val offlineAllowed: Boolean = false,
+    val purchasesBlocked: Boolean = false,
 ) {
     override fun toString(): String = "LocalSession(accountId=$accountId)"
 }
@@ -67,12 +73,13 @@ internal class SessionStore(
             }
         return DataInputStream(input).use { reader ->
             val version = reader.readInt()
-            if (version != LEGACY_FILE_VERSION && version != FILE_VERSION) throw IOException("Unknown session file version")
+            if (version !in LEGACY_FILE_VERSION..FILE_VERSION) throw IOException("Unknown session file version")
             val accountId = reader.readLong()
             if (accountId <= 0) throw IOException("Invalid account binding")
-            val homeId = if (version == FILE_VERSION) reader.readLong().takeUnless { it == 0L } else null
-            val offlineAllowed = version == FILE_VERSION && reader.readBoolean()
-            if ((homeId != null && homeId <= 0) || (offlineAllowed && homeId == null)) {
+            val homeId = if (version >= OFFLINE_FILE_VERSION) reader.readLong().takeUnless { it == 0L } else null
+            val purchaseAccess = if (version >= OFFLINE_FILE_VERSION) reader.readUnsignedByte() else NOT_LOADED
+            val maxAccess = if (version == FILE_VERSION) PURCHASES_BLOCKED else OFFLINE_ALLOWED
+            if ((homeId != null && homeId <= 0) || purchaseAccess > maxAccess || (homeId == null && purchaseAccess != NOT_LOADED)) {
                 throw IOException("Invalid home access")
             }
 
@@ -80,7 +87,7 @@ internal class SessionStore(
                 if (reader.readBoolean()) {
                     val iv = ByteArray(IV_LENGTH_BYTES).also(reader::readFully)
                     val ciphertext = ByteArray(CIPHERTEXT_LENGTH_BYTES).also(reader::readFully)
-                    decrypt(bindingBytes(version, accountId, homeId, offlineAllowed), iv, ciphertext)
+                    decrypt(bindingBytes(version, accountId, homeId, purchaseAccess), iv, ciphertext)
                 } else {
                     null
                 }
@@ -89,7 +96,15 @@ internal class SessionStore(
                 LocalSession(accountId = accountId)
             } else {
                 currentLogin = LoginResponse(accountId, token)
-                LocalSession(accountId, token, homeId, offlineAllowed)
+                // Version 2 used the same value for a missing copy and a known refusal.
+                val legacyRestriction = version == OFFLINE_FILE_VERSION && homeId != null && purchaseAccess == NOT_LOADED
+                LocalSession(
+                    accountId,
+                    token,
+                    homeId,
+                    purchaseAccess == OFFLINE_ALLOWED,
+                    purchaseAccess == PURCHASES_BLOCKED || legacyRestriction,
+                )
             }
         }
     }
@@ -137,17 +152,19 @@ internal class SessionStore(
     fun setOfflineAccess(
         expected: LocalSession,
         allowed: Boolean,
+        purchasesBlocked: Boolean = false,
     ): Boolean {
         val current = read()
         val accountId = current.accountId ?: return false
         val token = current.token ?: return false
         val homeId = current.homeId ?: return false
         if (token != expected.token || accountId != expected.accountId || homeId != expected.homeId) return false
-        if (current.offlineAllowed == allowed) return true
-        if (allowed) {
-            write(accountId, token, homeId, offlineAllowed = true)
-        } else {
-            persistDenial(token) { write(accountId, token, homeId) }
+        val blocked = !allowed && (purchasesBlocked || current.purchasesBlocked)
+        if (current.offlineAllowed == allowed && current.purchasesBlocked == blocked) return true
+        when {
+            allowed -> write(accountId, token, homeId, purchaseAccess = OFFLINE_ALLOWED)
+            blocked -> persistDenial(token) { write(accountId, token, homeId, purchaseAccess = PURCHASES_BLOCKED) }
+            else -> persistDenial(token) { write(accountId, token, homeId) }
         }
         return true
     }
@@ -158,7 +175,10 @@ internal class SessionStore(
     ) {
         try {
             persist()
-        } catch (writeFailure: IOException) {
+        } catch (writeFailure: Exception) {
+            if (writeFailure !is IOException && writeFailure !is GeneralSecurityException && writeFailure !is ProviderException) {
+                throw writeFailure
+            }
             // A new process must also reject the old session if its file could not be replaced.
             rejectedToken = token
             try {
@@ -174,15 +194,15 @@ internal class SessionStore(
         accountId: Long,
         token: String?,
         homeId: Long? = null,
-        offlineAllowed: Boolean = false,
+        purchaseAccess: Int = NOT_LOADED,
     ) {
-        val encryptedToken = token?.let { encrypt(it, bindingBytes(FILE_VERSION, accountId, homeId, offlineAllowed)) }
+        val encryptedToken = token?.let { encrypt(it, bindingBytes(FILE_VERSION, accountId, homeId, purchaseAccess)) }
         writeFile(file) { stream ->
             val writer = DataOutputStream(stream)
             writer.writeInt(FILE_VERSION)
             writer.writeLong(accountId)
             writer.writeLong(homeId ?: 0L)
-            writer.writeBoolean(offlineAllowed)
+            writer.writeByte(purchaseAccess)
             writer.writeBoolean(encryptedToken != null)
             encryptedToken?.let(writer::write)
             writer.flush()
@@ -223,7 +243,7 @@ internal class SessionStore(
         version: Int,
         accountId: Long,
         homeId: Long?,
-        offlineAllowed: Boolean,
+        purchaseAccess: Int,
     ): ByteArray =
         if (version == LEGACY_FILE_VERSION) {
             ByteBuffer.allocate(Long.SIZE_BYTES).putLong(accountId).array()
@@ -233,7 +253,7 @@ internal class SessionStore(
                 .putInt(version)
                 .putLong(accountId)
                 .putLong(homeId ?: 0L)
-                .put(if (offlineAllowed) 1.toByte() else 0.toByte())
+                .put(purchaseAccess.toByte())
                 .array()
         }
 }

@@ -219,6 +219,37 @@ class AuthRepositoryTest {
         }
 
     @Test
+    fun versionTwoKeepsTheTokenAndRespectsItsOfflineAccess() =
+        runTest {
+            val store = createStore()
+            store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
+            for (allowed in listOf(false, true)) {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.ENCRYPT_MODE, checkNotNull(key))
+                val access: Byte = if (allowed) 1 else 0
+                val binding = ByteBuffer.allocate(Int.SIZE_BYTES + 2 * Long.SIZE_BYTES + 1)
+                cipher.updateAAD(
+                    binding
+                        .putInt(2)
+                        .putLong(ACCOUNT_ID)
+                        .putLong(HOME_ID)
+                        .put(access)
+                        .array(),
+                )
+                DataOutputStream(Files.newOutputStream(file)).use { writer ->
+                    writer.writeInt(2)
+                    writer.writeLong(ACCOUNT_ID)
+                    writer.writeLong(HOME_ID)
+                    writer.writeByte(access.toInt())
+                    writer.writeBoolean(true)
+                    writer.write(cipher.iv)
+                    writer.write(cipher.doFinal(FIRST_TOKEN.toByteArray()))
+                }
+                assertEquals(LocalSession(ACCOUNT_ID, FIRST_TOKEN, HOME_ID, allowed, !allowed), createStore().read())
+            }
+        }
+
+    @Test
     fun failedSessionFileReplacementCannotRestoreRevokedAccessAfterRestart() =
         runTest {
             var failWrite = false
@@ -299,6 +330,36 @@ class AuthRepositoryTest {
     }
 
     @Test
+    fun purchaseBlockIsPublishedAfterReplacingTheSessionFile() =
+        runTest {
+            lateinit var auth: AuthRepository
+            var denying = false
+            var observedWrite = false
+            val store =
+                createStore(writeFile = { path, write ->
+                    if (denying) {
+                        observedWrite = true
+                        assertFalse(auth.purchaseHomeAccess.value.blocked)
+                    }
+                    replaceSessionFile(path, write)
+                })
+            store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
+            store.confirmHome(FIRST_TOKEN, ACCOUNT_ID, HOME_ID)
+            store.setOfflineAccess(store.read(), true)
+            auth = repository(store)
+
+            denying = true
+            auth.rejectSession(FIRST_TOKEN, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
+
+            assertTrue(observedWrite)
+            assertTrue(auth.purchaseHomeAccess.value.blocked)
+            val persisted = createStore().read()
+            assertEquals(FIRST_TOKEN, persisted.token)
+            assertTrue(persisted.purchasesBlocked)
+            assertFalse(persisted.offlineAllowed)
+        }
+
+    @Test
     fun unconfiguredHomeKeepsTheSessionAndRejectsARefreshStartedBeforeRestriction() =
         runTest {
             val store = createStore()
@@ -313,11 +374,21 @@ class AuthRepositoryTest {
             repository.rejectSession(FIRST_TOKEN, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
 
             assertSame(access, repository.sessionAccess.value)
-            assertEquals(signedIn.copy(offlineAllowed = false), createStore().read())
+            val blocked = signedIn.copy(offlineAllowed = false, purchasesBlocked = true)
+            assertEquals(blocked, createStore().read())
             assertTrue(repository.purchaseHomeAccess.value.blocked)
             assertFalse(repository.setOfflineAccess(signedIn, true, earlier))
-            assertTrue(repository.setOfflineAccess(signedIn, true, repository.purchaseHomeAccess.value))
-            assertFalse(repository.purchaseHomeAccess.value.blocked)
+            val offline = repository(createStore(), check = { AuthApiResult.Unavailable })
+            assertEquals(AuthOutcome.SERVER_UNAVAILABLE, offline.checkSession())
+            val online =
+                repository(createStore(), check = {
+                    AuthApiResult.Success(SessionResponse(ACCOUNT_ID, HOME_ID, AccountRole.ADMINISTRATOR, Instant.MAX))
+                })
+            assertEquals(AuthOutcome.SIGNED_IN, online.checkSession())
+            assertEquals(blocked, online.purchaseSession())
+            assertTrue(online.purchaseHomeAccess.value.blocked)
+            assertTrue(online.setOfflineAccess(blocked, true, online.purchaseHomeAccess.value))
+            assertFalse(online.purchaseHomeAccess.value.blocked)
             assertEquals(signedIn, createStore().read())
         }
 }

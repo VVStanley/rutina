@@ -36,6 +36,7 @@ MonthValue = Annotated[
     str, StringConstraints(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$"), AfterValidator(validate_month)
 ]
 SyncRevision = Annotated[int, Field(strict=True, ge=0, le=MAX_AMOUNT_KOPECKS)]
+MAX_CALENDAR_MONTHS = date.max.year * 12
 
 
 class CreatePurchaseRequest(BaseModel):
@@ -130,8 +131,10 @@ class PurchaseSyncCursorInput(BaseModel):
 
 
 class PurchaseSyncInput(BaseModel):
-    cursors: list[PurchaseSyncCursorInput] = Field(default_factory=list)
-    retained_months: list[MonthValue] = Field(default_factory=list)
+    cursors: list[PurchaseSyncCursorInput] = Field(
+        default_factory=list, max_length=MAX_CALENDAR_MONTHS
+    )
+    retained_months: list[MonthValue] = Field(default_factory=list, max_length=MAX_CALENDAR_MONTHS)
     requested_month: MonthValue | None = None
 
     def request(self) -> PurchaseSyncRequest:

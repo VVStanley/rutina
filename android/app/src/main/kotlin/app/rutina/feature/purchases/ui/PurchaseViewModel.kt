@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import app.rutina.core.network.ErrorCode
+import app.rutina.feature.auth.data.PurchaseHomeAccess
 import app.rutina.feature.auth.data.SessionAccess
 import app.rutina.feature.purchases.data.ConfirmedPurchase
 import app.rutina.feature.purchases.data.NewPurchase
@@ -20,8 +21,6 @@ import app.rutina.feature.purchases.data.orderedPurchases
 import app.rutina.feature.purchases.data.recentPurchaseMonths
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -61,7 +60,9 @@ internal data class EditConflict(
 internal sealed interface Deletion {
     data object Confirm : Deletion
 
-    data object Submitting : Deletion
+    data class Submitting(
+        val admitted: Boolean = false,
+    ) : Deletion
 
     data class Unknown(
         val submissionId: UUID,
@@ -139,6 +140,7 @@ internal data class PurchaseState(
     val currentMonth: YearMonth? = null,
     val periodStamps: Map<YearMonth, Instant> = emptyMap(),
     val syncGeneration: UUID? = null,
+    val syncRevision: Long? = null,
 ) {
     val listStamp: Instant? get() = selectedMonth?.let(periodStamps::get) ?: refreshedAt.takeIf { selectedMonth == null }
 
@@ -183,7 +185,17 @@ internal class PurchaseViewModel(
 
     init {
         viewModelScope.launch { sessionAccess.collect { synchronizeSession() } }
-        viewModelScope.launch { repository.homeAccess.collect { if (it.blocked && hasAccess()) blockHome() } }
+        viewModelScope.launch {
+            var epoch = repository.homeAccess.value.epoch
+            repository.homeAccess.collect {
+                val changed = epoch !== it.epoch
+                epoch = it.epoch
+                if (hasAccess() && (it.blocked || changed)) {
+                    blockHome()
+                    if (!it.blocked) refresh()
+                }
+            }
+        }
     }
 
     fun refresh() {
@@ -195,37 +207,16 @@ internal class PurchaseViewModel(
         listJob =
             viewModelScope.launch {
                 repository.refresh(
-                    loadCached = mutableState.value.refreshedAt == null,
+                    loadCached = true,
                     onCached = { snapshot ->
-                        if (hasAccess() && !repository.homeAccess.value.blocked) {
-                            val wasBlocked = mutableState.value.homeNotConfigured
-                            mutableState.update {
-                                it
-                                    .withSnapshot(snapshot, orderedPurchases(it.purchases + snapshot.purchases))
-                                    .copy(homeNotConfigured = false)
-                            }
-                            if (wasBlocked) resumeAfterHomeRefresh()
-                        }
+                        if (hasAccess()) publishSnapshot(snapshot, fromNetwork = false)
                     },
                     requestedMonth = requestedMonth,
                 ) { (result) ->
                     ensureActiveSession()
                     when (result) {
                         is PurchaseResult.Success -> {
-                            val snapshot = result.value
-                            val previous = mutableState.value
-                            val generationChanged =
-                                previous.syncGeneration != null && previous.syncGeneration != snapshot.position.generation
-                            if (generationChanged) blockHome()
-                            mutableState.update {
-                                it.withSnapshot(snapshot).copy(
-                                    page = it.page.afterListRefresh(snapshot.purchases),
-                                    refreshing = false,
-                                    homeNotConfigured = false,
-                                    cacheWriteFailed = false,
-                                )
-                            }
-                            if (previous.homeNotConfigured || generationChanged) resumeAfterHomeRefresh()
+                            publishSnapshot(result.value, fromNetwork = true)
                         }
 
                         PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED) -> {
@@ -243,6 +234,30 @@ internal class PurchaseViewModel(
             }
     }
 
+    private fun publishSnapshot(
+        snapshot: PurchaseSnapshot,
+        fromNetwork: Boolean,
+    ) {
+        val previous = mutableState.value
+        val next = previous.withSnapshot(snapshot)
+        val generationChanged = previous.syncGeneration != null && previous.syncGeneration != next.syncGeneration
+        val samePosition =
+            previous.refreshedAt == next.refreshedAt && previous.periodStamps == next.periodStamps &&
+                previous.syncGeneration == next.syncGeneration && previous.syncRevision == next.syncRevision
+        // A failed Room write leaves the confirmed result in memory until the next applied exchange.
+        if (!fromNetwork && previous.cacheWriteFailed && samePosition) return
+        if (generationChanged) blockHome()
+        mutableState.update {
+            it.withSnapshot(snapshot).copy(
+                page = it.page.afterListRefresh(snapshot.purchases),
+                refreshing = it.refreshing && !fromNetwork,
+                homeNotConfigured = false,
+                cacheWriteFailed = false,
+            )
+        }
+        if (previous.homeNotConfigured || generationChanged) resumeAfterHomeRefresh()
+    }
+
     fun selectMonth(month: YearMonth?) {
         if (month == mutableState.value.selectedMonth) return
         mutableState.update { it.copy(selectedMonth = month) }
@@ -258,7 +273,7 @@ internal class PurchaseViewModel(
                 page =
                     when (val page = state.page) {
                         is PurchasePage.Form -> page.withoutHomeData()
-                        is PurchasePage.Detail -> PurchasePage.Detail(page.id)
+                        is PurchasePage.Detail -> page.withoutHomeData()
                         else -> page
                     },
                 suspendedForm = state.suspendedForm?.withoutHomeData(),
@@ -306,7 +321,7 @@ internal class PurchaseViewModel(
 
     fun closeDetail() {
         val detail = detail() ?: return
-        if (detail.deletion == Deletion.Submitting) return
+        if (detail.deletion is Deletion.Submitting) return
         detailsJob?.cancel()
         mutableState.update { it.copy(page = PurchasePage.List) }
     }
@@ -322,7 +337,7 @@ internal class PurchaseViewModel(
     private fun loadDetails(afterRefresh: PurchaseMessage? = null) {
         if (!hasAccess() || mutableState.value.homeNotConfigured) return
         val detail = detail() ?: return
-        if (detail.loading || detail.deletion != null) return
+        if (detail.loading || detail.deletion != null || detail.message == PurchaseMessage.RESULT_UNAVAILABLE) return
         updateDetail { it.copy(loading = true, details = null, message = null) }
         detailsJob =
             viewModelScope.launch {
@@ -377,13 +392,15 @@ internal class PurchaseViewModel(
         val page = detail() ?: return
         val details = page.details ?: return
         if (page.deletion != Deletion.Confirm || !details.canDelete) return
-        updateDetail { it.copy(deletion = Deletion.Submitting) }
+        val home = repository.homeAccess.value
+        updateDetail { it.copy(deletion = Deletion.Submitting()) }
         saveJob =
             viewModelScope.launch {
-                val result = repository.issueSubmission()
+                val result = repository.issueSubmission(home)
                 ensureActiveSession()
+                if (repository.homeAccess.value !== home) return@launch
                 when (result) {
-                    is PurchaseResult.Success -> submitDelete(details, result.value, checking = false)
+                    is PurchaseResult.Success -> submitDelete(details, result.value, checking = false, home)
                     else -> updateDetail { it.copy(deletion = null, message = result.connectionMessage()) }
                 }
             }
@@ -394,15 +411,24 @@ internal class PurchaseViewModel(
         val page = detail() ?: return
         val pending = page.deletion as? Deletion.Unknown ?: return
         val details = page.details ?: return
-        updateDetail { it.copy(deletion = Deletion.Submitting) }
-        saveJob = viewModelScope.launch { submitDelete(details, pending.submissionId, checking = true) }
+        val home = repository.homeAccess.value
+        updateDetail { it.copy(deletion = Deletion.Submitting(admitted = true)) }
+        saveJob = viewModelScope.launch { submitDelete(details, pending.submissionId, checking = true, home) }
     }
 
     private suspend fun submitDelete(
         details: PurchaseDetails,
         submissionId: UUID,
         checking: Boolean,
-    ) = repository.delete(details.purchase.id, details.version, submissionId, details.generation) { (result, cacheWriteFailed) ->
+        home: PurchaseHomeAccess,
+    ) = repository.delete(
+        details.purchase.id,
+        details.version,
+        submissionId,
+        details.generation,
+        home,
+        onAdmitted = { updateDetail { it.copy(deletion = Deletion.Submitting(admitted = true)) } },
+    ) { (result, cacheWriteFailed) ->
         ensureActiveSession()
         recordCacheWriteFailure(cacheWriteFailed)
         when (result) {
@@ -590,49 +616,50 @@ internal class PurchaseViewModel(
         updateForm { it.copy(loadingOptions = true) }
         optionsJob =
             viewModelScope.launch {
-                val result = repository.form()
-                ensureActiveSession()
-                when (result) {
-                    is PurchaseResult.Success -> {
-                        updateForm { form ->
-                            val options = result.value
-                            val draft = form.draft
-                            val recipientMissing =
-                                draft.recipientId?.let { id -> options.recipients.none { it.id == id } } == true
-                            val datesAvailable = options.accountingStartsOn <= options.today
-                            val message =
-                                form.message?.takeUnless {
-                                    it == PurchaseMessage.OPTIONS_FAILED || it == PurchaseMessage.HOME_NOT_CONFIGURED
-                                }
-                            form.copy(
-                                options = options,
-                                loadingOptions = false,
-                                datePickerOpen = openDatePicker && datesAvailable,
-                                recipientNeedsChoice = form.recipientNeedsChoice || recipientMissing,
-                                draft =
-                                    draft.copy(
-                                        date = draft.date ?: options.today,
-                                        categoryId = draft.categoryId?.takeIf { id -> options.categories.any { it.id == id } },
-                                        recipientId = if (recipientMissing) null else draft.recipientId,
-                                    ),
-                                message =
-                                    when {
-                                        openDatePicker && !datesAvailable -> PurchaseMessage.DATE_INVALID
-                                        recipientMissing && message == null -> PurchaseMessage.RECIPIENT_UNAVAILABLE
-                                        else -> message
-                                    },
-                            )
+                repository.form { result ->
+                    ensureActiveSession()
+                    when (result) {
+                        is PurchaseResult.Success -> {
+                            updateForm { form ->
+                                val options = result.value
+                                val draft = form.draft
+                                val recipientMissing =
+                                    draft.recipientId?.let { id -> options.recipients.none { it.id == id } } == true
+                                val datesAvailable = options.accountingStartsOn <= options.today
+                                val message =
+                                    form.message?.takeUnless {
+                                        it == PurchaseMessage.OPTIONS_FAILED || it == PurchaseMessage.HOME_NOT_CONFIGURED
+                                    }
+                                form.copy(
+                                    options = options,
+                                    loadingOptions = false,
+                                    datePickerOpen = openDatePicker && datesAvailable,
+                                    recipientNeedsChoice = form.recipientNeedsChoice || recipientMissing,
+                                    draft =
+                                        draft.copy(
+                                            date = draft.date ?: options.today,
+                                            categoryId = draft.categoryId?.takeIf { id -> options.categories.any { it.id == id } },
+                                            recipientId = if (recipientMissing) null else draft.recipientId,
+                                        ),
+                                    message =
+                                        when {
+                                            openDatePicker && !datesAvailable -> PurchaseMessage.DATE_INVALID
+                                            recipientMissing && message == null -> PurchaseMessage.RECIPIENT_UNAVAILABLE
+                                            else -> message
+                                        },
+                                )
+                            }
                         }
-                    }
 
-                    else -> {
-                        val message = result.optionsMessage()
-                        updateForm {
-                            it.copy(
-                                loadingOptions = false,
-                                options = it.options.takeIf { openDatePicker && message == PurchaseMessage.OPTIONS_FAILED },
-                                message = message,
-                            )
+                        else -> {
+                            val message = result.optionsMessage()
+                            updateForm {
+                                it.copy(
+                                    loadingOptions = false,
+                                    options = it.options.takeIf { openDatePicker && message == PurchaseMessage.OPTIONS_FAILED },
+                                    message = message,
+                                )
+                            }
                         }
                     }
                 }
@@ -669,13 +696,15 @@ internal class PurchaseViewModel(
 
             else -> {
                 val purchase = NewPurchase(draft.name.trim(), amount, date, category, draft.recipientId, draft.comment.trim())
+                val home = repository.homeAccess.value
                 updateForm { it.copy(submitting = true, message = null) }
                 saveJob =
                     viewModelScope.launch {
-                        val result = repository.issueSubmission()
+                        val result = repository.issueSubmission(home)
                         ensureActiveSession()
+                        if (repository.homeAccess.value !== home) return@launch
                         when (result) {
-                            is PurchaseResult.Success -> submit(PendingPurchase(result.value, purchase), checking = false)
+                            is PurchaseResult.Success -> submit(PendingPurchase(result.value, purchase), checking = false, home)
                             else -> show(result.connectionMessage())
                         }
                     }
@@ -688,8 +717,9 @@ internal class PurchaseViewModel(
         val current = form() ?: return
         val pending = current.pending ?: return
         if (current.submitting) return
+        val home = repository.homeAccess.value
         updateForm { it.copy(submitting = true) }
-        saveJob = viewModelScope.launch { submit(pending, checking = true) }
+        saveJob = viewModelScope.launch { submit(pending, checking = true, home) }
     }
 
     fun startNewAfterUnknown() {
@@ -702,17 +732,28 @@ internal class PurchaseViewModel(
     private suspend fun submit(
         pending: PendingPurchase,
         checking: Boolean,
+        home: PurchaseHomeAccess,
     ) {
         val baseline = form()?.baseline
-        val onResult: suspend (PurchaseOperationResult<ConfirmedPurchase>) -> Unit = { (result, cacheWriteFailed) ->
+        val onAdmitted: () -> Unit = { updateForm { it.copy(pending = pending) } }
+        val onResult: (PurchaseOperationResult<ConfirmedPurchase>) -> Unit = { (result, cacheWriteFailed) ->
             ensureActiveSession()
             recordCacheWriteFailure(cacheWriteFailed)
             handleSubmitResult(result, baseline, pending, checking)
         }
         if (baseline == null) {
-            repository.create(pending.id, pending.purchase, onResult)
+            repository.create(pending.id, pending.purchase, home, onAdmitted, onResult)
         } else {
-            repository.edit(baseline.purchase.id, baseline.version, pending.id, pending.purchase, baseline.generation, onResult)
+            repository.edit(
+                baseline.purchase.id,
+                baseline.version,
+                pending.id,
+                pending.purchase,
+                baseline.generation,
+                home,
+                onAdmitted,
+                onResult,
+            )
         }
     }
 
@@ -820,7 +861,7 @@ internal class PurchaseViewModel(
     }
 
     private fun show(message: PurchaseMessage) {
-        updateForm { it.copy(submitting = false, message = message) }
+        updateForm { it.copy(submitting = false, pending = null, message = message) }
     }
 
     private fun synchronizeSession() {
@@ -836,8 +877,7 @@ internal class PurchaseViewModel(
 
     private fun hasAccess(): Boolean = sessionAccess.value === activeAccess && activeAccess.rejection == null
 
-    private suspend fun ensureActiveSession() {
-        currentCoroutineContext().ensureActive()
+    private fun ensureActiveSession() {
         if (!hasAccess()) throw CancellationException("Purchase session ended")
     }
 
@@ -867,16 +907,14 @@ internal class PurchaseViewModel(
     }
 }
 
-private fun PurchaseState.withSnapshot(
-    snapshot: PurchaseSnapshot,
-    rows: List<Purchase> = snapshot.purchases,
-): PurchaseState =
+private fun PurchaseState.withSnapshot(snapshot: PurchaseSnapshot): PurchaseState =
     copy(
-        purchases = rows,
+        purchases = snapshot.purchases,
         refreshedAt = snapshot.refreshedAt,
         currentMonth = snapshot.position.currentMonth,
         periodStamps = snapshot.position.periods.associate { it.month to it.refreshedAt },
         syncGeneration = snapshot.position.generation,
+        syncRevision = snapshot.position.revision,
     )
 
 private fun PurchasePage.Form.requiringCurrentPurchase(): PurchasePage.Form =
@@ -896,11 +934,18 @@ private fun PurchasePage.Form.withoutHomeData(): PurchasePage.Form =
         conflict = null,
         earlierDraft = earlierDraft?.copy(options = null),
         lastRejectedDraft = lastRejectedDraft?.copy(options = null),
-        message = if (uncertain || submitting) PurchaseMessage.RESULT_UNAVAILABLE else PurchaseMessage.HOME_NOT_CONFIGURED,
+        message = if (uncertain) PurchaseMessage.RESULT_UNAVAILABLE else PurchaseMessage.HOME_NOT_CONFIGURED,
     )
 
+private fun PurchasePage.Detail.withoutHomeData(): PurchasePage.Detail {
+    val uncertain =
+        deletion is Deletion.Unknown || (deletion as? Deletion.Submitting)?.admitted == true ||
+            message == PurchaseMessage.RESULT_UNAVAILABLE
+    return PurchasePage.Detail(id, message = PurchaseMessage.RESULT_UNAVAILABLE.takeIf { uncertain })
+}
+
 private fun PurchasePage.afterListRefresh(purchases: List<Purchase>): PurchasePage {
-    if (this !is PurchasePage.Detail || details == null || deletion == Deletion.Submitting || deletion is Deletion.Unknown) {
+    if (this !is PurchasePage.Detail || details == null || deletion is Deletion.Submitting || deletion is Deletion.Unknown) {
         return this
     }
     val current = purchases.find { it.id == id }

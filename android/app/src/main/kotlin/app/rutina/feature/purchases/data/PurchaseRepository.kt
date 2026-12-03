@@ -2,6 +2,7 @@ package app.rutina.feature.purchases.data
 
 import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.LocalSession
+import app.rutina.feature.auth.data.PurchaseAccessEpoch
 import app.rutina.feature.auth.data.PurchaseHomeAccess
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -38,6 +39,7 @@ internal class PurchaseRepository(
 
     private data class CompletedRefresh(
         val access: LocalSession,
+        val homeEpoch: PurchaseAccessEpoch,
         val month: YearMonth?,
         val result: PurchaseResult<Unit>,
     )
@@ -46,21 +48,28 @@ internal class PurchaseRepository(
         loadCached: Boolean,
         onCached: (PurchaseSnapshot) -> Unit,
         requestedMonth: YearMonth? = null,
-        onResult: suspend (PurchaseOperationResult<PurchaseSnapshot>) -> Unit,
+        onResult: (PurchaseOperationResult<PurchaseSnapshot>) -> Unit,
     ) {
         val observed = completedRefresh
-        ordered(onResult) { access ->
-            if (access.offlineAllowed && !homeAccess.value.blocked) {
+        ordered(onResult, reportStale = true) { access, expectedHome ->
+            if (access.offlineAllowed && !expectedHome.blocked) {
                 if (requestedMonth != null) cacheOperation("viewed") { cache.viewed(access.owner(), requestedMonth, now()) }
                 if (loadCached) {
                     val snapshot = cacheOperation("read") { cache.read(access.owner()) }
-                    if (snapshot?.refreshedAt != null && session() == access && !homeAccess.value.blocked) onCached(snapshot)
+                    if (snapshot?.refreshedAt != null && session() == access) {
+                        synchronized(homeAccess) {
+                            if (homeAccess.value === expectedHome) onCached(snapshot)
+                        }
+                    }
                 }
             }
-            val shared = completedRefresh?.takeIf { it !== observed && it.access.matches(access) && it.month == requestedMonth }
+            val shared =
+                completedRefresh?.takeIf {
+                    it !== observed && it.access.matches(access) && it.homeEpoch === expectedHome.epoch && it.month == requestedMonth
+                }
             val result =
-                shared?.result ?: synchronize(access, requestedMonth).also {
-                    completedRefresh = CompletedRefresh(access, requestedMonth, it)
+                shared?.result ?: synchronize(access, expectedHome, requestedMonth).also {
+                    completedRefresh = CompletedRefresh(access, expectedHome.epoch, requestedMonth, it)
                 }
             val snapshot: PurchaseResult<PurchaseSnapshot> =
                 when (result) {
@@ -91,23 +100,20 @@ internal class PurchaseRepository(
 
     suspend fun retryBackgroundRefresh(): Boolean {
         if (session() == null) return false
-        var retry = false
-        refresh(loadCached = false, onCached = {}) { (result) ->
-            retry =
-                when (result) {
-                    is PurchaseResult.Rejected -> result.code == ErrorCode.DATABASE_UNAVAILABLE || result.code == ErrorCode.INTERNAL_ERROR
-                    PurchaseResult.Unavailable, PurchaseResult.Unknown -> session() != null
-                    is PurchaseResult.Success -> false
-                }
+        var result: PurchaseResult<PurchaseSnapshot> = PurchaseResult.Unavailable
+        refresh(loadCached = false, onCached = {}) { result = it.result }
+        return when (val outcome = result) {
+            is PurchaseResult.Rejected -> outcome.code == ErrorCode.DATABASE_UNAVAILABLE || outcome.code == ErrorCode.INTERNAL_ERROR
+            PurchaseResult.Unavailable, PurchaseResult.Unknown -> session() != null
+            is PurchaseResult.Success -> false
         }
-        return retry
     }
 
     private suspend fun synchronize(
         access: LocalSession,
+        expectedHome: PurchaseHomeAccess,
         requestedMonth: YearMonth?,
     ): PurchaseResult<Unit> {
-        val expectedHome = homeAccess.value
         val owner = access.owner()
         val position = cacheOperation("position") { cache.position(owner) } ?: return PurchaseResult.Unavailable
         val request = position.request(owner, access.offlineAllowed && !expectedHome.blocked, requestedMonth, now())
@@ -122,7 +128,6 @@ internal class PurchaseRepository(
             }
 
             is PurchaseResult.Rejected -> {
-                if (result.code == ErrorCode.PURCHASE_HOME_NOT_CONFIGURED) setOfflineAccess(access, false, expectedHome)
                 result
             }
 
@@ -136,31 +141,46 @@ internal class PurchaseRepository(
         }
     }
 
-    suspend fun form(): PurchaseResult<PurchaseOptions> = requestWhileConfigured(remote::form)
-
-    suspend fun issueSubmission(): PurchaseResult<UUID> = requestWhileConfigured(remote::issueSubmission)
-
-    private suspend fun <T> requestWhileConfigured(call: suspend () -> PurchaseResult<T>): PurchaseResult<T> {
-        val access = session() ?: return PurchaseResult.Unavailable
+    suspend fun form(onResult: (PurchaseResult<PurchaseOptions>) -> Unit) {
+        val access = session()
         val expectedHome = homeAccess.value
+        val result = requestWhileConfigured(access, expectedHome, remote::form)
+        currentCoroutineContext().ensureActive()
+        synchronized(homeAccess) {
+            if (homeAccess.value.epoch === expectedHome.epoch) onResult(currentResult(expectedHome, result))
+        }
+    }
+
+    suspend fun issueSubmission(expectedHome: PurchaseHomeAccess): PurchaseResult<UUID> {
+        val result = requestWhileConfigured(session(), expectedHome, remote::issueSubmission)
+        currentCoroutineContext().ensureActive()
+        return result
+    }
+
+    private suspend fun <T> requestWhileConfigured(
+        access: LocalSession?,
+        expectedHome: PurchaseHomeAccess,
+        call: suspend () -> PurchaseResult<T>,
+    ): PurchaseResult<T> {
+        if (access == null) return PurchaseResult.Unavailable
+        if (homeAccess.value !== expectedHome) return currentResult(expectedHome, PurchaseResult.Unavailable)
         if (expectedHome.blocked) return PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
         val result = call()
         if (!isCurrent(access)) return PurchaseResult.Unavailable
-        if (homeAccess.value !== expectedHome && result is PurchaseResult.Success) return PurchaseResult.Unavailable
-        return result
+        return currentResult(expectedHome, result)
     }
 
     suspend fun details(
         purchaseId: Long,
-        onResult: suspend (PurchaseOperationResult<PurchaseDetails>) -> Unit,
-    ) = ordered(onResult) { access ->
-        if (homeAccess.value.blocked) {
+        onResult: (PurchaseOperationResult<PurchaseDetails>) -> Unit,
+    ) = ordered(onResult) { access, expectedHome ->
+        if (expectedHome.blocked) {
             return@ordered PurchaseOperationResult(
                 PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED),
             )
         }
         val result = remote.details(purchaseId)
-        if (!isCurrent(access) || (homeAccess.value.blocked && result is PurchaseResult.Success)) {
+        if (!isCurrent(access) || homeAccess.value !== expectedHome) {
             return@ordered PurchaseOperationResult(PurchaseResult.Unavailable)
         }
         val cached =
@@ -175,15 +195,12 @@ internal class PurchaseRepository(
     suspend fun create(
         id: UUID,
         purchase: NewPurchase,
-        onResult: suspend (PurchaseOperationResult<ConfirmedPurchase>) -> Unit,
-    ) = ordered(onResult) { access ->
-        if (homeAccess.value.blocked) {
-            return@ordered PurchaseOperationResult(
-                PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED),
-            )
-        }
+        expectedHome: PurchaseHomeAccess,
+        onAdmitted: () -> Unit,
+        onResult: (PurchaseOperationResult<ConfirmedPurchase>) -> Unit,
+    ) = mutate(expectedHome, onAdmitted, onResult) { access, home ->
         val result = remote.create(id, purchase)
-        finishMutation(access, result) { ConfirmedPurchase(it.id, it) }
+        finishMutation(access, home, result) { ConfirmedPurchase(it.id, it) }
     }
 
     suspend fun edit(
@@ -192,15 +209,12 @@ internal class PurchaseRepository(
         id: UUID,
         purchase: NewPurchase,
         expectedGeneration: UUID?,
-        onResult: suspend (PurchaseOperationResult<ConfirmedPurchase>) -> Unit,
-    ) = ordered(onResult) { access ->
-        if (homeAccess.value.blocked) {
-            return@ordered PurchaseOperationResult(
-                PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED),
-            )
-        }
+        expectedHome: PurchaseHomeAccess,
+        onAdmitted: () -> Unit,
+        onResult: (PurchaseOperationResult<ConfirmedPurchase>) -> Unit,
+    ) = mutate(expectedHome, onAdmitted, onResult) { access, home ->
         val result = remote.edit(purchaseId, expectedVersion, id, purchase, expectedGeneration)
-        finishMutation(access, result, missingId = purchaseId) { ConfirmedPurchase(purchaseId, it.details?.purchase) }
+        finishMutation(access, home, result, missingId = purchaseId) { ConfirmedPurchase(purchaseId, it.details?.purchase) }
     }
 
     suspend fun delete(
@@ -208,38 +222,95 @@ internal class PurchaseRepository(
         expectedVersion: Long,
         id: UUID,
         expectedGeneration: UUID?,
-        onResult: suspend (PurchaseOperationResult<ConfirmedPurchase>) -> Unit,
-    ) = ordered(onResult) { access ->
-        if (homeAccess.value.blocked) {
-            return@ordered PurchaseOperationResult(
-                PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED),
-            )
-        }
+        expectedHome: PurchaseHomeAccess,
+        onAdmitted: () -> Unit,
+        onResult: (PurchaseOperationResult<ConfirmedPurchase>) -> Unit,
+    ) = mutate(expectedHome, onAdmitted, onResult) { access, home ->
         val result = remote.delete(purchaseId, expectedVersion, id, expectedGeneration)
-        finishMutation(access, result, missingId = purchaseId) { ConfirmedPurchase(purchaseId, null) }
+        finishMutation(access, home, result, missingId = purchaseId) { ConfirmedPurchase(purchaseId, null) }
+    }
+
+    private suspend fun mutate(
+        expectedHome: PurchaseHomeAccess,
+        onAdmitted: () -> Unit,
+        onResult: (PurchaseOperationResult<ConfirmedPurchase>) -> Unit,
+        operation: suspend (LocalSession, PurchaseHomeAccess) -> PurchaseOperationResult<ConfirmedPurchase>,
+    ) = ordered(onResult, expectedHome) { access, home ->
+        currentCoroutineContext().ensureActive()
+        val admitted =
+            synchronized(homeAccess) {
+                if (homeAccess.value !== home || home.blocked) {
+                    false
+                } else {
+                    onAdmitted()
+                    true
+                }
+            }
+        if (admitted) {
+            operation(access, home)
+        } else {
+            PurchaseOperationResult(PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED))
+        }
     }
 
     private suspend fun <T> ordered(
-        onResult: suspend (PurchaseOperationResult<T>) -> Unit,
-        operation: suspend (LocalSession) -> PurchaseOperationResult<T>,
+        onResult: (PurchaseOperationResult<T>) -> Unit,
+        initiatedHome: PurchaseHomeAccess? = null,
+        reportStale: Boolean = false,
+        operation: suspend (LocalSession, PurchaseHomeAccess) -> PurchaseOperationResult<T>,
     ) {
         val expected = session()
+        val home = initiatedHome ?: homeAccess.value
         operations.withLock {
             val current = session()?.takeIf { expected != null && it.matches(expected) }
+            val activeHome = homeAccess.value
             val result =
-                if (current == null) PurchaseOperationResult(PurchaseResult.Unavailable) else operation(current)
+                if (current == null || activeHome.epoch !== home.epoch || (initiatedHome != null && activeHome !== home)) {
+                    PurchaseOperationResult(PurchaseResult.Unavailable)
+                } else {
+                    operation(current, activeHome)
+                }
             currentCoroutineContext().ensureActive()
-            onResult(result)
+            synchronized(homeAccess) {
+                if (reportStale || homeAccess.value.epoch === home.epoch) {
+                    val published = currentResult(home, result.result)
+                    onResult(if (published === result.result) result else PurchaseOperationResult(published))
+                }
+            }
+        }
+    }
+
+    private fun <T> currentResult(
+        expected: PurchaseHomeAccess,
+        result: PurchaseResult<T>,
+    ): PurchaseResult<T> {
+        val current = homeAccess.value
+        val stale = current.epoch !== expected.epoch
+        return when {
+            current.blocked && (stale || result is PurchaseResult.Success) -> {
+                PurchaseResult.Rejected(
+                    ErrorCode.PURCHASE_HOME_NOT_CONFIGURED,
+                )
+            }
+
+            stale -> {
+                PurchaseResult.Unavailable
+            }
+
+            else -> {
+                result
+            }
         }
     }
 
     private suspend fun <T> finishMutation(
         access: LocalSession,
+        expectedHome: PurchaseHomeAccess,
         result: PurchaseResult<T>,
         missingId: Long? = null,
         confirmed: (T) -> ConfirmedPurchase,
     ): PurchaseOperationResult<ConfirmedPurchase> {
-        if (!isCurrent(access) || (homeAccess.value.blocked && result is PurchaseResult.Success)) {
+        if (!isCurrent(access) || homeAccess.value !== expectedHome) {
             return PurchaseOperationResult(PurchaseResult.Unavailable)
         }
         return when (result) {

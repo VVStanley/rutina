@@ -924,7 +924,7 @@ class PurchaseViewModelTest {
             remote.deleteReply = { pendingDelete.await() }
             viewModel.checkDeleteResult()
             runCurrent()
-            assertEquals(Deletion.Submitting, currentDetail().deletion)
+            assertEquals(Deletion.Submitting(admitted = true), currentDetail().deletion)
 
             revokeAccess()
             pendingDelete.complete(PurchaseResult.Success(Unit))
@@ -983,6 +983,100 @@ class PurchaseViewModelTest {
         }
 
     @Test
+    fun lateSnapshotCannotReopenPurchasesAfterHomeAccessIsBlocked() =
+        runTest(dispatcher) {
+            val permissions = MutableStateFlow(PurchaseHomeAccess())
+            val repository = newRepository(permissions)
+            viewModel = PurchaseViewModel(repository, sessionAccess)
+            val readStarted = CompletableDeferred<Unit>()
+            val finishRead = CompletableDeferred<Unit>()
+            cache.beforeRead = {
+                readStarted.complete(Unit)
+                finishRead.await()
+            }
+            remote.listResult = { PurchaseResult.Success(listOf(ITEM)) }
+            viewModel.openList()
+            runCurrent()
+            assertTrue(readStarted.isCompleted)
+
+            remote.formResult = {
+                session = session.copy(offlineAllowed = false, purchasesBlocked = true)
+                permissions.value = PurchaseHomeAccess(blocked = true)
+                PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
+            }
+            val formRequest = launch { repository.form { error("Late form result") } }
+            runCurrent()
+            assertTrue(formRequest.isCompleted)
+            assertTrue(viewModel.state.value.homeNotConfigured)
+
+            finishRead.complete(Unit)
+            runCurrent()
+            assertTrue(viewModel.state.value.homeNotConfigured)
+            assertTrue(
+                viewModel.state.value.purchases
+                    .isEmpty(),
+            )
+            assertFalse(viewModel.state.value.refreshing)
+        }
+
+    @Test
+    fun detailsAreNotPublishedIfAccessIsBlockedDuringTheCacheWrite() =
+        runTest(dispatcher) {
+            val permissions = MutableStateFlow(PurchaseHomeAccess())
+            val repository = newRepository(permissions)
+            val writeStarted = CompletableDeferred<Unit>()
+            val finishWrite = CompletableDeferred<Unit>()
+            cache.beforeSave = {
+                writeStarted.complete(Unit)
+                finishWrite.await()
+            }
+            remote.detailResult = PurchaseResult.Success(PurchaseDetails(ITEM, 1L, true))
+            val request = launch { repository.details(ITEM.id) { error("Late details result") } }
+            runCurrent()
+            assertTrue(writeStarted.isCompleted)
+
+            permissions.value = PurchaseHomeAccess(blocked = true)
+            finishWrite.complete(Unit)
+            runCurrent()
+            assertTrue(request.isCompleted)
+        }
+
+    @Test
+    fun offlineReturnUsesBackgroundSnapshotAndForgetsTheRemovedArchiveMonth() =
+        runTest(dispatcher) {
+            val repository = newRepository()
+            viewModel = PurchaseViewModel(repository, sessionAccess)
+            cache.emulatePositions = true
+            val removed = ITEM.copy(id = ITEM.id + 1)
+            val archiveMonth = YearMonth.from(TODAY).minusMonths(3)
+            val archive = ITEM.copy(id = ITEM.id + 2, purchasedOn = archiveMonth.atDay(1))
+            val changed = ITEM.copy(amountKopecks = ITEM.amountKopecks + 10)
+            remote.listResult = { PurchaseResult.Success(listOf(ITEM, removed, archive)) }
+            viewModel.openList()
+            runCurrent()
+            viewModel.selectMonth(archiveMonth)
+            runCurrent()
+            assertEquals(listOf(archive), viewModel.state.value.displayedPurchases)
+
+            remote.generation = UUID(0, 2)
+            remote.stamp = STAMP.plusSeconds(60)
+            remote.listResult = { PurchaseResult.Success(listOf(changed)) }
+            assertFalse(repository.retryBackgroundRefresh())
+            remote.listResult = { PurchaseResult.Unavailable }
+            viewModel.refresh()
+            runCurrent()
+
+            val state = viewModel.state.value
+            assertTrue(state.refreshFailed)
+            assertEquals(listOf(changed), state.purchases)
+            assertEquals(remote.stamp, state.refreshedAt)
+            assertEquals(remote.generation, state.syncGeneration)
+            assertFalse(archiveMonth in state.periodStamps)
+            assertNull(state.listStamp)
+            assertTrue(state.displayedPurchases.isEmpty())
+        }
+
+    @Test
     fun reviewFirstPurchaseInNewMonthAppearsAfterSave() =
         runTest(dispatcher) {
             cache.emulatePositions = true
@@ -1031,6 +1125,71 @@ class PurchaseViewModelTest {
             assertTrue("A changed generation does not prove the uncertain create was rolled back", currentForm().uncertain)
         }
 
+    @Test
+    fun denialWhileIssuingSubmissionKeepsTheDraftReadyToSaveAfterRecovery() =
+        runTest(dispatcher) {
+            val permissions = MutableStateFlow(PurchaseHomeAccess())
+            val repository = newRepository(permissions)
+            viewModel = PurchaseViewModel(repository, sessionAccess)
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            val draft = currentForm().draft
+            remote.issueReply = {
+                permissions.value = PurchaseHomeAccess(blocked = true)
+                PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
+            }
+
+            viewModel.save()
+            runCurrent()
+            assertTrue(remote.creates.isEmpty())
+            assertTrue(viewModel.state.value.homeNotConfigured)
+            assertEquals(PurchaseMessage.HOME_NOT_CONFIGURED, currentForm().message)
+
+            viewModel.refresh()
+            runCurrent()
+            assertFalse(viewModel.state.value.homeNotConfigured)
+            assertFalse(currentForm().uncertain)
+            assertEquals(draft, currentForm().draft)
+            assertEquals(OPTIONS, currentForm().options)
+            assertTrue(remote.creates.isEmpty())
+        }
+
+    @Test
+    fun offlineReturnPreservesUnknownDeleteWarningAfterBackgroundGenerationChange() =
+        runTest(dispatcher) {
+            val repository = newRepository()
+            viewModel = PurchaseViewModel(repository, sessionAccess)
+            cache.emulatePositions = true
+            remote.listResult = { PurchaseResult.Success(listOf(ITEM)) }
+            viewModel.openList()
+            runCurrent()
+            remote.detailResult = PurchaseResult.Success(PurchaseDetails(ITEM, 1, true))
+            viewModel.openDetail(ITEM.id)
+            runCurrent()
+            remote.deleteResult = PurchaseResult.Unknown
+            viewModel.askDelete()
+            viewModel.confirmDelete()
+            runCurrent()
+            assertEquals(PurchaseMessage.UNKNOWN_RESULT, currentDetail().message)
+
+            remote.generation = UUID(0, 2)
+            assertFalse(repository.retryBackgroundRefresh())
+            remote.listResult = { PurchaseResult.Unavailable }
+            viewModel.refresh()
+            runCurrent()
+
+            assertEquals(remote.generation, viewModel.state.value.syncGeneration)
+            assertNull(currentDetail().details)
+            assertEquals(PurchaseMessage.RESULT_UNAVAILABLE, currentDetail().message)
+            viewModel.refreshDetails()
+            viewModel.checkDeleteResult()
+            runCurrent()
+            assertEquals(PurchaseMessage.RESULT_UNAVAILABLE, currentDetail().message)
+            assertEquals(1, remote.detailCalls)
+            assertEquals(1, remote.deletes.size)
+        }
+
     private fun newViewModel(): PurchaseViewModel = PurchaseViewModel(newRepository(), sessionAccess)
 
     private fun newRepository(
@@ -1040,10 +1199,10 @@ class PurchaseViewModelTest {
             remote,
             cache,
             session = { session.takeIf { it.token != null } },
-            setOfflineAccess = { expected, allowed, _ ->
+            setOfflineAccess = { expected, allowed, home ->
                 if (expected.token == session.token) {
-                    session = session.copy(offlineAllowed = allowed)
-                    if (allowed && permissions.value.blocked) permissions.value = PurchaseHomeAccess()
+                    session = session.copy(offlineAllowed = allowed, purchasesBlocked = false)
+                    if (allowed && permissions.value.blocked) permissions.value = PurchaseHomeAccess(epoch = home.epoch)
                     true
                 } else {
                     false
@@ -1078,6 +1237,8 @@ class PurchaseViewModelTest {
         val creates = mutableListOf<Pair<UUID, NewPurchase>>()
         val createResults = ArrayDeque<PurchaseResult<Purchase>>()
         var generation = UUID(0, 1)
+        var stamp = STAMP
+        var issueReply: suspend () -> PurchaseResult<UUID> = { PurchaseResult.Success(UUID(0, issues.toLong())) }
         var listResult: suspend () -> PurchaseResult<List<Purchase>> = { PurchaseResult.Success(emptyList()) }
         var formResult: suspend () -> PurchaseResult<PurchaseOptions> = { PurchaseResult.Success(options) }
         var editResult: PurchaseResult<EditedPurchase> = PurchaseResult.Unavailable
@@ -1102,7 +1263,7 @@ class PurchaseViewModelTest {
                             current,
                             generation,
                             0,
-                            STAMP,
+                            stamp,
                             months.map { month ->
                                 PurchaseSyncMonth(month, true, result.value.filter { YearMonth.from(it.purchasedOn) == month }, emptyList())
                             },
@@ -1131,7 +1292,7 @@ class PurchaseViewModelTest {
 
         override suspend fun issueSubmission(): PurchaseResult<UUID> {
             issues += 1
-            return PurchaseResult.Success(UUID(0, issues.toLong()))
+            return issueReply()
         }
 
         override suspend fun create(
@@ -1174,11 +1335,16 @@ class PurchaseViewModelTest {
         var snapshot = PurchaseSnapshot(emptyList(), null)
             private set
         var beforeReplace: suspend () -> Unit = {}
+        var beforeRead: suspend () -> Unit = {}
+        var beforeSave: suspend () -> Unit = {}
         var emulatePositions = false
         var failSave = false
         var failRemove = false
 
-        override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot = snapshot
+        override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot {
+            beforeRead()
+            return snapshot
+        }
 
         override suspend fun position(owner: PurchaseOwner): PurchaseCachePosition = snapshot.position
 
@@ -1213,6 +1379,7 @@ class PurchaseViewModelTest {
             owner: PurchaseOwner,
             purchase: Purchase,
         ) {
+            beforeSave()
             if (failSave) throw PurchaseCacheException(IllegalStateException("Test cache save failed"))
             snapshot = snapshot.copy(purchases = listOf(purchase) + snapshot.purchases.filterNot { it.id == purchase.id })
         }

@@ -2,12 +2,14 @@ package app.rutina.app
 
 import app.rutina.core.network.ApiClient
 import app.rutina.core.network.ErrorCode
+import app.rutina.feature.auth.data.AccountRole
 import app.rutina.feature.auth.data.AuthApiClient
 import app.rutina.feature.auth.data.AuthApiResult
 import app.rutina.feature.auth.data.AuthOutcome
 import app.rutina.feature.auth.data.AuthRepository
 import app.rutina.feature.auth.data.LocalSession
 import app.rutina.feature.auth.data.LoginResponse
+import app.rutina.feature.auth.data.SessionResponse
 import app.rutina.feature.auth.data.SessionStore
 import app.rutina.feature.auth.data.replaceSessionFile
 import app.rutina.feature.auth.ui.AuthState
@@ -22,8 +24,10 @@ import app.rutina.feature.purchases.data.PurchaseRemote
 import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.PurchaseResult
 import app.rutina.feature.purchases.data.PurchaseSnapshot
+import app.rutina.feature.purchases.data.PurchaseSyncMonth
 import app.rutina.feature.purchases.data.PurchaseSyncRequest
 import app.rutina.feature.purchases.data.PurchaseSyncResponse
+import app.rutina.feature.purchases.data.recentPurchaseMonths
 import app.rutina.feature.purchases.ui.PurchaseState
 import app.rutina.feature.purchases.ui.PurchaseViewModel
 import kotlinx.coroutines.CompletableDeferred
@@ -46,6 +50,7 @@ import java.net.HttpURLConnection
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.crypto.spec.SecretKeySpec
@@ -100,6 +105,67 @@ class SessionRevocationTest {
 
             assertEquals(AuthOutcome.INVALID_SESSION, auth.sessionAccess.value.rejection)
             assertEquals(AuthOutcome.NO_SESSION, authRepository(sessionStore()).checkSession())
+        }
+
+    @Test
+    fun restartedSessionAllowsPurchaseRequestsOnlyAfterApplyingFullSnapshots() =
+        runTest {
+            val store = sessionStore()
+            allowOfflineReading(store)
+            authRepository(store).rejectSession(TOKEN, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
+            val auth =
+                AuthRepository(
+                    { _, _ -> error("Unexpected login") },
+                    { _, _ -> AuthApiResult.Success(SessionResponse(ACCOUNT_ID, HOME_ID, AccountRole.ADMINISTRATOR, Instant.MAX)) },
+                    sessionStore(),
+                    { error(it) },
+                )
+            assertEquals(AuthOutcome.SIGNED_IN, auth.checkSession())
+            val api =
+                PurchaseApi(
+                    ApiClient("http://session.test") { error("Unexpected HTTP request") },
+                    auth::storedToken,
+                    auth::recheckSession,
+                ) { token, code ->
+                    auth.rejectSession(token, code)
+                }
+            val submission = UUID(0L, 1L)
+            var serverAvailable = false
+            val remote =
+                object : PurchaseRemote by api {
+                    override suspend fun sync(sync: PurchaseSyncRequest): PurchaseResult<PurchaseSyncResponse> {
+                        assertTrue(sync.cursors.isEmpty())
+                        if (!serverAvailable) return PurchaseResult.Unavailable
+                        val month = YearMonth.of(2026, 11)
+                        return PurchaseResult.Success(
+                            PurchaseSyncResponse(
+                                HOME_ID,
+                                month,
+                                UUID(0L, 2L),
+                                0,
+                                checkNotNull(SNAPSHOT.refreshedAt),
+                                recentPurchaseMonths(month).map { PurchaseSyncMonth(it, true, emptyList(), emptyList()) },
+                            ),
+                        )
+                    }
+
+                    override suspend fun issueSubmission(): PurchaseResult<UUID> = PurchaseResult.Success(submission)
+                }
+            val cache = OfflineCache { assertTrue(auth.purchaseHomeAccess.value.blocked) }
+            val purchases =
+                PurchaseRepository(remote, cache, auth::purchaseSession, auth::setOfflineAccess, { error(it) }, auth.purchaseHomeAccess)
+            val denied = PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
+            purchases.form { assertEquals(denied, it) }
+            assertEquals(denied, purchases.issueSubmission(auth.purchaseHomeAccess.value))
+            purchases.refresh(loadCached = true, onCached = { error("Previously denied cache") }) {
+                assertEquals(PurchaseResult.Unavailable, it.result)
+            }
+            assertTrue(auth.purchaseHomeAccess.value.blocked)
+
+            serverAvailable = true
+            purchases.refresh(loadCached = false, onCached = {}) { assertTrue(it.result is PurchaseResult.Success) }
+            assertEquals(PurchaseResult.Success(submission), purchases.issueSubmission(auth.purchaseHomeAccess.value))
+            assertEquals(LocalSession(ACCOUNT_ID, TOKEN, HOME_ID, offlineAllowed = true), sessionStore().read())
         }
 
     private suspend fun assertFormRevocation(
@@ -205,7 +271,9 @@ class SessionRevocationTest {
         }
     }
 
-    private class OfflineCache : PurchaseCache {
+    private class OfflineCache(
+        private val onApply: () -> Unit = { error("Unexpected cache replacement") },
+    ) : PurchaseCache {
         override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot = SNAPSHOT
 
         override suspend fun position(owner: PurchaseOwner): PurchaseCachePosition = SNAPSHOT.position
@@ -221,7 +289,7 @@ class SessionRevocationTest {
             response: PurchaseSyncResponse,
             viewedMonth: YearMonth?,
             now: Instant,
-        ): Unit = error("Unexpected cache replacement")
+        ): Unit = onApply()
 
         override suspend fun save(
             owner: PurchaseOwner,

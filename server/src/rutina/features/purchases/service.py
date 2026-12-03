@@ -15,7 +15,7 @@ from rutina.db.queries.purchases import (
     lock_purchase_sync_state,
     lock_submission,
     mark_purchase_sync_change,
-    purchase_month_snapshot,
+    purchase_month_snapshots,
     reference_options,
     remove_expired_submissions,
     removed_month_purchase_ids,
@@ -61,23 +61,51 @@ def previous_month(month: date) -> date:
     return (month - timedelta(days=1)).replace(day=1)
 
 
-async def sync_month(
-    session: AsyncSession, state: PurchaseSyncState, month: date, cursor: PurchaseSyncCursor | None
-) -> PurchaseSyncMonth:
-    if (
-        cursor is None
-        or cursor.home_id != state.home_id
-        or cursor.generation != state.generation
-        or cursor.revision > state.revision
-    ):
-        next_month = (month + timedelta(days=31)).replace(day=1)
-        rows = await purchase_month_snapshot(session, state.home_id, month, next_month)
-        return PurchaseSyncMonth(month, True, [purchased_item(*row) for row in rows], [])
-    if cursor.revision == state.revision:
-        return PurchaseSyncMonth(month, False, [], [])
-    rows = await changed_month_purchases(session, state.home_id, month, cursor.revision)
-    removed = await removed_month_purchase_ids(session, state.home_id, month, cursor.revision)
-    return PurchaseSyncMonth(month, False, [purchased_item(*row) for row in rows], removed)
+async def sync_months(
+    session: AsyncSession,
+    state: PurchaseSyncState,
+    months: set[date],
+    request_cursors: list[PurchaseSyncCursor],
+) -> list[PurchaseSyncMonth]:
+    cursors: dict[date, PurchaseSyncCursor] = {}
+    conflicting: set[date] = set()
+    for candidate in request_cursors:
+        if cursors.setdefault(candidate.month, candidate) != candidate:
+            conflicting.add(candidate.month)
+
+    snapshots: list[tuple[date, date]] = []
+    after_revisions: dict[date, int] = {}
+    results: dict[date, PurchaseSyncMonth] = {}
+    for month in sorted(months, reverse=True):
+        cursor = cursors.get(month)
+        full = (
+            month in conflicting
+            or cursor is None
+            or cursor.home_id != state.home_id
+            or cursor.generation != state.generation
+            or cursor.revision > state.revision
+        )
+        results[month] = PurchaseSyncMonth(month, full, [], [])
+        if full:
+            snapshots.append((month, (month + timedelta(days=31)).replace(day=1)))
+        elif cursor is not None and cursor.revision < state.revision:
+            after_revisions[month] = cursor.revision
+
+    if snapshots:
+        for purchase, category, recipient, month in await purchase_month_snapshots(
+            session, state.home_id, snapshots
+        ):
+            results[month].purchases.append(purchased_item(purchase, category, recipient))
+    if after_revisions:
+        for purchase, category, recipient, month in await changed_month_purchases(
+            session, state.home_id, after_revisions
+        ):
+            results[month].purchases.append(purchased_item(purchase, category, recipient))
+        for month, purchase_id in await removed_month_purchase_ids(
+            session, state.home_id, after_revisions
+        ):
+            results[month].removed_ids.append(purchase_id)
+    return list(results.values())
 
 
 async def record_purchase_change(
@@ -146,11 +174,7 @@ class PurchaseService:
             months.update(month for month in request.retained_months if month < earliest)
             if request.requested_month is not None and request.requested_month < earliest:
                 months.add(request.requested_month)
-            cursors = {cursor.month: cursor for cursor in request.cursors}
-            results = [
-                await sync_month(session, state, month, cursors.get(month))
-                for month in sorted(months, reverse=True)
-            ]
+            results = await sync_months(session, state, months, request.cursors)
             return PurchaseSyncResult(
                 account.home_id, state.generation, state.revision, refreshed_at, current, results
             )

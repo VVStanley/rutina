@@ -65,7 +65,7 @@ internal fun PurchaseScreen(viewModel: PurchaseViewModel) {
             PurchasePage.Home -> null
             PurchasePage.List -> viewModel::backFromList
             is PurchasePage.Form -> if (page.submitting) null else viewModel::closeForm
-            is PurchasePage.Detail -> if (page.deletion == Deletion.Submitting) null else viewModel::closeDetail
+            is PurchasePage.Detail -> if (page.deletion is Deletion.Submitting) null else viewModel::closeDetail
         }
     BackHandler(enabled = page != PurchasePage.Home) { back?.invoke() }
 
@@ -361,13 +361,13 @@ private fun PurchaseForm(
         if (form.loadingOptions || form.submitting) StatusText(R.string.purchase_loading)
         EarlierDrafts(form)
         when {
-            form.pending != null -> {
+            form.pending != null && form.message == PurchaseMessage.UNKNOWN_RESULT -> {
                 Button(onClick = viewModel::checkResult, enabled = !form.submitting, modifier = Modifier.fillMaxWidth()) {
                     Text(stringResource(R.string.purchase_check_result))
                 }
             }
 
-            form.uncertain -> {
+            form.uncertain && !form.submitting -> {
                 Button(onClick = viewModel::updateListFromForm, modifier = Modifier.fillMaxWidth()) {
                     Text(stringResource(R.string.purchase_refresh_list))
                 }
@@ -530,7 +530,7 @@ private fun PurchaseDetail(
         val details = page.details
         cached?.let { PurchaseFacts(it) }
         page.message?.let { StatusText(it.resource()) }
-        if (page.loading || page.deletion == Deletion.Submitting) StatusText(R.string.purchase_loading)
+        if (page.loading || page.deletion is Deletion.Submitting) StatusText(R.string.purchase_loading)
         when (page.deletion) {
             Deletion.Confirm -> {
                 if (details != null) {
@@ -556,7 +556,7 @@ private fun PurchaseDetail(
                 }
             }
 
-            Deletion.Submitting -> {
+            is Deletion.Submitting -> {
                 Unit
             }
 
