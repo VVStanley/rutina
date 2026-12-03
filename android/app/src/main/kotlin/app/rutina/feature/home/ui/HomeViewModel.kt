@@ -6,16 +6,19 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import app.rutina.core.network.ErrorCode
+import app.rutina.feature.home.data.ConfirmedHome
 import app.rutina.feature.home.data.FamilyCard
 import app.rutina.feature.home.data.FamilyCardDraft
 import app.rutina.feature.home.data.FamilyCardKind
 import app.rutina.feature.home.data.HomeData
 import app.rutina.feature.home.data.HomeResult
 import app.rutina.feature.home.data.HomeState
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -48,10 +51,17 @@ internal class HomeViewModel(
     private val mutableState = MutableStateFlow(HomeUiState())
     val state: StateFlow<HomeUiState> = mutableState.asStateFlow()
     private var operation: Job? = null
+    private var refreshing = false
+    private var refreshPending = false
+    private var confirmedHome: ConfirmedHome? = null
     private var openPurchases = false
 
     fun closeSession() {
         operation?.cancel()
+        operation = null
+        refreshing = false
+        refreshPending = false
+        confirmedHome = null
         openPurchases = false
         mutableState.value = HomeUiState()
     }
@@ -66,8 +76,10 @@ internal class HomeViewModel(
     }
 
     fun onHomeRestricted() {
+        confirmedHome = null
+        openPurchases = false
         mutableState.value = mutableState.value.copy(cards = emptyList(), connected = false)
-        refresh()
+        requestRefresh(afterCurrent = true)
     }
 
     fun openCabinet() {
@@ -79,16 +91,14 @@ internal class HomeViewModel(
         mutableState.value = mutableState.value.copy(cabinet = false, notice = null)
     }
 
-    fun refresh() {
-        val active = operation
-        if (active?.isActive == true) {
-            viewModelScope.launch {
-                active.join()
-                if (!active.isCancelled) refresh()
-            }
+    fun refresh() = requestRefresh()
+
+    private fun requestRefresh(afterCurrent: Boolean = false) {
+        if (operation?.isActive == true) {
+            if (afterCurrent || !refreshing) refreshPending = true
             return
         }
-        runOperation {
+        runOperation(refresh = true) {
             readHome()
             if (!readFamily() && mutableState.value.cards.isEmpty() && mutableState.value.notice != HomeNotice.FAMILY_FORBIDDEN) {
                 val cached = repository.cachedFamily()
@@ -113,7 +123,7 @@ internal class HomeViewModel(
 
                 HomeResult.Unavailable -> {
                     val actual = readHome()
-                    if (actual?.accountingStartsOn != null) {
+                    if (actual?.state?.accountingStartsOn != null) {
                         acceptSetup(actual, amount)
                     } else {
                         setNotice(HomeNotice.OUTCOME_UNKNOWN)
@@ -179,21 +189,23 @@ internal class HomeViewModel(
         }
     }
 
-    private suspend fun readHome(): HomeState? =
+    private suspend fun readHome(): ConfirmedHome? =
         when (val result = repository.state()) {
             is HomeResult.Success -> {
+                confirmedHome = result.value
+                val home = result.value.state
                 val previous = mutableState.value
-                val completed = previous.home != null && previous.home.accountingStartsOn == null && result.value.accountingStartsOn != null
+                val completed = previous.home != null && previous.home.accountingStartsOn == null && home.accountingStartsOn != null
                 if (completed) openPurchases = true
                 val cards =
-                    if (result.value.accountingStartsOn == null && (!result.value.canManage || previous.home?.accountingStartsOn != null)) {
+                    if (home.accountingStartsOn == null && (!home.canManage || previous.home?.accountingStartsOn != null)) {
                         emptyList()
                     } else {
                         previous.cards
                     }
                 mutableState.value =
                     previous.copy(
-                        home = result.value,
+                        home = home,
                         cards = cards,
                         loaded = true,
                         connected = true,
@@ -211,8 +223,9 @@ internal class HomeViewModel(
 
     private suspend fun readFamily(): Boolean {
         val state = mutableState.value
-        if (state.connected && (state.home?.accountingStartsOn != null || state.home?.canManage == true)) {
-            when (val result = repository.refreshFamily(configured = state.home.accountingStartsOn != null)) {
+        val home = confirmedHome ?: return false
+        if (state.connected && (home.state.accountingStartsOn != null || home.state.canManage)) {
+            when (val result = repository.refreshFamily(home)) {
                 is HomeResult.Success -> {
                     mutableState.value = mutableState.value.copy(cards = result.value)
                     return true
@@ -236,12 +249,13 @@ internal class HomeViewModel(
     }
 
     private fun acceptSetup(
-        home: HomeState,
+        home: ConfirmedHome,
         attemptedAmount: Long,
     ) {
         openPurchases = true
-        val notice = if (home.openingBalanceKopecks == attemptedAmount) null else HomeNotice.ALREADY_CONFIGURED
-        mutableState.value = mutableState.value.copy(home = home, cabinet = false, notice = notice)
+        confirmedHome = home
+        val notice = if (home.state.openingBalanceKopecks == attemptedAmount) null else HomeNotice.ALREADY_CONFIGURED
+        mutableState.value = mutableState.value.copy(home = home.state, cabinet = false, notice = notice)
     }
 
     private fun discardCard(id: Long) {
@@ -261,17 +275,30 @@ internal class HomeViewModel(
         mutableState.value = mutableState.value.copy(notice = notice, connected = connected)
     }
 
-    private fun runOperation(action: suspend () -> Unit) {
+    private fun runOperation(
+        refresh: Boolean = false,
+        action: suspend () -> Unit,
+    ) {
         if (operation?.isActive == true) return
+        refreshing = refresh
         operation =
-            viewModelScope.launch {
+            viewModelScope.launch(start = CoroutineStart.LAZY) {
                 mutableState.value = mutableState.value.copy(busy = true, notice = null)
                 try {
                     action()
                 } finally {
-                    mutableState.value = mutableState.value.copy(busy = false)
+                    if (isActive) {
+                        operation = null
+                        refreshing = false
+                        mutableState.value = mutableState.value.copy(busy = false)
+                        if (refreshPending) {
+                            refreshPending = false
+                            requestRefresh()
+                        }
+                    }
                 }
             }
+        operation?.start()
     }
 
     companion object {

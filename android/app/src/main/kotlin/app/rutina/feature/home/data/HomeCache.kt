@@ -4,6 +4,7 @@ import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Entity
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Upsert
 
 @Entity(tableName = "cached_home_cards", primaryKeys = ["account_id", "home_id", "card_id"])
@@ -41,4 +42,14 @@ internal interface HomeCache {
 
     @Upsert
     suspend fun saveCards(cards: List<CachedFamilyCard>)
+
+    @Transaction
+    suspend fun replaceCards(
+        accountId: Long,
+        homeId: Long,
+        cards: List<CachedFamilyCard>,
+    ) {
+        deleteCards(accountId, homeId)
+        saveCards(cards)
+    }
 }

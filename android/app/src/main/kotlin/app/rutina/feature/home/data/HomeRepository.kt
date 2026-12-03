@@ -1,17 +1,15 @@
 package app.rutina.feature.home.data
 
 import android.database.sqlite.SQLiteException
-import androidx.room.RoomDatabase
-import androidx.room.withTransaction
 import app.rutina.feature.auth.data.LocalSession
 import app.rutina.feature.auth.data.PurchaseAccessEpoch
 import app.rutina.feature.auth.data.PurchaseHomeAccess
 import kotlinx.coroutines.flow.StateFlow
 
 internal interface HomeData {
-    suspend fun state(): HomeResult<HomeState>
+    suspend fun state(): HomeResult<ConfirmedHome>
 
-    suspend fun setup(amount: Long): HomeResult<HomeState>
+    suspend fun setup(amount: Long): HomeResult<ConfirmedHome>
 
     suspend fun add(draft: FamilyCardDraft): HomeResult<FamilyCard>
 
@@ -19,31 +17,26 @@ internal interface HomeData {
 
     suspend fun cachedFamily(): List<FamilyCard>
 
-    suspend fun refreshFamily(configured: Boolean): HomeResult<List<FamilyCard>>
+    suspend fun refreshFamily(home: ConfirmedHome): HomeResult<List<FamilyCard>>
 }
+
+internal data class ConfirmedHome(
+    val state: HomeState,
+    val epoch: PurchaseAccessEpoch,
+)
 
 internal class HomeRepository(
     private val api: HomeApi,
     private val session: suspend () -> LocalSession?,
-    private val database: RoomDatabase,
     private val cache: HomeCache,
     private val homeAccess: StateFlow<PurchaseHomeAccess>,
     private val allowOfflineFamily: suspend (LocalSession, PurchaseAccessEpoch) -> Boolean,
     private val blockPurchases: (String) -> Unit,
     private val logError: () -> Unit,
 ) : HomeData {
-    override suspend fun state(): HomeResult<HomeState> =
-        call { token ->
-            api.state(token).also {
-                if (it is HomeResult.Success && it.value.accountingStartsOn == null &&
-                    (!homeAccess.value.blocked || session()?.familyOfflineAllowed == true)
-                ) {
-                    blockPurchases(token)
-                }
-            }
-        }
+    override suspend fun state(): HomeResult<ConfirmedHome> = readState(api::state)
 
-    override suspend fun setup(amount: Long): HomeResult<HomeState> = call { api.setup(it, amount) }
+    override suspend fun setup(amount: Long): HomeResult<ConfirmedHome> = readState { api.setup(it, amount) }
 
     override suspend fun add(draft: FamilyCardDraft): HomeResult<FamilyCard> =
         change({ api.add(it, draft) }) { accountId, homeId, card ->
@@ -74,30 +67,24 @@ internal class HomeRepository(
         }
     }
 
-    override suspend fun refreshFamily(configured: Boolean): HomeResult<List<FamilyCard>> {
+    override suspend fun refreshFamily(home: ConfirmedHome): HomeResult<List<FamilyCard>> {
         val current = session() ?: return HomeResult.Unavailable
         val accountId = current.accountId ?: return HomeResult.Unavailable
         val homeId = current.homeId ?: return HomeResult.Unavailable
         val token = current.token ?: return HomeResult.Unavailable
-        val epoch = homeAccess.value.epoch
+        val epoch = home.epoch
+        if (homeAccess.value.epoch !== epoch) return HomeResult.Unavailable
         val result = api.family(token)
         if (session()?.token != token) return HomeResult.Unavailable
         if (result is HomeResult.Success) {
             if (homeAccess.value.epoch !== epoch) return HomeResult.Unavailable
             try {
-                database.withTransaction {
-                    cache.deleteCards(accountId, homeId)
-                    cache.saveCards(
-                        result.value.map {
-                            it.cached(accountId, homeId)
-                        },
-                    )
-                }
-                if (configured) allowOfflineFamily(current, epoch)
+                cache.replaceCards(accountId, homeId, result.value.map { it.cached(accountId, homeId) })
+                if (home.state.accountingStartsOn != null) allowOfflineFamily(current, epoch)
             } catch (_: SQLiteException) {
                 logError()
             }
-            if (homeAccess.value.epoch !== epoch || session()?.token != token) return HomeResult.Unavailable
+            if (session()?.token != token || homeAccess.value.epoch !== epoch) return HomeResult.Unavailable
         }
         return result
     }
@@ -120,13 +107,36 @@ internal class HomeRepository(
                 logError()
             }
         }
-        return if (homeAccess.value.epoch === epoch && session()?.token == token) result else HomeResult.Unavailable
+        return if (session()?.token == token && homeAccess.value.epoch === epoch) result else HomeResult.Unavailable
     }
 
-    private suspend fun <T> call(request: suspend (String) -> HomeResult<T>): HomeResult<T> {
+    private suspend fun readState(request: suspend (String) -> HomeResult<HomeState>): HomeResult<ConfirmedHome> {
         val token = session()?.token ?: return HomeResult.Unavailable
+        val epoch = homeAccess.value.epoch
         val result = request(token)
-        return if (session()?.token == token) result else HomeResult.Unavailable
+        val current = session()
+        val access = homeAccess.value
+        if (current?.token != token || access.epoch !== epoch) return HomeResult.Unavailable
+        return when (result) {
+            is HomeResult.Success -> {
+                val state = result.value
+                if (state.accountingStartsOn == null && (!access.blocked || current.familyOfflineAllowed)) {
+                    blockPurchases(token)
+                    val restrictedEpoch = homeAccess.value.epoch
+                    if (session()?.token != token) HomeResult.Unavailable else HomeResult.Success(ConfirmedHome(state, restrictedEpoch))
+                } else {
+                    HomeResult.Success(ConfirmedHome(state, epoch))
+                }
+            }
+
+            is HomeResult.Rejected -> {
+                result
+            }
+
+            HomeResult.Unavailable -> {
+                HomeResult.Unavailable
+            }
+        }
     }
 }
 

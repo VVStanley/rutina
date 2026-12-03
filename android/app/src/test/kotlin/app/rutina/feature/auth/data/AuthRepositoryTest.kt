@@ -1,6 +1,12 @@
 package app.rutina.feature.auth.data
 
+import app.rutina.core.network.ApiClient
 import app.rutina.core.network.ErrorCode
+import app.rutina.feature.home.data.CachedFamilyCard
+import app.rutina.feature.home.data.HomeApi
+import app.rutina.feature.home.data.HomeCache
+import app.rutina.feature.home.data.HomeRepository
+import app.rutina.feature.home.data.HomeResult
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -10,9 +16,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
 import java.io.DataOutputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.HttpURLConnection
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
@@ -230,6 +238,108 @@ class AuthRepositoryTest {
             assertEquals(session.copy(offlineAllowed = true, familyOfflineAllowed = true), createStore().read())
             online.denyOfflineFamily(FIRST_TOKEN)
             assertEquals(session.copy(offlineAllowed = true), createStore().read())
+        }
+
+    @Test
+    fun staleHomeConfirmationCannotRestoreFamilyAccessAfterRestrictionAndRestart() =
+        runTest {
+            val store = createStore()
+            store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
+            store.confirmHome(FIRST_TOKEN, ACCOUNT_ID, HOME_ID)
+            val online = repository(store)
+            val restarted = repository(createStore(), check = { AuthApiResult.Unavailable })
+            var configured = true
+            var familyRequests = 0
+            val client =
+                ApiClient("http://unused.invalid") { uri ->
+                    val body =
+                        when (uri.path) {
+                            "/home" -> {
+                                val balance = if (configured) "0" else "null"
+                                val start = if (configured) "\"2026-12-03\"" else "null"
+                                """{"time_zone":"UTC","opening_balance_kopecks":$balance,"accounting_starts_on":$start,"can_manage":true}"""
+                            }
+
+                            "/home/family" -> {
+                                familyRequests++
+                                """{"cards":[{"id":5,"name":"QA","kind":"person","has_account":true}]}"""
+                            }
+
+                            else -> {
+                                error("Unexpected route")
+                            }
+                        }
+                    object : HttpURLConnection(uri.toURL()) {
+                        override fun connect() = Unit
+
+                        override fun disconnect() = Unit
+
+                        override fun usingProxy(): Boolean = false
+
+                        override fun getResponseCode(): Int = HTTP_OK
+
+                        override fun getInputStream() = ByteArrayInputStream(body.toByteArray())
+                    }
+                }
+            val cache =
+                object : HomeCache {
+                    var saved = emptyList<CachedFamilyCard>()
+
+                    override suspend fun cards(
+                        accountId: Long,
+                        homeId: Long,
+                    ): List<CachedFamilyCard> = saved
+
+                    override suspend fun deleteCards(
+                        accountId: Long,
+                        homeId: Long,
+                    ) {
+                        saved = emptyList()
+                    }
+
+                    override suspend fun deleteCard(
+                        accountId: Long,
+                        homeId: Long,
+                        cardId: Long,
+                    ): Unit = error("Unexpected deletion")
+
+                    override suspend fun saveCards(cards: List<CachedFamilyCard>) {
+                        saved = cards
+                    }
+                }
+            val home =
+                HomeRepository(
+                    HomeApi(client, online::rejectSession, online::denyOfflineFamily),
+                    online::purchaseSession,
+                    cache,
+                    online.purchaseHomeAccess,
+                    online::allowOfflineFamily,
+                    { online.rejectSession(it, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED) },
+                    { error("Unexpected cache failure") },
+                )
+            val beforeDenial = (home.state() as HomeResult.Success).value
+            assertTrue(home.refreshFamily(beforeDenial) is HomeResult.Success)
+            assertTrue(createStore().read().familyOfflineAllowed)
+
+            configured = false
+            online.rejectSession(FIRST_TOKEN, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
+            assertEquals(HomeResult.Unavailable, home.refreshFamily(beforeDenial))
+            assertEquals(1, familyRequests)
+            assertEquals(AuthOutcome.SERVER_UNAVAILABLE, restarted.checkSession())
+            assertTrue(createStore().read().purchasesBlocked)
+            assertFalse(createStore().read().familyOfflineAllowed)
+
+            val unconfigured = (home.state() as HomeResult.Success).value
+            assertTrue(home.refreshFamily(unconfigured) is HomeResult.Success)
+            assertTrue(home.cachedFamily().isEmpty())
+            assertFalse(createStore().read().familyOfflineAllowed)
+
+            configured = true
+            val confirmed = (home.state() as HomeResult.Success).value
+            assertTrue(home.refreshFamily(confirmed) is HomeResult.Success)
+            assertTrue(createStore().read().purchasesBlocked)
+            assertEquals(AuthOutcome.SIGNED_IN, restarted.checkSession())
+            assertEquals(listOf("QA"), home.cachedFamily().map { it.name })
         }
 
     @Test

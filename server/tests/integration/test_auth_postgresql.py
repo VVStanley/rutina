@@ -17,11 +17,15 @@ from rutina.features.auth.demo_data import (
     DEMO_ADMIN,
     DEMO_MEMBER,
     DEMO_OTHER_ADMIN,
+    DEMO_SEED_LOCK_ID,
     seed_demo_accounts,
 )
 from rutina.features.auth.errors import HomeForbiddenError, LoginRateLimitedError
 from rutina.features.auth.models import Account, AuthSession, LoginAttemptCounter
 from rutina.features.auth.types import AttemptKey
+from rutina.features.homes.models import FamilyCard
+from rutina.features.homes.types import FamilyCardKind
+from rutina.features.purchases.demo_data import seed_demo_purchases
 from rutina.main import create_app
 
 pytestmark = pytest.mark.integration
@@ -42,6 +46,10 @@ def test_first_migration_and_demo_data(database: Settings) -> None:
         try:
             assert await seed_demo_accounts(engine)
             assert await seed_demo_accounts(engine)
+            for _ in range(2):
+                await seed_demo_purchases(
+                    engine, DEMO_SEED_LOCK_ID, (DEMO_ADMIN.email, DEMO_OTHER_ADMIN.email)
+                )
             async with async_sessionmaker(engine).begin() as session:
                 expected_emails = {
                     DEMO_ADMIN.email,
@@ -64,6 +72,26 @@ def test_first_migration_and_demo_data(database: Settings) -> None:
                         )
                         == 1
                     )
+
+                linked = (
+                    await session.scalars(
+                        select(FamilyCard).where(
+                            FamilyCard.account_id.in_([account.id for account in accounts])
+                        )
+                    )
+                ).all()
+                demos = {demo.email: demo for demo in (DEMO_ADMIN, DEMO_MEMBER, DEMO_OTHER_ADMIN)}
+                assert {
+                    (card.account_id, card.home_id, card.name, card.kind) for card in linked
+                } == {
+                    (
+                        account.id,
+                        account.home_id,
+                        demos[account.normalized_email].card_name,
+                        FamilyCardKind.PERSON,
+                    )
+                    for account in accounts
+                }
 
                 account = accounts[0]
                 token_hash = bytes(32)

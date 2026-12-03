@@ -24,7 +24,6 @@ class RutinaApplication : Application() {
         HomeRepository(
             HomeApi(api, auth::rejectSession, auth::denyOfflineFamily),
             auth::purchaseSession,
-            database,
             database.home(),
             auth.purchaseHomeAccess,
             auth::allowOfflineFamily,

@@ -1,23 +1,31 @@
-from asyncio import gather, run
+from asyncio import Event, create_task, gather, run, sleep, timeout, wait_for
 from datetime import UTC, date, datetime
+from typing import Literal
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from rutina.config import Settings
+from rutina.db.queries.homes import get_home
 from rutina.db.session import build_engine
 from rutina.features.auth.credentials import hash_password
-from rutina.features.auth.models import Account
+from rutina.features.auth.models import Account, Home
+from rutina.features.auth.service import AuthService
 from rutina.features.auth.types import AccountRole
-from rutina.features.homes.errors import HomeCreationError
+from rutina.features.homes import service as home_service
+from rutina.features.homes.errors import FamilyCardInUseError, HomeCreationError
 from rutina.features.homes.models import FamilyCard
 from rutina.features.homes.service import HomeService
 from rutina.features.homes.types import FamilyCardKind
-from rutina.features.purchases.models import Category
+from rutina.features.purchases import service as purchase_service
+from rutina.features.purchases.errors import RecipientUnavailableError
+from rutina.features.purchases.models import Category, Purchase
+from rutina.features.purchases.service import PurchaseService
+from rutina.features.purchases.types import PurchasedItem, PurchaseDraft
 from rutina.main import create_app
 
 pytestmark = pytest.mark.integration
@@ -183,6 +191,31 @@ def test_home_setup_and_family(database: Settings) -> None:
             assert response.status_code == 409
             assert response.json()["code"] == "family_card_in_use"
 
+        async def deactivate_member() -> int:
+            engine = build_engine(database)
+            try:
+                async with async_sessionmaker(engine).begin() as session:
+                    account_id = (
+                        await session.scalars(
+                            update(Account)
+                            .where(Account.normalized_email == member_email)
+                            .values(is_active=False)
+                            .returning(Account.id)
+                        )
+                    ).one()
+                    return (
+                        await session.scalars(
+                            select(FamilyCard.id).where(FamilyCard.account_id == account_id)
+                        )
+                    ).one()
+            finally:
+                await engine.dispose()
+
+        inactive_card_id = run(deactivate_member())
+        refused = client.delete(f"/home/family/{inactive_card_id}", headers=admin)
+        assert refused.status_code == 409
+        assert refused.json()["code"] == "family_card_in_use"
+
         free_request = {"request_id": str(uuid4()), "name": "Свободная QA", "kind": "person"}
         free = client.post("/home/family", headers=admin, json=free_request).json()
         assert client.delete(f"/home/family/{free['id']}", headers=member).status_code == 403
@@ -190,3 +223,104 @@ def test_home_setup_and_family(database: Settings) -> None:
         assert client.post("/home/family", headers=admin, json=free_request).json() == {
             "code": "family_card_submission_conflict"
         }
+
+
+@pytest.mark.parametrize("purchase_first", [True, False], ids=["purchase-first", "delete-first"])
+def test_purchase_and_card_deletion_serialize(
+    database: Settings, monkeypatch: pytest.MonkeyPatch, purchase_first: bool
+) -> None:
+    async def check() -> None:
+        engine = build_engine(database)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+        def clock() -> datetime:
+            return AFTER_MIDNIGHT
+
+        homes = HomeService(engine, clock)
+        purchases = PurchaseService(engine, clock)
+        try:
+            email = f"card-race-{uuid4().hex}@example.test"
+            home_id = await homes.create_home("UTC", email, "Администратор QA", TEST_PASSWORD)
+            token = (
+                await AuthService(engine, clock).login(email, TEST_PASSWORD, "198.51.100.44")
+            ).token
+            await homes.setup(token, 0)
+            card = await homes.add_card(token, uuid4(), "Получатель QA", FamilyCardKind.PERSON)
+            submission = await purchases.issue_submission(token)
+            async with sessions.begin() as session:
+                category = Category(home_id=home_id, name="Категория QA")
+                session.add(category)
+            draft = PurchaseDraft(
+                "Покупка QA", 100, AFTER_MIDNIGHT.date(), category.id, card.id, None
+            )
+
+            first_locked, second_ready, release = Event(), Event(), Event()
+            first_lock = "share" if purchase_first else "update"
+            backends: dict[str, int] = {}
+
+            async def coordinated_home(
+                session: AsyncSession,
+                home_id: int,
+                *,
+                lock: Literal["share", "update"] | None = None,
+            ) -> Home:
+                assert lock is not None
+                pid = await session.scalar(text("SELECT pg_backend_pid()"))
+                assert isinstance(pid, int)
+                backends[lock] = pid
+                if lock != first_lock:
+                    second_ready.set()
+                    return await get_home(session, home_id, lock=lock)
+                home = await get_home(session, home_id, lock=lock)
+                first_locked.set()
+                await release.wait()
+                return home
+
+            async def apply(save_purchase: bool) -> PurchasedItem | None:
+                if save_purchase:
+                    return await purchases.create(token, submission, draft)
+                await homes.remove_card(token, card.id)
+                return None
+
+            monkeypatch.setattr(home_service, "get_home", coordinated_home)
+            monkeypatch.setattr(purchase_service, "get_home", coordinated_home)
+            tasks = [create_task(apply(purchase_first))]
+            try:
+                await wait_for(first_locked.wait(), 5)
+                tasks.append(create_task(apply(not purchase_first)))
+                await wait_for(second_ready.wait(), 5)
+                second_lock = "update" if purchase_first else "share"
+                async with timeout(5), engine.connect() as observer:
+                    while True:
+                        blockers = await observer.scalar(
+                            text("SELECT pg_blocking_pids(:pid)"), {"pid": backends[second_lock]}
+                        )
+                        if backends[first_lock] in blockers:
+                            break
+                        await sleep(0.01)
+                release.set()
+                result, refusal = await wait_for(gather(*tasks, return_exceptions=True), 5)
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await gather(*tasks, return_exceptions=True)
+
+            async with sessions() as session:
+                saved_card = await session.get(FamilyCard, card.id)
+                saved_purchase = await session.scalar(
+                    select(Purchase).where(
+                        Purchase.home_id == home_id, Purchase.recipient_id == card.id
+                    )
+                )
+            if purchase_first:
+                assert isinstance(result, PurchasedItem) and result.recipient is not None
+                assert result.recipient.id == card.id
+                assert isinstance(refusal, FamilyCardInUseError)
+                assert saved_card is not None and saved_purchase is not None
+            else:
+                assert result is None and isinstance(refusal, RecipientUnavailableError)
+                assert saved_card is None and saved_purchase is None
+        finally:
+            await engine.dispose()
+
+    run(check())

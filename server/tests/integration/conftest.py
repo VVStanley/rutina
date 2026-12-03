@@ -29,6 +29,7 @@ PURCHASE_TABLES = {
 }
 MIGRATION_CLOCK = datetime(2026, 11, 29, tzinfo=UTC)
 MIGRATION_TOKEN = "demo-session-created-before-purchases"
+LEGACY_RECIPIENT_ID = 1
 
 
 @pytest.fixture(scope="session")
@@ -103,6 +104,24 @@ def database() -> Settings:
     command.upgrade(config, "0001_auth")
     assert run(tables()) == AUTH_TABLES | {"alembic_version"}
     account_id, home_id = run(seed_previous_schema())
+    command.upgrade(config, "0005_purchase_sync")
+
+    async def add_legacy_recipient() -> None:
+        engine = build_engine(settings)
+        try:
+            async with engine.begin() as connection:
+                recipient_id = await connection.scalar(
+                    text(
+                        "INSERT INTO family_cards (home_id, name) "
+                        "VALUES (:home, :name) RETURNING id"
+                    ),
+                    {"home": home_id, "name": "Марина"},
+                )
+                assert recipient_id == LEGACY_RECIPIENT_ID
+        finally:
+            await engine.dispose()
+
+    run(add_legacy_recipient())
     command.upgrade(config, "head")
     assert run(tables()) == AUTH_TABLES | PURCHASE_TABLES | {"alembic_version"}
     command.upgrade(config, "head")

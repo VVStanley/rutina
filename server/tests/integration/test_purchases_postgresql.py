@@ -25,6 +25,7 @@ from rutina.features.auth.demo_data import (
     DEMO_OTHER_ADMIN,
     DEMO_SEED_LOCK_ID,
     DemoAccount,
+    seed_demo_accounts,
 )
 from rutina.features.auth.models import Account, AuthSession, Home, LoginAttemptCounter
 from rutina.features.auth.service import digest_token
@@ -144,6 +145,7 @@ def synced_month(response: PurchaseSyncResponse, month: str) -> PurchaseSyncMont
 async def seed(database: Settings) -> None:
     engine = build_engine(database)
     try:
+        assert await seed_demo_accounts(engine)
         await seed_demo_purchases(
             engine, DEMO_SEED_LOCK_ID, (DEMO_ADMIN.email, DEMO_OTHER_ADMIN.email)
         )
@@ -185,16 +187,22 @@ def test_purchase_household_and_date_boundaries(purchase_api: PurchaseTestApi) -
     other_form = api.form(other)
     assert form.today == HOME_TODAY
     assert form.accounting_starts_on == DEMO_ACCOUNTING_START
-    assert len(form.categories) == len(form.recipients) == 1
-    assert [option.name for option in form.recipients] == ["Марина"]
+    assert len(form.categories) == 1
+    assert {option.name for option in form.recipients} == {
+        "Марина",
+        DEMO_ADMIN.card_name,
+        DEMO_MEMBER.card_name,
+    }
     assert [option.name for option in other_form.categories] == ["Продукты"]
+    recipient_id = next(option.id for option in form.recipients if option.name == "Марина")
+    assert recipient_id == 1  # The fixture creates this recipient before migration 0006.
     request = CreatePurchaseRequest(
         submission_id=api.issue(admin),
         name="  Средство  ",
         amount_kopecks=12_345,
         purchased_on=HOME_TODAY,
         category_id=form.categories[0].id,
-        recipient_id=form.recipients[0].id,
+        recipient_id=recipient_id,
         comment="  Для дома  ",
     )
     saved = api.save(admin, request)
@@ -1093,7 +1101,9 @@ def test_database_links_money_and_revoked_confirmation(
                 ).one()
                 other_recipient = (
                     await session.scalars(
-                        select(FamilyCard.id).where(FamilyCard.home_id == other_home)
+                        select(FamilyCard.id).where(
+                            FamilyCard.home_id == other_home, FamilyCard.name == "Алексей"
+                        )
                     )
                 ).one()
                 for statement, code in (
@@ -1124,7 +1134,8 @@ def test_database_links_money_and_revoked_confirmation(
     run(seed(database))
     admin = api.login(DEMO_ADMIN)
     assert [item.id for item in api.items(admin) if item.name == request.name] == [saved.id]
-    assert len(api.form(admin).categories) == len(api.form(admin).recipients) == 1
+    assert len(api.form(admin).categories) == 1
+    assert len(api.form(admin).recipients) == 3
 
 
 def test_database_rejects_submission_account_from_another_home(
