@@ -215,7 +215,12 @@ class PurchaseService:
         return submission_id
 
     async def create(
-        self, token: str | None, submission_id: UUID, draft: PurchaseDraft
+        self,
+        token: str | None,
+        submission_id: UUID,
+        draft: PurchaseDraft,
+        *,
+        category_generation: UUID | None = None,
     ) -> PurchasedItem:
         async with connect(self._sessions) as session, session.begin():
             account, starts_on, time_zone = await self._access(session, token, lock_home=True)
@@ -225,6 +230,8 @@ class PurchaseService:
                 raise ResultUnavailableError
 
             fingerprint = draft.fingerprint()
+            if category_generation is not None:
+                fingerprint = sha256(category_generation.bytes + fingerprint).digest()
             if submission.purchase_id is not None:
                 if submission.fingerprint != fingerprint:
                     raise ResultUnavailableError
@@ -236,6 +243,9 @@ class PurchaseService:
             if not starts_on <= draft.purchased_on <= now.astimezone(time_zone).date():
                 raise DateOutOfRangeError
             category, recipient = await self._references(session, account.home_id, draft)
+            state = await lock_purchase_sync_state(session, account.home_id, write=True)
+            if category_generation is not None and state.generation != category_generation:
+                raise CategoryUnavailableError
 
             purchase = Purchase(
                 home_id=account.home_id,
@@ -251,7 +261,6 @@ class PurchaseService:
             await session.flush()
             submission.purchase_id = purchase.id
             submission.fingerprint = fingerprint
-            state = await lock_purchase_sync_state(session, account.home_id, write=True)
             await record_purchase_change(
                 session, state, purchase.id, after=purchase.purchased_on.replace(day=1)
             )

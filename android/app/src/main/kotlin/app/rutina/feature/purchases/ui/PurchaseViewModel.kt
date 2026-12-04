@@ -8,6 +8,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.PurchaseHomeAccess
 import app.rutina.feature.auth.data.SessionAccess
+import app.rutina.feature.purchases.data.CategoryCatalog
 import app.rutina.feature.purchases.data.ConfirmedPurchase
 import app.rutina.feature.purchases.data.NewPurchase
 import app.rutina.feature.purchases.data.Purchase
@@ -39,6 +40,7 @@ internal data class Draft(
     val categoryId: Long? = null,
     val recipientId: Long? = null,
     val comment: String = "",
+    val categoryGeneration: UUID? = null,
 )
 
 internal data class PendingPurchase(
@@ -173,6 +175,7 @@ internal data class PurchaseState(
 internal class PurchaseViewModel(
     private val repository: PurchaseRepository,
     private val sessionAccess: StateFlow<SessionAccess>,
+    private val refreshCategories: (() -> Unit)? = null,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(PurchaseState())
     val state: StateFlow<PurchaseState> = mutableState.asStateFlow()
@@ -182,6 +185,7 @@ internal class PurchaseViewModel(
     private var detailsJob: Job? = null
     private var saveJob: Job? = null
     private var activeAccess = sessionAccess.value
+    private var categoryCatalog: CategoryCatalog? = null
 
     init {
         viewModelScope.launch { sessionAccess.collect { synchronizeSession() } }
@@ -265,6 +269,7 @@ internal class PurchaseViewModel(
     }
 
     private fun blockHome() {
+        categoryCatalog = null
         optionsJob?.cancel()
         detailsJob?.cancel()
         saveJob?.cancel()
@@ -584,6 +589,42 @@ internal class PurchaseViewModel(
 
     fun refreshOptions() = loadOptions(openDatePicker = false)
 
+    fun updateCategoryCatalog(catalog: CategoryCatalog?) {
+        synchronizeSession()
+        if (!hasAccess() || mutableState.value.homeNotConfigured) return
+        categoryCatalog = catalog
+        if (catalog != null) updateForm { it.withCatalog(catalog) }
+    }
+
+    fun selectCategory(
+        id: Long,
+        catalog: CategoryCatalog,
+    ) {
+        if (!hasAccess() || catalog.entries.none { it.id == id }) return
+        updateForm {
+            if (!it.editable) return@updateForm it
+            it.copy(
+                draft = it.draft.copy(categoryId = id, categoryGeneration = catalog.cursor.generation),
+                message = it.message?.takeUnless { message -> message == PurchaseMessage.CATEGORY_UNAVAILABLE },
+            )
+        }
+    }
+
+    private fun PurchasePage.Form.withCatalog(catalog: CategoryCatalog): PurchasePage.Form {
+        val generation = draft.categoryGeneration ?: baseline?.generation
+        val id = draft.categoryId
+        val unavailable =
+            id != null && (
+                (generation != null && generation != catalog.cursor.generation) ||
+                    catalog.entries.none { it.id == id }
+            )
+        return if (editable && unavailable) {
+            copy(draft = draft.copy(categoryId = null, categoryGeneration = null), message = PurchaseMessage.CATEGORY_UNAVAILABLE)
+        } else {
+            this
+        }
+    }
+
     fun openDatePicker() = loadOptions(openDatePicker = true)
 
     fun finishDateSelection(date: LocalDate? = null) {
@@ -634,24 +675,29 @@ internal class PurchaseViewModel(
                                     form.message?.takeUnless {
                                         it == PurchaseMessage.OPTIONS_FAILED || it == PurchaseMessage.HOME_NOT_CONFIGURED
                                     }
-                                form.copy(
-                                    options = options,
-                                    loadingOptions = false,
-                                    datePickerOpen = openDatePicker && datesAvailable,
-                                    recipientNeedsChoice = form.recipientNeedsChoice || recipientMissing,
-                                    draft =
-                                        draft.copy(
-                                            date = draft.date ?: options.today,
-                                            categoryId = draft.categoryId?.takeIf { id -> options.categories.any { it.id == id } },
-                                            recipientId = if (recipientMissing) null else draft.recipientId,
-                                        ),
-                                    message =
-                                        when {
-                                            openDatePicker && !datesAvailable -> PurchaseMessage.DATE_INVALID
-                                            recipientMissing && message == null -> PurchaseMessage.RECIPIENT_UNAVAILABLE
-                                            else -> message
-                                        },
-                                )
+                                form
+                                    .copy(
+                                        options = options,
+                                        loadingOptions = false,
+                                        datePickerOpen = openDatePicker && datesAvailable,
+                                        recipientNeedsChoice = form.recipientNeedsChoice || recipientMissing,
+                                        draft =
+                                            draft.copy(
+                                                date = draft.date ?: options.today,
+                                                categoryId =
+                                                    draft.categoryId?.takeIf { id ->
+                                                        categoryCatalog != null || draft.categoryGeneration != null ||
+                                                            options.categories.any { it.id == id }
+                                                    },
+                                                recipientId = if (recipientMissing) null else draft.recipientId,
+                                            ),
+                                        message =
+                                            when {
+                                                openDatePicker && !datesAvailable -> PurchaseMessage.DATE_INVALID
+                                                recipientMissing && message == null -> PurchaseMessage.RECIPIENT_UNAVAILABLE
+                                                else -> message
+                                            },
+                                    ).let { updated -> categoryCatalog?.let { updated.withCatalog(it) } ?: updated }
                             }
                         }
 
@@ -673,6 +719,11 @@ internal class PurchaseViewModel(
     fun save() {
         if (!hasAccess() || mutableState.value.homeNotConfigured) return
         val current = form() ?: return
+        val reconciled = categoryCatalog?.let { current.withCatalog(it) } ?: current
+        if (reconciled !== current) {
+            updateForm { reconciled }
+            return
+        }
         val options = current.options ?: return
         if (!current.editable || current.loadingOptions || current.datePickerOpen || current.recipientNeedsChoice) {
             return
@@ -699,7 +750,16 @@ internal class PurchaseViewModel(
             }
 
             else -> {
-                val purchase = NewPurchase(draft.name.trim(), amount, date, category, draft.recipientId, draft.comment.trim())
+                val purchase =
+                    NewPurchase(
+                        draft.name.trim(),
+                        amount,
+                        date,
+                        category,
+                        draft.recipientId,
+                        draft.comment.trim(),
+                        categoryGeneration = draft.categoryGeneration,
+                    )
                 val home = repository.homeAccess.value
                 updateForm { it.copy(submitting = true, message = null) }
                 saveJob =
@@ -809,7 +869,7 @@ internal class PurchaseViewModel(
                 updateForm {
                     val draft =
                         when (result.code) {
-                            ErrorCode.PURCHASE_CATEGORY_UNAVAILABLE -> it.draft.copy(categoryId = null)
+                            ErrorCode.PURCHASE_CATEGORY_UNAVAILABLE -> it.draft.copy(categoryId = null, categoryGeneration = null)
                             ErrorCode.PURCHASE_RECIPIENT_UNAVAILABLE -> it.draft.copy(recipientId = null)
                             else -> it.draft
                         }
@@ -821,7 +881,11 @@ internal class PurchaseViewModel(
                         message = message,
                     )
                 }
-                if (reload) refreshOptions()
+                if (result.code == ErrorCode.PURCHASE_CATEGORY_UNAVAILABLE && refreshCategories != null) {
+                    refreshCategories.invoke()
+                } else if (reload) {
+                    refreshOptions()
+                }
             }
         }
     }
@@ -872,6 +936,7 @@ internal class PurchaseViewModel(
         val latest = sessionAccess.value
         if (latest === activeAccess) return
         activeAccess = latest
+        categoryCatalog = null
         listJob?.cancel()
         optionsJob?.cancel()
         detailsJob?.cancel()
@@ -907,7 +972,8 @@ internal class PurchaseViewModel(
         fun factory(
             repository: PurchaseRepository,
             sessionAccess: StateFlow<SessionAccess>,
-        ): ViewModelProvider.Factory = viewModelFactory { initializer { PurchaseViewModel(repository, sessionAccess) } }
+            refreshCategories: () -> Unit,
+        ): ViewModelProvider.Factory = viewModelFactory { initializer { PurchaseViewModel(repository, sessionAccess, refreshCategories) } }
     }
 }
 

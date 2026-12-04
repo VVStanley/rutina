@@ -9,6 +9,20 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
+internal interface CategoryData {
+    suspend fun cached(): CategoryCatalog?
+
+    suspend fun refresh(): PurchaseResult<CategoryCatalog>
+
+    suspend fun issue(epoch: PurchaseAccessEpoch): PurchaseResult<UUID>
+
+    suspend fun mutate(
+        id: UUID,
+        command: CategoryCommand,
+        epoch: PurchaseAccessEpoch,
+    ): PurchaseResult<Long>
+}
+
 internal class CategoryRepository(
     private val api: PurchaseApi,
     private val cache: CategoryCache,
@@ -16,17 +30,17 @@ internal class CategoryRepository(
     private val homeAccess: StateFlow<PurchaseHomeAccess>,
     private val allowOffline: suspend (LocalSession, PurchaseAccessEpoch) -> Boolean,
     private val logCacheError: () -> Unit,
-) {
-    suspend fun cached(): CategoryCatalog? =
+) : CategoryData {
+    override suspend fun cached(): CategoryCatalog? =
         withAccess(null) { access ->
             if (access.session.categoryOfflineAllowed) cache.catalog(access.account, access.home) else null
         }
 
     private val refreshLock = Mutex()
 
-    suspend fun refresh(): PurchaseResult<CategoryCatalog> =
+    override suspend fun refresh(): PurchaseResult<CategoryCatalog> =
         refreshLock.withLock {
-            withAccess<PurchaseResult<CategoryCatalog>>(PurchaseResult.Unavailable, ::loadCatalog)
+            withAccess<PurchaseResult<CategoryCatalog>>(PurchaseResult.Unavailable, action = ::loadCatalog)
         }
 
     private suspend fun loadCatalog(access: Access): PurchaseResult<CategoryCatalog> {
@@ -45,12 +59,14 @@ internal class CategoryRepository(
         return if (allowOffline(access.session, access.epoch)) PurchaseResult.Success(catalog) else PurchaseResult.Unavailable
     }
 
-    suspend fun issue(): PurchaseResult<UUID> = withAccess(PurchaseResult.Unavailable) { api.issueCategorySubmission(it.token) }
+    override suspend fun issue(epoch: PurchaseAccessEpoch): PurchaseResult<UUID> =
+        withAccess(PurchaseResult.Unavailable, epoch) { api.issueCategorySubmission(it.token) }
 
-    suspend fun mutate(
+    override suspend fun mutate(
         id: UUID,
         command: CategoryCommand,
-    ): PurchaseResult<Long> = withAccess(PurchaseResult.Unavailable) { api.mutateCategory(it.token, id, command) }
+        epoch: PurchaseAccessEpoch,
+    ): PurchaseResult<Long> = withAccess(PurchaseResult.Unavailable, epoch) { api.mutateCategory(it.token, id, command) }
 
     private suspend fun current(access: Access): Boolean {
         val latest = session()
@@ -61,6 +77,7 @@ internal class CategoryRepository(
 
     private suspend fun <T> withAccess(
         fallback: T,
+        expectedEpoch: PurchaseAccessEpoch? = null,
         action: suspend (Access) -> T,
     ): T {
         val local = session() ?: return fallback
@@ -68,7 +85,7 @@ internal class CategoryRepository(
         val home = local.homeId ?: return fallback
         val account = local.accountId ?: return fallback
         val state = homeAccess.value
-        if (state.blocked || local.purchasesBlocked) return fallback
+        if (state.blocked || local.purchasesBlocked || (expectedEpoch != null && expectedEpoch !== state.epoch)) return fallback
         val access = Access(local, token, account, home, state.epoch)
         return try {
             val result = action(access)

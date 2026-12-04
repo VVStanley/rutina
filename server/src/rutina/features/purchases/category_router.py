@@ -43,6 +43,7 @@ class CreateBody(BaseModel):
     submission_id: UUID
     name: CategoryName
     parent_id: PositiveID | None = None
+    generation: UUID | None = None
 
 
 class ExistingBody(BaseModel):
@@ -106,7 +107,7 @@ def build_category_router(service: CategoryService) -> APIRouter:
     ) -> MutationResponse:
         token = credentials.credentials if credentials is not None else None
         command = (
-            CreateCategory(body.name, body.parent_id)
+            CreateCategory(body.name, body.parent_id, body.generation)
             if isinstance(body, CreateBody)
             else ChangeCategory(
                 body.id,

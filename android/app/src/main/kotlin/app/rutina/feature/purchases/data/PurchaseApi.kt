@@ -56,6 +56,7 @@ internal data class NewPurchase(
     val categoryId: Long,
     val recipientId: Long?,
     val comment: String,
+    val categoryGeneration: UUID? = null,
 )
 
 internal sealed interface PurchaseResult<out T> {
@@ -142,7 +143,7 @@ internal class PurchaseApi(
     ): PurchaseResult<Purchase> =
         request(
             path = "/purchases",
-            body = purchase.body(id),
+            body = purchase.body(id).put("category_generation", purchase.categoryGeneration?.toString()),
             parse = ::parsePurchase,
         )
 

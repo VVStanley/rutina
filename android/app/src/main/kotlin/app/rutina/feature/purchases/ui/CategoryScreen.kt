@@ -134,6 +134,15 @@ private fun CategoryForm(
     )
     draft.previousInput?.takeUnless { it == draft.name }?.let { Text(stringResource(R.string.category_previous_input, it)) }
     when (state.draftIssue) {
+        ErrorCode.CATEGORY_PARENT_INVALID -> {
+            Text(stringResource(R.string.category_select_parent))
+            LazyColumn {
+                items(state.entries.filter { it.parentId == null }, key = CategoryEntry::id) { parent ->
+                    TextButton(onClick = { viewModel.selectParent(parent) }, enabled = state.editable) { Text(parent.name) }
+                }
+            }
+        }
+
         ErrorCode.CATEGORY_VERSION_CONFLICT -> {
             val actual = state.current
             if (actual != null && (actual.version != draft.original?.version || state.catalog?.cursor?.generation != draft.generation)) {

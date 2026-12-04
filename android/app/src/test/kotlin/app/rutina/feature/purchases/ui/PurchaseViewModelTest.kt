@@ -5,6 +5,9 @@ import app.rutina.feature.auth.data.AuthOutcome
 import app.rutina.feature.auth.data.LocalSession
 import app.rutina.feature.auth.data.PurchaseHomeAccess
 import app.rutina.feature.auth.data.SessionAccess
+import app.rutina.feature.purchases.data.CategoryCatalog
+import app.rutina.feature.purchases.data.CategoryCursor
+import app.rutina.feature.purchases.data.CategoryEntry
 import app.rutina.feature.purchases.data.EditedPurchase
 import app.rutina.feature.purchases.data.NewPurchase
 import app.rutina.feature.purchases.data.Purchase
@@ -238,6 +241,62 @@ class PurchaseViewModelTest {
             viewModel.refresh()
             runCurrent()
             assertEquals(PurchaseState(), viewModel.state.value)
+        }
+
+    @Test
+    fun catalogRefreshClearsRemovedOrReusedCategoryWithoutReloadingForm() =
+        runTest(dispatcher) {
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            val root = CategoryEntry(CATEGORY.id, null, CATEGORY.name, 1)
+            val catalog = CategoryCatalog(CategoryCursor(2, UUID(0, 1), 1), listOf(root))
+            viewModel.updateCategoryCatalog(catalog)
+            viewModel.selectCategory(root.id, catalog)
+            val draft = currentForm().draft
+            val formCalls = remote.formCalls
+
+            viewModel.updateCategoryCatalog(catalog.copy(entries = emptyList()))
+            assertEquals(draft.copy(categoryId = null, categoryGeneration = null), currentForm().draft)
+            assertEquals(PurchaseMessage.CATEGORY_UNAVAILABLE, currentForm().message)
+            assertEquals(formCalls, remote.formCalls)
+
+            viewModel.updateCategoryCatalog(catalog)
+            viewModel.selectCategory(root.id, catalog)
+            val restored = catalog.copy(cursor = catalog.cursor.copy(generation = UUID(0, 2)))
+            viewModel.updateCategoryCatalog(restored)
+            assertNull(currentForm().draft.categoryId)
+
+            viewModel.selectCategory(root.id, restored)
+            remote.createResults.add(PurchaseResult.Success(ITEM))
+            viewModel.save()
+            runCurrent()
+            assertEquals(
+                restored.cursor.generation,
+                remote.creates
+                    .single()
+                    .second.categoryGeneration,
+            )
+        }
+
+    @Test
+    fun staleCategoryRefusalRefreshesOnlyCatalogWhenAvailable() =
+        runTest(dispatcher) {
+            var categoryRefreshes = 0
+            viewModel = PurchaseViewModel(newRepository(), sessionAccess) { categoryRefreshes++ }
+            viewModel.openForm()
+            runCurrent()
+            fillDraft()
+            val formCalls = remote.formCalls
+            remote.createResults.add(PurchaseResult.Rejected(ErrorCode.PURCHASE_CATEGORY_UNAVAILABLE))
+
+            viewModel.save()
+            runCurrent()
+
+            assertEquals(1, categoryRefreshes)
+            assertEquals(formCalls, remote.formCalls)
+            assertNull(currentForm().draft.categoryId)
+            assertEquals("Note", currentForm().draft.comment)
         }
 
     @Test

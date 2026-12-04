@@ -104,7 +104,10 @@ def build_purchase_router(service: PurchaseService) -> APIRouter:
         credentials: Credentials, response: Response, body: CreatePurchaseRequest
     ) -> PurchaseResponse:
         item = await service.create(
-            token_from(credentials, response), body.submission_id, body.draft()
+            token_from(credentials, response),
+            body.submission_id,
+            body.draft(),
+            category_generation=body.category_generation,
         )
         return PurchaseResponse.model_validate(item)
 

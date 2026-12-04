@@ -65,6 +65,7 @@ class CategorySync:
 class CreateCategory:
     name: str
     parent_id: int | None
+    generation: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +79,8 @@ class ChangeCategory:
 def fingerprint(command: CreateCategory | ChangeCategory) -> bytes:
     if isinstance(command, CreateCategory):
         data = f"category:create:{command.parent_id}:{command.name}"
+        if command.generation is not None:
+            data = f"category:create:at:{command.generation}:{command.parent_id}:{command.name}"
     elif command.name is None:
         data = f"category:delete:{command.id}:{command.version}:{command.generation}"
     else:
@@ -170,6 +173,8 @@ class CategoryService:
         state.revision += 1
         if isinstance(command, CreateCategory):
             if command.parent_id is not None:
+                if command.generation != state.generation:
+                    raise CategoryParentInvalidError
                 parent = await find_category(session, home_id, command.parent_id)
                 if parent is None or parent.parent_id is not None:
                     raise CategoryParentInvalidError

@@ -87,13 +87,16 @@ class PurchaseApiTest {
                 assertEquals(DRAFT.comment, body.get("comment"))
 
                 val recipient = PurchaseOption(9, "Марина")
+                val generation = UUID(0, 3)
                 val response = JSONObject(PURCHASE_JSON).put("recipient", JSONObject().put("id", 9).put("name", "Марина"))
                 server.reply(200, response.toString())
                 assertEquals(
                     PurchaseResult.Success(PURCHASE.copy(recipient = recipient)),
-                    client.create(SUBMISSION_ID, DRAFT.copy(recipientId = 9)),
+                    client.create(SUBMISSION_ID, DRAFT.copy(recipientId = 9, categoryGeneration = generation)),
                 )
-                assertEquals(9, JSONObject(server.request().body).get("recipient_id"))
+                val newBody = JSONObject(server.request().body)
+                assertEquals(9, newBody.get("recipient_id"))
+                assertEquals(generation.toString(), newBody.getString("category_generation"))
             }
         }
 

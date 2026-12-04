@@ -26,9 +26,11 @@ class MainActivity : ComponentActivity() {
     private val rutina: RutinaApplication get() = application as RutinaApplication
     private val authViewModel: AuthViewModel by viewModels { AuthViewModel.factory(rutina.auth) }
     private val homeViewModel: HomeViewModel by viewModels { HomeViewModel.factory(rutina.home) }
-    private val categoryViewModel: CategoryViewModel by viewModels { CategoryViewModel.factory(rutina.categories) }
+    private val categoryViewModel: CategoryViewModel by viewModels {
+        CategoryViewModel.factory(rutina.categories, rutina.auth.purchaseHomeAccess, rutina.auth.sessionAccess)
+    }
     private val purchaseViewModel: PurchaseViewModel by viewModels {
-        PurchaseViewModel.factory(rutina.purchases, rutina.auth.sessionAccess)
+        PurchaseViewModel.factory(rutina.purchases, rutina.auth.sessionAccess, categoryViewModel::refresh)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -40,22 +42,28 @@ class MainActivity : ComponentActivity() {
             val home by homeViewModel.state.collectAsStateWithLifecycle()
             val categories by categoryViewModel.state.collectAsStateWithLifecycle()
             val purchaseAccess by rutina.auth.purchaseHomeAccess.collectAsStateWithLifecycle()
+            val sessionAccess by rutina.auth.sessionAccess.collectAsStateWithLifecycle()
             val signedIn = authState == AuthState.SignedIn
+            val visibleCategories =
+                signedIn && !purchaseAccess.blocked && sessionAccess.rejection == null &&
+                    categories.epoch === purchaseAccess.epoch && categories.session === sessionAccess
+            val catalog = categories.catalog.takeIf { visibleCategories }
+            LaunchedEffect(catalog, categories.online) {
+                purchaseViewModel.updateCategoryCatalog(catalog.takeIf { categories.online })
+            }
             LaunchedEffect(signedIn) {
                 if (signedIn) {
                     homeViewModel.refresh()
                 } else {
                     homeViewModel.closeSession()
-                    categoryViewModel.invalidate()
                 }
             }
             LaunchedEffect(purchaseAccess) {
-                if (purchaseAccess.blocked) categoryViewModel.invalidate()
                 if (signedIn && purchaseAccess.blocked && (home.home?.accountingStartsOn != null || home.cabinet)) {
                     homeViewModel.onHomeRestricted()
                 }
             }
-            LaunchedEffect(signedIn, home.loaded, home.home?.accountingStartsOn, purchaseAccess.blocked) {
+            LaunchedEffect(signedIn, home.loaded, home.home?.accountingStartsOn) {
                 if (signedIn && home.loaded && !purchaseAccess.blocked && (home.home == null || home.home?.accountingStartsOn != null)) {
                     categoryViewModel.refresh()
                 }
@@ -74,7 +82,7 @@ class MainActivity : ComponentActivity() {
                         HomeScreen(home, homeViewModel)
                     }
 
-                    categories.open && !purchaseAccess.blocked -> {
+                    categories.open && visibleCategories -> {
                         CategoryScreen(categories, home.home?.canManage == true, categoryViewModel)
                     }
 
@@ -88,7 +96,7 @@ class MainActivity : ComponentActivity() {
                             PurchaseScreen(
                                 purchaseViewModel,
                                 openCabinet = homeViewModel::openCabinet,
-                                catalog = categories.catalog.takeUnless { purchaseAccess.blocked },
+                                catalog = catalog,
                                 openCategories = categoryViewModel::open,
                                 refreshCategories = categoryViewModel::refresh,
                                 openSetup = {

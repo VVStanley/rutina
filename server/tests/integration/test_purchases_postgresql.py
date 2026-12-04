@@ -13,12 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
 
 from rutina.config import Settings
-from rutina.db.queries.categories import category_has_purchases
+from rutina.db.queries.categories import category_has_purchases, find_category
 from rutina.db.queries.purchases import (
     find_reference,
     get_purchase,
     lock_purchase_sync_state,
     lock_submission,
+    mark_purchase_category_renamed,
     mark_purchase_sync_change,
 )
 from rutina.db.session import build_engine
@@ -39,7 +40,9 @@ from rutina.features.purchases.categories import CategoryService, ChangeCategory
 from rutina.features.purchases.category_router import MutationResponse, SyncResponse
 from rutina.features.purchases.demo_data import DEMO_ACCOUNTING_START, seed_demo_purchases
 from rutina.features.purchases.errors import (
+    CategoryHasChildrenError,
     CategoryInUseError,
+    CategoryParentInvalidError,
     CategoryUnavailableError,
     PurchaseNotFoundError,
     PurchaseVersionConflictError,
@@ -1229,14 +1232,32 @@ def test_categories_access_retries_and_purchase_sync(
         == "purchase_result_unavailable"
     )
     child = MutationResponse.model_validate(
-        change(member, action="create", name="Молотки", parent_id=root).json()
+        change(
+            member,
+            action="create",
+            name="Молотки",
+            parent_id=root,
+            generation=str(initial.cursor.generation),
+        ).json()
     ).id
     assert (
-        change(member, action="create", name="Ещё уровень", parent_id=child).json()["code"]
+        change(
+            member,
+            action="create",
+            name="Ещё уровень",
+            parent_id=child,
+            generation=str(initial.cursor.generation),
+        ).json()["code"]
         == "category_parent_invalid"
     )
     assert (
-        change(other, action="create", name="Чужая", parent_id=root).json()["code"]
+        change(
+            other,
+            action="create",
+            name="Чужая",
+            parent_id=root,
+            generation=str(sync(other).cursor.generation),
+        ).json()["code"]
         == "category_parent_invalid"
     )
     assert change(member, action="create", name="  ").status_code == 422
@@ -1288,7 +1309,11 @@ def test_categories_access_retries_and_purchase_sync(
         "generation": generation,
         "name": "Ручные инструменты",
     }
-    assert change(admin, **rename).status_code == 200
+    rename_ticket = str(api.issue(admin))
+    assert change(admin, **rename, submission_id=rename_ticket).json() == {"id": child}
+    renamed = sync(member, new)
+    assert change(admin, **rename, submission_id=rename_ticket).json() == {"id": child}
+    assert sync(member, renamed).cursor == renamed.cursor
     assert change(member, **rename).json()["code"] == "category_version_conflict"
     assert (
         change(admin, action="delete", id=child, version=2, generation=generation).json()["code"]
@@ -1316,12 +1341,51 @@ def test_categories_access_retries_and_purchase_sync(
     removed = sync(member, before_removal)
     assert removed.removed_ids == [unused] and removed.categories == []
 
+    async def rotate_generation() -> None:
+        engine = build_engine(database)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    update(PurchaseSyncState)
+                    .where(PurchaseSyncState.home_id == new.cursor.home_id)
+                    .values(generation=uuid4())
+                )
+        finally:
+            await engine.dispose()
+
+    run(rotate_generation())
+    restored = sync(member, removed)
+    assert restored.full and str(restored.cursor.generation) != generation
+    for stale in (None, generation):
+        assert (
+            change(
+                member, action="create", name="Старый ввод", parent_id=root, generation=stale
+            ).json()["code"]
+            == "category_parent_invalid"
+        )
+    stale_purchase = CreatePurchaseRequest(
+        submission_id=api.issue(member),
+        name="Покупка после восстановления",
+        amount_kopecks=150,
+        purchased_on=HOME_TODAY,
+        category_id=child,
+        category_generation=UUID(generation),
+    )
+    response = api.client.post(
+        "/purchases", headers=headers(member), json=stale_purchase.model_dump(mode="json")
+    )
+    assert response.json()["code"] == "purchase_category_unavailable"
+    fresh = stale_purchase.model_copy(update={"category_generation": restored.cursor.generation})
+    assert api.save(member, fresh).category.id == child
+
 
 @pytest.mark.parametrize("purchase_first", [True, False])
+@pytest.mark.parametrize("operation", ["create_purchase", "edit_purchase", "create_child"])
 def test_category_removal_and_purchase_are_serialized(
     purchase_api: PurchaseTestApi,
     database: Settings,
     purchase_first: bool,
+    operation: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     api = purchase_api
@@ -1340,8 +1404,37 @@ def test_category_removal_and_purchase_are_serialized(
             purchase_ticket = await purchases.issue_submission(member)
             draft = PurchaseDraft("Проверка связи", 150, HOME_TODAY, category, None, None)
             command = ChangeCategory(category, 1, generation, None)
+            prior = None
+            if operation == "edit_purchase":
+                original = api.form(member).categories[0].id
+                prior = await purchases.create(
+                    member,
+                    await purchases.issue_submission(member),
+                    PurchaseDraft("До переноса", 150, HOME_TODAY, original, None, None),
+                )
             locked = Event()
             release = Event()
+
+            async def write_reference() -> None:
+                if operation == "create_child":
+                    await categories.apply(
+                        member, purchase_ticket, CreateCategory("Дочерняя", category, generation)
+                    )
+                elif prior is not None:
+                    edited = await purchases.edit(member, prior.id, purchase_ticket, 1, draft)
+                    assert edited is not None and edited.purchase.category.id == category
+                else:
+                    assert (
+                        await purchases.create(member, purchase_ticket, draft)
+                    ).category.id == category
+
+            async def pause_parent(
+                session: AsyncSession, home_id: int, category_id: int
+            ) -> Category | None:
+                result = await find_category(session, home_id, category_id)
+                locked.set()
+                await wait_for(release.wait(), timeout=5)
+                return result
 
             async def pause_reference(
                 session: AsyncSession,
@@ -1362,23 +1455,97 @@ def test_category_removal_and_purchase_are_serialized(
                 return result
 
             if purchase_first:
-                monkeypatch.setattr(purchase_service, "find_reference", pause_reference)
-                purchase = create_task(purchases.create(member, purchase_ticket, draft))
+                if operation == "create_child":
+                    monkeypatch.setattr(category_service, "find_category", pause_parent)
+                else:
+                    monkeypatch.setattr(purchase_service, "find_reference", pause_reference)
+                purchase = create_task(write_reference())
                 await wait_for(locked.wait(), timeout=5)
                 removal = create_task(categories.apply(admin, delete_ticket, command))
                 release.set()
-                assert (await wait_for(purchase, timeout=5)).category.id == category
-                with pytest.raises(CategoryInUseError):
+                await wait_for(purchase, timeout=5)
+                with pytest.raises(
+                    CategoryHasChildrenError if operation == "create_child" else CategoryInUseError
+                ):
                     await wait_for(removal, timeout=5)
             else:
                 monkeypatch.setattr(category_service, "category_has_purchases", pause_removal)
                 removal = create_task(categories.apply(admin, delete_ticket, command))
                 await wait_for(locked.wait(), timeout=5)
-                purchase = create_task(purchases.create(member, purchase_ticket, draft))
+                purchase = create_task(write_reference())
                 release.set()
                 assert await wait_for(removal, timeout=5) == category
-                with pytest.raises(CategoryUnavailableError):
+                with pytest.raises(
+                    CategoryParentInvalidError
+                    if operation == "create_child"
+                    else CategoryUnavailableError
+                ):
                     await wait_for(purchase, timeout=5)
+        finally:
+            await engine.dispose()
+
+    run(race())
+
+
+def test_category_rename_serializes_with_purchase_write_and_exchange(
+    purchase_api: PurchaseTestApi, database: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = purchase_api
+    admin, member = api.login(DEMO_ADMIN), api.login(DEMO_MEMBER)
+
+    async def race() -> None:
+        engine = build_engine(database)
+        try:
+            purchases = PurchaseService(engine, api.clock)
+            categories = CategoryService(engine, api.clock)
+            category = await categories.apply(
+                admin, await purchases.issue_submission(admin), CreateCategory("До", None)
+            )
+            draft = PurchaseDraft("Покупка", 100, HOME_TODAY, category, None, None)
+            existing = await purchases.create(
+                member, await purchases.issue_submission(member), draft
+            )
+            before = await purchases.sync(member, PurchaseSyncRequest([], [], None))
+            rename_ticket = await purchases.issue_submission(admin)
+            purchase_ticket = await purchases.issue_submission(member)
+            locked, release = Event(), Event()
+
+            async def pause_rename(
+                session: AsyncSession, state: PurchaseSyncState, category_id: int
+            ) -> None:
+                await mark_purchase_category_renamed(session, state, category_id)
+                locked.set()
+                await wait_for(release.wait(), timeout=5)
+
+            def request(revision: int) -> PurchaseSyncRequest:
+                return PurchaseSyncRequest(
+                    [
+                        PurchaseSyncCursor(before.home_id, month.month, before.generation, revision)
+                        for month in before.months
+                    ],
+                    [],
+                    None,
+                )
+
+            monkeypatch.setattr(category_service, "mark_purchase_category_renamed", pause_rename)
+            renamed = create_task(
+                categories.apply(
+                    admin, rename_ticket, ChangeCategory(category, 1, before.generation, "После")
+                )
+            )
+            await wait_for(locked.wait(), timeout=5)
+            written = create_task(purchases.create(member, purchase_ticket, draft))
+            exchanged = create_task(purchases.sync(member, request(before.revision)))
+            release.set()
+            _, new, current = await wait_for(gather(renamed, written, exchanged), timeout=5)
+            following = await purchases.sync(member, request(current.revision))
+            changed = {
+                item.id: item.category.name
+                for response in (current, following)
+                for month in response.months
+                for item in month.purchases
+            }
+            assert changed == {existing.id: "После", new.id: "После"}
         finally:
             await engine.dispose()
 

@@ -39,7 +39,7 @@ SyncRevision = Annotated[int, Field(strict=True, ge=0, le=MAX_AMOUNT_KOPECKS)]
 MAX_CALENDAR_MONTHS = date.max.year * 12
 
 
-class CreatePurchaseRequest(BaseModel):
+class PurchaseWriteRequest(BaseModel):
     submission_id: UUID
     name: PurchaseName
     amount_kopecks: Annotated[int, Field(strict=True, ge=0, le=MAX_AMOUNT_KOPECKS)]
@@ -70,6 +70,10 @@ class CreatePurchaseRequest(BaseModel):
         )
 
 
+class CreatePurchaseRequest(PurchaseWriteRequest):
+    category_generation: UUID | None = None
+
+
 class PurchaseOptionResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -77,7 +81,7 @@ class PurchaseOptionResponse(BaseModel):
     name: str
 
 
-class EditPurchaseRequest(CreatePurchaseRequest):
+class EditPurchaseRequest(PurchaseWriteRequest):
     expected_version: PositiveId
     expected_generation: UUID | None = None
 

@@ -134,6 +134,7 @@
     <string name="category_has_children">This category has subcategories.</string>
     <string name="category_in_use">This category is used by purchases.</string>
     <string name="category_parent_invalid">The selected parent category is unavailable.</string>
+    <string name="category_select_parent">Select a parent category again</string>
     <string name="category_removed">This category was deleted. Changes cannot be saved.</string>
     <string name="category_conflict">This category changed on another device. Your changes are still unsaved.</string>
     <string name="category_current_name">Current name: %1$s</string>

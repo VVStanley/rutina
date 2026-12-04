@@ -126,7 +126,7 @@ internal fun PurchaseScreen(
             }
 
             is PurchasePage.Form -> {
-                PurchaseForm(page, viewModel, catalog, openCategories)
+                PurchaseForm(page, viewModel, catalog, openCategories, refreshCategories)
             }
 
             is PurchasePage.Detail -> {
@@ -329,6 +329,7 @@ private fun PurchaseForm(
     viewModel: PurchaseViewModel,
     catalog: CategoryCatalog?,
     openCategories: (() -> Unit)?,
+    refreshCategories: (() -> Unit)?,
 ) {
     if (form.conflict != null) {
         PurchaseConflict(form, form.conflict, viewModel)
@@ -359,14 +360,18 @@ private fun PurchaseForm(
             PurchaseDateDialog(options, draft.date, viewModel::finishDateSelection)
         }
         if (options != null) {
-            OptionPicker(
-                label = R.string.purchase_category,
-                placeholder = R.string.purchase_choose_category,
-                options = options.categories.map { option -> option.copy(name = catalog?.path(option.id) ?: option.name) },
-                selectedId = draft.categoryId,
-                enabled = editable && !form.loadingOptions,
-            ) { id -> viewModel.edit { it.copy(categoryId = id) } }
-            if (options.categories.isEmpty() && openCategories != null && !form.submitting) CategoryLink(openCategories)
+            if (catalog != null) {
+                OptionPicker(
+                    label = R.string.purchase_category,
+                    placeholder = R.string.purchase_choose_category,
+                    options = catalog.entries.map { PurchaseOption(it.id, catalog.path(it.id) ?: it.name) },
+                    selectedId = draft.categoryId,
+                    enabled = editable && !form.loadingOptions,
+                ) { id -> if (id != null) viewModel.selectCategory(id, catalog) }
+                if (catalog.entries.isEmpty() && openCategories != null && !form.submitting) CategoryLink(openCategories)
+            } else if (refreshCategories != null) {
+                TextButton(onClick = refreshCategories, enabled = editable) { Text(stringResource(R.string.category_not_loaded)) }
+            }
             OptionPicker(
                 label = R.string.purchase_recipient,
                 placeholder = if (form.recipientNeedsChoice) R.string.purchase_choose_recipient else R.string.purchase_family,

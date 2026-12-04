@@ -6,15 +6,22 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import app.rutina.core.network.ErrorCode
+import app.rutina.feature.auth.data.PurchaseAccessEpoch
+import app.rutina.feature.auth.data.PurchaseHomeAccess
+import app.rutina.feature.auth.data.SessionAccess
 import app.rutina.feature.purchases.data.CategoryCatalog
 import app.rutina.feature.purchases.data.CategoryCommand
+import app.rutina.feature.purchases.data.CategoryData
 import app.rutina.feature.purchases.data.CategoryEntry
-import app.rutina.feature.purchases.data.CategoryRepository
 import app.rutina.feature.purchases.data.PurchaseResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -32,6 +39,8 @@ internal data class CategoryPending(
 )
 
 internal data class CategoryState(
+    val epoch: PurchaseAccessEpoch? = null,
+    val session: SessionAccess? = null,
     val open: Boolean = false,
     val catalog: CategoryCatalog? = null,
     val selected: Long? = null,
@@ -51,25 +60,60 @@ internal data class CategoryState(
 }
 
 internal class CategoryViewModel(
-    private val repository: CategoryRepository,
+    private val repository: CategoryData,
+    private val homeAccess: StateFlow<PurchaseHomeAccess>,
+    private val sessionAccess: StateFlow<SessionAccess>,
 ) : ViewModel() {
-    private val mutableState = MutableStateFlow(CategoryState())
+    private var epoch = homeAccess.value.epoch
+    private var session = sessionAccess.value
+    private val mutableState = MutableStateFlow(CategoryState(epoch, session))
     val state: StateFlow<CategoryState> = mutableState.asStateFlow()
     private var work: Job? = null
+    private var operation: Any? = null
 
-    fun invalidate() {
+    init {
+        viewModelScope.launch {
+            var wasBlocked = homeAccess.value.blocked
+            combine(homeAccess, sessionAccess) { _, _ -> Unit }.collect {
+                val blocked = homeAccess.value.blocked
+                val changed = synchronizeAccess()
+                if (!blocked && (changed || wasBlocked)) refresh()
+                wasBlocked = blocked
+            }
+        }
+    }
+
+    private fun hasAccess(
+        home: PurchaseHomeAccess,
+        currentSession: SessionAccess,
+    ): Boolean = home.epoch === epoch && !home.blocked && currentSession === session && currentSession.rejection == null
+
+    private fun synchronizeAccess(): Boolean {
+        val home = homeAccess.value
+        val currentSession = sessionAccess.value
+        if (home.epoch === epoch && currentSession === session) return false
+        epoch = home.epoch
+        session = currentSession
+        operation = null
         work?.cancel()
-        mutableState.value = CategoryState()
+        mutableState.value = CategoryState(epoch, session)
+        return true
     }
 
     fun open() {
+        synchronizeAccess()
+        if (!hasAccess(homeAccess.value, sessionAccess.value)) return
         mutableState.value = state.value.copy(open = true, error = null, resultUnavailable = false)
         refresh()
     }
 
     fun refresh() =
         runBusy {
-            if (state.value.catalog == null) mutableState.value = state.value.copy(catalog = repository.cached())
+            if (state.value.catalog == null) {
+                val cached = repository.cached()
+                ensureAccess()
+                mutableState.value = state.value.copy(catalog = cached)
+            }
             load()
         }
 
@@ -105,9 +149,34 @@ internal class CategoryViewModel(
     }
 
     fun add(parentId: Long?) {
-        if (!state.value.editable) return
+        val current = state.value
+        val catalog = current.catalog ?: return
+        if (!current.editable) return
+        val generation = catalog.cursor.generation.takeIf { parentId != null }
         mutableState.value =
-            state.value.copy(draft = CategoryDraft(parentId = parentId), error = null, resultUnavailable = false, draftIssue = null)
+            current.copy(
+                draft = CategoryDraft(parentId = parentId, generation = generation),
+                error = null,
+                resultUnavailable = false,
+                draftIssue = null,
+            )
+    }
+
+    fun selectParent(parent: CategoryEntry) {
+        val current = state.value
+        val draft = current.draft ?: return
+        val catalog = current.catalog ?: return
+        if (!current.editable || current.draftIssue != ErrorCode.CATEGORY_PARENT_INVALID ||
+            parent.parentId != null || parent !in catalog.entries
+        ) {
+            return
+        }
+        mutableState.value =
+            current.copy(
+                draft = draft.copy(parentId = parent.id, generation = catalog.cursor.generation),
+                error = null,
+                draftIssue = null,
+            )
     }
 
     fun rename(entry: CategoryEntry) {
@@ -141,7 +210,7 @@ internal class CategoryViewModel(
                 }
 
                 actual == null && current.online -> {
-                    CategoryDraft(draft.name, draft.parentId)
+                    CategoryDraft(draft.name, draft.parentId, generation = draft.generation)
                 }
 
                 actual != null && (actual.version != draft.original?.version || generation != draft.generation) -> {
@@ -152,7 +221,13 @@ internal class CategoryViewModel(
                     return
                 }
             }
-        mutableState.value = current.copy(draft = updated, error = null, resultUnavailable = false, draftIssue = null)
+        mutableState.value =
+            current.copy(
+                draft = updated,
+                error = null,
+                resultUnavailable = false,
+                draftIssue = parentIssue(updated, current.catalog),
+            )
     }
 
     fun confirmDelete(entry: CategoryEntry) {
@@ -180,7 +255,7 @@ internal class CategoryViewModel(
         val original = draft.original
         val command =
             if (original == null) {
-                CategoryCommand.Create(draft.parentId, name)
+                CategoryCommand.Create(draft.parentId, name, draft.generation.takeIf { draft.parentId != null })
             } else {
                 CategoryCommand.Change(original, checkNotNull(draft.generation), name)
             }
@@ -196,23 +271,32 @@ internal class CategoryViewModel(
     }
 
     fun checkResult() {
+        synchronizeAccess()
         val pending = state.value.pending ?: return
-        runBusy { send(pending) }
+        runBusy { send(pending, it) }
     }
 
     private fun submit(command: CategoryCommand) {
+        synchronizeAccess()
         if (!state.value.editable) return
-        runBusy {
-            when (val result = repository.issue()) {
-                is PurchaseResult.Success -> send(CategoryPending(result.value, command))
+        runBusy { epoch ->
+            val result = repository.issue(epoch)
+            ensureAccess()
+            when (result) {
+                is PurchaseResult.Success -> send(CategoryPending(result.value, command), epoch)
                 is PurchaseResult.Rejected -> mutableState.value = state.value.copy(error = result.code, online = false)
                 else -> mutableState.value = state.value.copy(online = false)
             }
         }
     }
 
-    private suspend fun send(pending: CategoryPending) {
-        when (val result = repository.mutate(pending.id, pending.command)) {
+    private suspend fun send(
+        pending: CategoryPending,
+        epoch: PurchaseAccessEpoch,
+    ) {
+        val result = repository.mutate(pending.id, pending.command, epoch)
+        ensureAccess()
+        when (result) {
             is PurchaseResult.Success -> {
                 val removed = (pending.command as? CategoryCommand.Change)?.let { it.name == null } == true
                 mutableState.value =
@@ -236,7 +320,8 @@ internal class CategoryViewModel(
                 if (needsReload || resultUnavailable) load()
                 val draftIssue =
                     if (state.value.draft != null &&
-                        result.code in listOf(ErrorCode.CATEGORY_VERSION_CONFLICT, ErrorCode.CATEGORY_NOT_FOUND)
+                        result.code in
+                        listOf(ErrorCode.CATEGORY_VERSION_CONFLICT, ErrorCode.CATEGORY_NOT_FOUND, ErrorCode.CATEGORY_PARENT_INVALID)
                     ) {
                         result.code
                     } else {
@@ -258,29 +343,68 @@ internal class CategoryViewModel(
 
     private suspend fun load() {
         val result = repository.refresh()
+        ensureAccess()
         mutableState.value =
             when (result) {
-                is PurchaseResult.Success -> state.value.copy(catalog = result.value, online = true, savedAwaitingRefresh = false)
-                is PurchaseResult.Rejected -> state.value.copy(online = false, error = result.code)
-                else -> state.value.copy(online = false)
+                is PurchaseResult.Success -> {
+                    state.value.copy(
+                        catalog = result.value,
+                        online = true,
+                        savedAwaitingRefresh = false,
+                        draftIssue = state.value.draftIssue ?: parentIssue(state.value.draft, result.value),
+                    )
+                }
+
+                is PurchaseResult.Rejected -> {
+                    state.value.copy(online = false, error = result.code)
+                }
+
+                else -> {
+                    state.value.copy(online = false)
+                }
             }
     }
 
-    private fun runBusy(action: suspend () -> Unit) {
-        if (state.value.busy) return
+    private fun parentIssue(
+        draft: CategoryDraft?,
+        catalog: CategoryCatalog?,
+    ): ErrorCode? {
+        if (draft?.parentId == null || draft.original != null || catalog == null) return null
+        return ErrorCode.CATEGORY_PARENT_INVALID.takeIf {
+            draft.generation != catalog.cursor.generation || catalog.entries.none { it.id == draft.parentId && it.parentId == null }
+        }
+    }
+
+    private suspend fun ensureAccess() {
+        currentCoroutineContext().ensureActive()
+        if (!hasAccess(homeAccess.value, sessionAccess.value)) throw CancellationException("Category access changed")
+    }
+
+    private fun runBusy(action: suspend (PurchaseAccessEpoch) -> Unit) {
+        synchronizeAccess()
+        if (state.value.busy || !hasAccess(homeAccess.value, sessionAccess.value)) return
+        val attempt = Any()
+        val startedEpoch = epoch
+        operation = attempt
         mutableState.value = state.value.copy(busy = true, error = null)
         work =
             viewModelScope.launch {
                 try {
-                    action()
+                    ensureAccess()
+                    action(startedEpoch)
                 } finally {
-                    mutableState.value = state.value.copy(busy = false)
+                    if (operation === attempt && hasAccess(homeAccess.value, sessionAccess.value)) {
+                        mutableState.value = state.value.copy(busy = false)
+                    }
                 }
             }
     }
 
     companion object {
-        fun factory(repository: CategoryRepository): ViewModelProvider.Factory =
-            viewModelFactory { initializer { CategoryViewModel(repository) } }
+        fun factory(
+            repository: CategoryData,
+            homeAccess: StateFlow<PurchaseHomeAccess>,
+            sessionAccess: StateFlow<SessionAccess>,
+        ): ViewModelProvider.Factory = viewModelFactory { initializer { CategoryViewModel(repository, homeAccess, sessionAccess) } }
     }
 }

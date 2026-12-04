@@ -33,12 +33,14 @@ internal sealed interface CategoryCommand {
     data class Create(
         val parentId: Long?,
         val name: String,
+        val generation: UUID?,
     ) : CategoryCommand {
         override fun body(submission: UUID): JSONObject =
             JSONObject()
                 .put("action", "create")
                 .put("submission_id", submission.toString())
                 .put("parent_id", parentId ?: JSONObject.NULL)
+                .put("generation", generation?.toString())
                 .put("name", name)
     }
 
