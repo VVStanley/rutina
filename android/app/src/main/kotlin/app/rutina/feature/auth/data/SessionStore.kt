@@ -25,11 +25,13 @@ private const val FILE_NAME = "rutina-session"
 private const val LEGACY_FILE_VERSION = 1
 private const val OFFLINE_FILE_VERSION = 2
 private const val PURCHASE_BLOCK_FILE_VERSION = 3
-private const val FILE_VERSION = 4
+private const val FAMILY_OFFLINE_FILE_VERSION = 4
+private const val FILE_VERSION = 5
 private const val NOT_LOADED = 0
 private const val OFFLINE_ALLOWED = 1
 private const val PURCHASES_BLOCKED = 2
 private const val FAMILY_OFFLINE_ALLOWED = 4
+private const val CATEGORY_OFFLINE_ALLOWED = 8
 private const val KEY_STORE = "AndroidKeyStore"
 private const val KEY_ALIAS = "rutina.auth-session"
 private const val KEY_SIZE_BITS = 256
@@ -45,6 +47,7 @@ internal data class LocalSession(
     val offlineAllowed: Boolean = false,
     val purchasesBlocked: Boolean = false,
     val familyOfflineAllowed: Boolean = false,
+    val categoryOfflineAllowed: Boolean = false,
 ) {
     override fun toString(): String = "LocalSession(accountId=$accountId)"
 }
@@ -83,7 +86,8 @@ internal class SessionStore(
             val storedAccess = if (version >= OFFLINE_FILE_VERSION) reader.readUnsignedByte() else NOT_LOADED
             val maxAccess =
                 when (version) {
-                    FILE_VERSION -> FAMILY_OFFLINE_ALLOWED or PURCHASES_BLOCKED
+                    FILE_VERSION -> CATEGORY_OFFLINE_ALLOWED or FAMILY_OFFLINE_ALLOWED or PURCHASES_BLOCKED
+                    FAMILY_OFFLINE_FILE_VERSION -> FAMILY_OFFLINE_ALLOWED or PURCHASES_BLOCKED
                     PURCHASE_BLOCK_FILE_VERSION -> PURCHASES_BLOCKED
                     else -> OFFLINE_ALLOWED
                 }
@@ -116,6 +120,7 @@ internal class SessionStore(
                     purchaseBits == OFFLINE_ALLOWED,
                     purchaseBits == PURCHASES_BLOCKED || legacyRestriction,
                     storedAccess and FAMILY_OFFLINE_ALLOWED != 0,
+                    storedAccess and CATEGORY_OFFLINE_ALLOWED != 0,
                 )
             }
         }
@@ -174,6 +179,7 @@ internal class SessionStore(
                 offlineAllowed = allowed,
                 purchasesBlocked = blocked,
                 familyOfflineAllowed = current.familyOfflineAllowed && allowed,
+                categoryOfflineAllowed = current.categoryOfflineAllowed && allowed,
             )
         saveAccess(current, updated, denying = !allowed)
         return true
@@ -187,6 +193,14 @@ internal class SessionStore(
         val current = read()
         if (!current.matchesBinding(expected)) return false
         saveAccess(current, current.copy(familyOfflineAllowed = allowed), denying = !allowed)
+        return true
+    }
+
+    @Synchronized
+    fun allowCategoryOfflineAccess(expected: LocalSession): Boolean {
+        val current = read()
+        if (!current.matchesBinding(expected) || current.purchasesBlocked) return false
+        saveAccess(current, current.copy(categoryOfflineAllowed = true), denying = false)
         return true
     }
 
@@ -207,7 +221,9 @@ internal class SessionStore(
                 updated.purchasesBlocked -> PURCHASES_BLOCKED
                 else -> NOT_LOADED
             }
-        val access = purchaseBits or if (updated.familyOfflineAllowed) FAMILY_OFFLINE_ALLOWED else NOT_LOADED
+        val familyBits = if (updated.familyOfflineAllowed) FAMILY_OFFLINE_ALLOWED else NOT_LOADED
+        val categoryBits = if (updated.categoryOfflineAllowed) CATEGORY_OFFLINE_ALLOWED else NOT_LOADED
+        val access = purchaseBits or familyBits or categoryBits
         val save = { write(checkNotNull(current.accountId), token, current.homeId, offlineAccess = access) }
         if (denying) persistDenial(token, save) else save()
     }

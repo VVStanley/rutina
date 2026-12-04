@@ -44,6 +44,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.rutina.R
+import app.rutina.feature.purchases.data.CategoryCatalog
 import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.purchases.data.PurchaseOption
 import app.rutina.feature.purchases.data.PurchaseOptions
@@ -60,6 +61,9 @@ import java.util.Currency
 internal fun PurchaseScreen(
     viewModel: PurchaseViewModel,
     openCabinet: (() -> Unit)? = null,
+    catalog: CategoryCatalog? = null,
+    openCategories: (() -> Unit)? = null,
+    refreshCategories: (() -> Unit)? = null,
     openSetup: (() -> Unit)? = null,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -114,20 +118,20 @@ internal fun PurchaseScreen(
         }
         when (page) {
             PurchasePage.Home -> {
-                PurchaseHome(state, viewModel)
+                PurchaseHome(state, viewModel, openCategories)
             }
 
             PurchasePage.List -> {
-                PurchaseList(state, viewModel)
+                PurchaseList(state, viewModel, openCategories, refreshCategories)
             }
 
             is PurchasePage.Form -> {
-                PurchaseForm(page, viewModel)
+                PurchaseForm(page, viewModel, catalog, openCategories)
             }
 
             is PurchasePage.Detail -> {
                 val purchase = state.purchases.find { it.id == page.id }
-                PurchaseDetail(page, purchase, state.suspendedForm == null, viewModel)
+                PurchaseDetail(page, purchase, state.suspendedForm == null, viewModel, catalog)
             }
         }
     }
@@ -137,6 +141,7 @@ internal fun PurchaseScreen(
 private fun PurchaseHome(
     state: PurchaseState,
     viewModel: PurchaseViewModel,
+    openCategories: (() -> Unit)?,
 ) {
     Column(
         modifier = Modifier.padding(16.dp),
@@ -162,6 +167,7 @@ private fun PurchaseHome(
                 Text(stringResource(R.string.purchase_list))
             }
         }
+        if (openCategories != null) CategoryLink(openCategories)
     }
 }
 
@@ -169,6 +175,8 @@ private fun PurchaseHome(
 private fun PurchaseList(
     state: PurchaseState,
     viewModel: PurchaseViewModel,
+    openCategories: (() -> Unit)?,
+    refreshCategories: (() -> Unit)?,
 ) {
     var choosingMonth by remember { mutableStateOf(false) }
     val locale = LocalConfiguration.current.locales[0]
@@ -212,7 +220,10 @@ private fun PurchaseList(
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                TextButton(onClick = viewModel::refresh, enabled = !state.refreshing) {
+                TextButton(onClick = {
+                    viewModel.refresh()
+                    refreshCategories?.invoke()
+                }, enabled = !state.refreshing) {
                     Text(stringResource(R.string.purchase_refresh))
                 }
             }
@@ -261,7 +272,13 @@ private fun PurchaseList(
                 }
             }
         }
+        if (openCategories != null) item { CategoryLink(openCategories) }
     }
+}
+
+@Composable
+private fun CategoryLink(open: () -> Unit) {
+    OutlinedButton(onClick = open, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.category_title)) }
 }
 
 @Composable
@@ -310,6 +327,8 @@ private fun YearMonth.formatMonth(): String = format(DateTimeFormatter.ofPattern
 private fun PurchaseForm(
     form: PurchasePage.Form,
     viewModel: PurchaseViewModel,
+    catalog: CategoryCatalog?,
+    openCategories: (() -> Unit)?,
 ) {
     if (form.conflict != null) {
         PurchaseConflict(form, form.conflict, viewModel)
@@ -343,10 +362,11 @@ private fun PurchaseForm(
             OptionPicker(
                 label = R.string.purchase_category,
                 placeholder = R.string.purchase_choose_category,
-                options = options.categories,
+                options = options.categories.map { option -> option.copy(name = catalog?.path(option.id) ?: option.name) },
                 selectedId = draft.categoryId,
                 enabled = editable && !form.loadingOptions,
             ) { id -> viewModel.edit { it.copy(categoryId = id) } }
+            if (options.categories.isEmpty() && openCategories != null && !form.submitting) CategoryLink(openCategories)
             OptionPicker(
                 label = R.string.purchase_recipient,
                 placeholder = if (form.recipientNeedsChoice) R.string.purchase_choose_recipient else R.string.purchase_family,
@@ -529,13 +549,14 @@ private fun PurchaseDetail(
     cached: Purchase?,
     canEdit: Boolean,
     viewModel: PurchaseViewModel,
+    catalog: CategoryCatalog?,
 ) {
     Column(
         modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         val details = page.details
-        cached?.let { PurchaseFacts(it) }
+        cached?.let { PurchaseFacts(it, catalog?.path(it.category.id)) }
         page.message?.let { StatusText(it.resource()) }
         if (page.loading || page.deletion is Deletion.Submitting) StatusText(R.string.purchase_loading)
         when (page.deletion) {
@@ -662,12 +683,15 @@ private fun EarlierDrafts(
 }
 
 @Composable
-private fun PurchaseFacts(purchase: Purchase) {
+private fun PurchaseFacts(
+    purchase: Purchase,
+    categoryPath: String? = null,
+) {
     Text(purchase.name, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
     Text(stringResource(R.string.purchase_bought))
     Fact(R.string.purchase_actual_amount, formatRubles(purchase.amountKopecks))
     Fact(R.string.purchase_date, formatDate(purchase.purchasedOn))
-    Fact(R.string.purchase_category, purchase.category.name)
+    Fact(R.string.purchase_category, categoryPath ?: purchase.category.name)
     Fact(R.string.purchase_recipient, purchase.recipient?.name ?: stringResource(R.string.purchase_family))
     purchase.comment?.let { Fact(R.string.purchase_comment, it) }
 }

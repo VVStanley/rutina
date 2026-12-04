@@ -12,6 +12,8 @@ from rutina.features.auth.service import AuthService, utc_now
 from rutina.features.health.router import build_health_router
 from rutina.features.homes.router import build_home_router
 from rutina.features.homes.service import HomeService
+from rutina.features.purchases.categories import CategoryService
+from rutina.features.purchases.category_router import build_category_router
 from rutina.features.purchases.router import build_purchase_router
 from rutina.features.purchases.service import PurchaseService
 from rutina.observability import configure_logging, invalid_request, observe_request
@@ -37,4 +39,5 @@ def create_app(
     app.include_router(build_auth_router(AuthService(engine, clock)))
     app.include_router(build_home_router(HomeService(engine, clock)))
     app.include_router(build_purchase_router(PurchaseService(engine, clock)))
+    app.include_router(build_category_router(CategoryService(engine, clock)))
     return app

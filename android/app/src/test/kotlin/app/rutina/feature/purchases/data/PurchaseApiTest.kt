@@ -213,6 +213,22 @@ class PurchaseApiTest {
         }
 
     @Test
+    fun categoryRetrySendsTheSameCommandAfterAnUnknownResponse() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val client = server.client()
+                val command = CategoryCommand.Change(CategoryEntry(7, null, "Дом", 2), UUID(0, 1), null)
+                server.reply(503, """{"code":"database_unavailable"}""")
+                assertEquals(PurchaseResult.Unknown, client.mutateCategory(TOKEN, SUBMISSION_ID, command))
+                val original = server.request()
+
+                server.reply(409, """{"code":"category_has_children"}""")
+                assertEquals(PurchaseResult.Rejected(ErrorCode.CATEGORY_HAS_CHILDREN), client.mutateCategory(TOKEN, SUBMISSION_ID, command))
+                assertEquals(original, server.request())
+            }
+        }
+
+    @Test
     fun onlyRecognizedStatusAndErrorPairsRejectTheSave() =
         runBlocking {
             PurchaseServer().use { server ->

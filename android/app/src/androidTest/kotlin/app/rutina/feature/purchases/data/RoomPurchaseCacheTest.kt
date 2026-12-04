@@ -62,6 +62,32 @@ class RoomPurchaseCacheTest {
         }
 
     @Test
+    fun categoryDeltasSurviveReopenWithoutChangingPurchasesOrAnotherAccount() =
+        runBlocking(Dispatchers.IO) {
+            val otherAccount = 2L
+            val cursor = CategoryCursor(OWNER.homeId, UUID.randomUUID(), 1)
+            val root = CategoryEntry(ITEM.category.id, null, ITEM.category.name, 1)
+            val child = CategoryEntry(root.id + 1, root.id, "Подкатегория", 1)
+            val full = CategorySync(cursor, true, listOf(root, child), emptyList())
+            cache.apply(OWNER, snapshot(listOf(ITEM)), null, STAMP)
+            val purchasesBefore = cache.read(OWNER)
+            database.categories().apply(OWNER.accountId, full)
+            val otherBefore = database.categories().apply(otherAccount, full)
+            val renamed = root.copy(name = "Новое название", version = 2)
+            val delta = CategorySync(cursor.copy(revision = 2), false, listOf(renamed), listOf(child.id))
+            val after = database.categories().apply(OWNER.accountId, delta)
+
+            database.close()
+            openDatabase()
+
+            assertEquals(listOf(renamed), after.entries)
+            assertEquals(delta.cursor, after.cursor)
+            assertEquals(after, database.categories().catalog(OWNER.accountId, OWNER.homeId))
+            assertEquals(otherBefore, database.categories().catalog(otherAccount, OWNER.homeId))
+            assertEquals(purchasesBefore, cache.read(OWNER))
+        }
+
+    @Test
     fun failedReplacementRollsBackThePreviousListAndTimestamp() =
         runBlocking(Dispatchers.IO) {
             cache.apply(OWNER, snapshot(listOf(ITEM)), null, STAMP)

@@ -31,3 +31,23 @@ class PurchaseVersionConflictError(AppError):
 
 class PurchaseDeleteForbiddenError(AppError):
     code = ErrorCode.PURCHASE_DELETE_FORBIDDEN
+
+
+class CategoryNotFoundError(AppError):
+    code = ErrorCode.CATEGORY_NOT_FOUND
+
+
+class CategoryParentInvalidError(AppError):
+    code = ErrorCode.CATEGORY_PARENT_INVALID
+
+
+class CategoryHasChildrenError(AppError):
+    code = ErrorCode.CATEGORY_HAS_CHILDREN
+
+
+class CategoryInUseError(AppError):
+    code = ErrorCode.CATEGORY_IN_USE
+
+
+class CategoryVersionConflictError(AppError):
+    code = ErrorCode.CATEGORY_VERSION_CONFLICT

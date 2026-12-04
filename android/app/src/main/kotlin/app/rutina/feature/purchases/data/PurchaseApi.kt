@@ -119,6 +119,23 @@ internal class PurchaseApi(
             parseUuid(value)
         }
 
+    suspend fun issueCategorySubmission(token: String): PurchaseResult<UUID> =
+        request("/purchases/submissions", JSONObject(), HttpURLConnection.HTTP_CREATED, sessionToken = token) {
+            (it.opt("submission_id") as? String)?.let(::parseUuid)
+        }
+
+    suspend fun syncCategories(
+        token: String,
+        cursor: CategoryCursor?,
+    ): PurchaseResult<CategorySync> =
+        request("/categories/sync", JSONObject().put("cursor", cursor?.body()), sessionToken = token, parse = ::parseCategorySync)
+
+    suspend fun mutateCategory(
+        token: String,
+        id: UUID,
+        command: CategoryCommand,
+    ): PurchaseResult<Long> = request("/categories/mutations", command.body(id), sessionToken = token) { it.readId("id") }
+
     override suspend fun create(
         id: UUID,
         purchase: NewPurchase,
@@ -170,9 +187,10 @@ internal class PurchaseApi(
         path: String,
         body: JSONObject? = null,
         expectedStatus: Int = HttpURLConnection.HTTP_OK,
+        sessionToken: String? = null,
         parse: (JSONObject) -> T?,
     ): PurchaseResult<T> {
-        val token = storedToken() ?: return PurchaseResult.Unavailable
+        val token = sessionToken ?: storedToken() ?: return PurchaseResult.Unavailable
         var sendingBody = false
         var recheckUnauthorized = false
         val result =
@@ -206,7 +224,11 @@ internal class PurchaseApi(
                         recheckUnauthorized = body != null && status == HttpURLConnection.HTTP_UNAUTHORIZED && errorBody == null
                         val code = errorBody?.opt("code")
                         val error = ErrorCode.entries.find { it.wireName == code }
-                        if (error != null && status == purchaseStatus(error)) {
+                        val expectedErrorStatus =
+                            error?.let {
+                                if (path == "/categories/mutations") categoryMutationStatus(it) else purchaseStatus(it)
+                            }
+                        if (error != null && status == expectedErrorStatus) {
                             onRejected(token, error)
                             PurchaseResult.Rejected(error)
                         } else {
@@ -318,6 +340,21 @@ private fun purchaseStatus(code: ErrorCode): Int? =
         ErrorCode.INVALID_REQUEST, ErrorCode.PURCHASE_DATE_OUT_OF_RANGE -> 422
 
         else -> null
+    }
+
+private fun categoryMutationStatus(code: ErrorCode): Int? =
+    when (code) {
+        ErrorCode.AUTH_HOME_FORBIDDEN -> HttpURLConnection.HTTP_FORBIDDEN
+
+        ErrorCode.CATEGORY_NOT_FOUND -> HttpURLConnection.HTTP_NOT_FOUND
+
+        ErrorCode.CATEGORY_PARENT_INVALID,
+        ErrorCode.CATEGORY_HAS_CHILDREN,
+        ErrorCode.CATEGORY_IN_USE,
+        ErrorCode.CATEGORY_VERSION_CONFLICT,
+        -> HttpURLConnection.HTTP_CONFLICT
+
+        else -> purchaseStatus(code)
     }
 
 private fun parseOption(body: JSONObject): PurchaseOption? {

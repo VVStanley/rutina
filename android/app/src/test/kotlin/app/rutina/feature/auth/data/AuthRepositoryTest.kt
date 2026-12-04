@@ -218,6 +218,28 @@ class AuthRepositoryTest {
         }
 
     @Test
+    fun categorySnapshotAllowsOfflineRestartAndIsRevokedWithHomeAccess() =
+        runTest {
+            val store = createStore()
+            store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
+            store.confirmHome(FIRST_TOKEN, ACCOUNT_ID, HOME_ID)
+            val online = repository(store)
+            val original = checkNotNull(online.purchaseSession())
+            val epoch = online.purchaseHomeAccess.value.epoch
+            assertTrue(online.allowOfflineCategories(original, epoch))
+
+            val restarted = repository(createStore(), check = { AuthApiResult.Unavailable })
+            assertEquals(AuthOutcome.SIGNED_IN, restarted.checkSession())
+            assertEquals(original.copy(categoryOfflineAllowed = true), restarted.purchaseSession())
+
+            online.rejectSession(FIRST_TOKEN, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
+            assertFalse(online.allowOfflineCategories(original, epoch))
+            assertFalse(online.allowOfflineCategories(original, online.purchaseHomeAccess.value.epoch))
+            assertEquals(AuthOutcome.SERVER_UNAVAILABLE, restarted.checkSession())
+            assertEquals(original.copy(purchasesBlocked = true), restarted.purchaseSession())
+        }
+
+    @Test
     fun homeRestrictionRevokesFamilyAndRejectsAnEarlierFamilyResponse() =
         runTest {
             val store = createStore()

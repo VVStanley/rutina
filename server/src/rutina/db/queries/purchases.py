@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from uuid import UUID
 
-from sqlalchemy import BigInteger, Date, Select, and_, cast, delete, func, select
+from sqlalchemy import BigInteger, Date, DateTime, Select, and_, cast, delete, func, literal, select
 from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import TableValuedAlias
@@ -172,6 +172,27 @@ async def mark_purchase_sync_change(
         purchase_id=purchase_id,
         revision=state.revision,
         removed=removed,
+    )
+    await session.execute(
+        statement.on_conflict_do_update(
+            constraint="pk_purchase_sync_changes",
+            set_={"revision": statement.excluded.revision, "removed": statement.excluded.removed},
+        )
+    )
+
+
+async def mark_purchase_category_renamed(
+    session: AsyncSession, state: PurchaseSyncState, category_id: int
+) -> None:
+    rows = select(
+        Purchase.home_id,
+        cast(func.date_trunc("month", cast(Purchase.purchased_on, DateTime)), Date),
+        Purchase.id,
+        literal(state.revision),
+        literal(False),
+    ).where(Purchase.home_id == state.home_id, Purchase.category_id == category_id)
+    statement = insert(PurchaseSyncChange).from_select(
+        ["home_id", "month", "purchase_id", "revision", "removed"], rows
     )
     await session.execute(
         statement.on_conflict_do_update(

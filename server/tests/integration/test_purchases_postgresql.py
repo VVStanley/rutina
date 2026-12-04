@@ -6,13 +6,16 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx2 import Response
 from sqlalchemy import delete, func, insert, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
 
 from rutina.config import Settings
+from rutina.db.queries.categories import category_has_purchases
 from rutina.db.queries.purchases import (
+    find_reference,
     get_purchase,
     lock_purchase_sync_state,
     lock_submission,
@@ -30,9 +33,17 @@ from rutina.features.auth.demo_data import (
 from rutina.features.auth.models import Account, AuthSession, Home, LoginAttemptCounter
 from rutina.features.auth.service import digest_token
 from rutina.features.homes.models import FamilyCard
+from rutina.features.purchases import categories as category_service
 from rutina.features.purchases import service as purchase_service
+from rutina.features.purchases.categories import CategoryService, ChangeCategory, CreateCategory
+from rutina.features.purchases.category_router import MutationResponse, SyncResponse
 from rutina.features.purchases.demo_data import DEMO_ACCOUNTING_START, seed_demo_purchases
-from rutina.features.purchases.errors import PurchaseNotFoundError, PurchaseVersionConflictError
+from rutina.features.purchases.errors import (
+    CategoryInUseError,
+    CategoryUnavailableError,
+    PurchaseNotFoundError,
+    PurchaseVersionConflictError,
+)
 from rutina.features.purchases.models import (
     Category,
     Purchase,
@@ -52,6 +63,8 @@ from rutina.features.purchases.schemas import (
 from rutina.features.purchases.service import PurchaseService
 from rutina.features.purchases.types import (
     PurchaseDetails,
+    PurchaseDraft,
+    PurchaseOption,
     PurchaseStatus,
     PurchaseSyncCursor,
     PurchaseSyncRequest,
@@ -1178,3 +1191,195 @@ def test_database_rejects_submission_account_from_another_home(
             await engine.dispose()
 
     run(check())
+
+
+def test_categories_access_retries_and_purchase_sync(
+    purchase_api: PurchaseTestApi, database: Settings
+) -> None:
+    api = purchase_api
+    admin, member, other = (
+        api.login(account) for account in (DEMO_ADMIN, DEMO_MEMBER, DEMO_OTHER_ADMIN)
+    )
+
+    def sync(token: str, previous: SyncResponse | None = None) -> SyncResponse:
+        response = api.client.post(
+            "/categories/sync",
+            headers=headers(token),
+            json={"cursor": previous.cursor.model_dump(mode="json")} if previous else {},
+        )
+        assert response.status_code == 200, response.json()
+        return SyncResponse.model_validate(response.json())
+
+    def change(token: str, **fields: str | int | None) -> Response:
+        if "submission_id" not in fields:
+            fields["submission_id"] = str(api.issue(token))
+        return api.client.post("/categories/mutations", headers=headers(token), json=fields)
+
+    initial = sync(member)
+    assert initial.full
+    unchanged = sync(member, initial)
+    assert not unchanged.full and not unchanged.categories and not unchanged.removed_ids
+    assert sync(other, initial).full
+    ticket = str(api.issue(member))
+    create = {"action": "create", "submission_id": ticket, "name": "Инструменты"}
+    root = MutationResponse.model_validate(change(member, **create).json()).id
+    assert change(member, **create).json() == {"id": root}
+    assert (
+        change(member, **(create | {"name": "Иное"})).json()["code"]
+        == "purchase_result_unavailable"
+    )
+    child = MutationResponse.model_validate(
+        change(member, action="create", name="Молотки", parent_id=root).json()
+    ).id
+    assert (
+        change(member, action="create", name="Ещё уровень", parent_id=child).json()["code"]
+        == "category_parent_invalid"
+    )
+    assert (
+        change(other, action="create", name="Чужая", parent_id=root).json()["code"]
+        == "category_parent_invalid"
+    )
+    assert change(member, action="create", name="  ").status_code == 422
+    new = sync(admin, initial)
+    assert not new.full and {row.id for row in new.categories} == {root, child}
+    assert all(row.id not in {root, child} for row in sync(other).categories)
+    other_home = sync(other).cursor.home_id
+
+    async def reject_cross_home_parent() -> None:
+        engine = build_engine(database)
+        try:
+            with pytest.raises(IntegrityError) as rejected:
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        insert(Category).values(
+                            home_id=other_home, parent_id=root, name="Чужая связь"
+                        )
+                    )
+            assert "fk_categories_home_parent" in str(rejected.value)
+        finally:
+            await engine.dispose()
+
+    run(reject_cross_home_parent())
+    generation = str(new.cursor.generation)
+    assert (
+        change(admin, action="delete", id=root, version=1, generation=generation).json()["code"]
+        == "category_has_children"
+    )
+    assert (
+        change(member, action="delete", id=child, version=1, generation=generation).status_code
+        == 403
+    )
+
+    purchased = api.save(
+        member,
+        CreatePurchaseRequest(
+            submission_id=api.issue(member),
+            name="Молоток",
+            amount_kopecks=150,
+            purchased_on=HOME_TODAY,
+            category_id=child,
+        ),
+    )
+    previous_purchases = api.sync(member)
+    rename: dict[str, str | int | None] = {
+        "action": "rename",
+        "id": child,
+        "version": 1,
+        "generation": generation,
+        "name": "Ручные инструменты",
+    }
+    assert change(admin, **rename).status_code == 200
+    assert change(member, **rename).json()["code"] == "category_version_conflict"
+    assert (
+        change(admin, action="delete", id=child, version=2, generation=generation).json()["code"]
+        == "category_in_use"
+    )
+    delta = api.sync(member, previous_purchases)
+    updated = synced_month(delta, "2026-11").purchases
+    assert [(row.id, row.category.name) for row in updated] == [
+        (purchased.id, "Ручные инструменты")
+    ]
+
+    unused = MutationResponse.model_validate(
+        change(admin, action="create", name="Свободная").json()
+    ).id
+    before_removal = sync(member, new)
+    delete_request: dict[str, str | int | None] = {
+        "action": "delete",
+        "id": unused,
+        "version": 1,
+        "generation": generation,
+        "submission_id": str(api.issue(admin)),
+    }
+    assert change(admin, **delete_request).json() == {"id": unused}
+    assert change(admin, **delete_request).json() == {"id": unused}
+    removed = sync(member, before_removal)
+    assert removed.removed_ids == [unused] and removed.categories == []
+
+
+@pytest.mark.parametrize("purchase_first", [True, False])
+def test_category_removal_and_purchase_are_serialized(
+    purchase_api: PurchaseTestApi,
+    database: Settings,
+    purchase_first: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = purchase_api
+    admin, member = api.login(DEMO_ADMIN), api.login(DEMO_MEMBER)
+
+    async def race() -> None:
+        engine = build_engine(database)
+        try:
+            purchases = PurchaseService(engine, api.clock)
+            categories = CategoryService(engine, api.clock)
+            category = await categories.apply(
+                admin, await purchases.issue_submission(admin), CreateCategory("Параллельная", None)
+            )
+            generation = (await categories.sync(admin, None)).cursor.generation
+            delete_ticket = await purchases.issue_submission(admin)
+            purchase_ticket = await purchases.issue_submission(member)
+            draft = PurchaseDraft("Проверка связи", 150, HOME_TODAY, category, None, None)
+            command = ChangeCategory(category, 1, generation, None)
+            locked = Event()
+            release = Event()
+
+            async def pause_reference(
+                session: AsyncSession,
+                home_id: int,
+                item_id: int,
+                model: type[Category] | type[FamilyCard],
+            ) -> PurchaseOption | None:
+                result = await find_reference(session, home_id, item_id, model)
+                if model is Category:
+                    locked.set()
+                    await wait_for(release.wait(), timeout=5)
+                return result
+
+            async def pause_removal(session: AsyncSession, home_id: int, category_id: int) -> bool:
+                result = await category_has_purchases(session, home_id, category_id)
+                locked.set()
+                await wait_for(release.wait(), timeout=5)
+                return result
+
+            if purchase_first:
+                monkeypatch.setattr(purchase_service, "find_reference", pause_reference)
+                purchase = create_task(purchases.create(member, purchase_ticket, draft))
+                await wait_for(locked.wait(), timeout=5)
+                removal = create_task(categories.apply(admin, delete_ticket, command))
+                release.set()
+                assert (await wait_for(purchase, timeout=5)).category.id == category
+                with pytest.raises(CategoryInUseError):
+                    await wait_for(removal, timeout=5)
+            else:
+                monkeypatch.setattr(category_service, "category_has_purchases", pause_removal)
+                removal = create_task(categories.apply(admin, delete_ticket, command))
+                await wait_for(locked.wait(), timeout=5)
+                purchase = create_task(purchases.create(member, purchase_ticket, draft))
+                release.set()
+                assert await wait_for(removal, timeout=5) == category
+                with pytest.raises(CategoryUnavailableError):
+                    await wait_for(purchase, timeout=5)
+        finally:
+            await engine.dispose()
+
+    run(race())

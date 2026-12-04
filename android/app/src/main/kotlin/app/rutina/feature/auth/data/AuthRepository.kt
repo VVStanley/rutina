@@ -160,6 +160,17 @@ internal class AuthRepository(
             }
         }
 
+    suspend fun allowOfflineCategories(
+        expected: LocalSession,
+        epoch: PurchaseAccessEpoch,
+    ): Boolean =
+        withSessionStorage("allow_offline_categories", false) {
+            synchronized(store) {
+                val access = purchaseHomeAccess.value
+                access.epoch === epoch && !access.blocked && store.allowCategoryOfflineAccess(expected)
+            }
+        }
+
     fun denyOfflineFamily(token: String) {
         sessionStorage("deny_offline_family", Unit) {
             synchronized(store) {
@@ -212,7 +223,7 @@ internal class AuthRepository(
 
     private fun unavailableSession(token: String): AuthOutcome {
         val current = store.read()
-        return if (current.token == token && (current.offlineAllowed || current.familyOfflineAllowed)) {
+        return if (current.token == token && (current.offlineAllowed || current.familyOfflineAllowed || current.categoryOfflineAllowed)) {
             AuthOutcome.SIGNED_IN
         } else {
             AuthOutcome.SERVER_UNAVAILABLE

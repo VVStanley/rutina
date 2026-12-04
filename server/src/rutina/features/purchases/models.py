@@ -30,6 +30,14 @@ class Category(Base):
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_categories"),
         UniqueConstraint("home_id", "id", name="uq_categories_home_id_id"),
+        ForeignKeyConstraint(
+            ("home_id", "parent_id"),
+            ("categories.home_id", "categories.id"),
+            name="fk_categories_home_parent",
+        ),
+        CheckConstraint("parent_id <> id", name="ck_categories_not_own_parent"),
+        CheckConstraint("version > 0", name="ck_categories_version_positive"),
+        Index("ix_categories_home_parent", "home_id", "parent_id"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
@@ -37,6 +45,25 @@ class Category(Base):
         BigInteger, ForeignKey("homes.id", name="fk_categories_home_id")
     )
     name: Mapped[str] = mapped_column(Text)
+    parent_id: Mapped[int | None] = mapped_column(BigInteger)
+    version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
+
+
+class CategorySyncChange(Base):
+    __tablename__ = "category_sync_changes"
+    __table_args__ = (
+        PrimaryKeyConstraint("home_id", "category_id", name="pk_category_sync_changes"),
+        CheckConstraint("revision > 0", name="ck_category_sync_changes_revision"),
+        Index("ix_category_sync_changes_home_revision", "home_id", "revision"),
+    )
+
+    home_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("purchase_sync_state.home_id", name="fk_category_sync_changes_home_id"),
+    )
+    category_id: Mapped[int] = mapped_column(BigInteger)
+    revision: Mapped[int] = mapped_column(BigInteger)
+    removed: Mapped[bool] = mapped_column(Boolean)
 
 
 class Purchase(Base):
@@ -57,6 +84,7 @@ class Purchase(Base):
         CheckConstraint("amount_kopecks >= 0", name="ck_purchases_amount_kopecks"),
         CheckConstraint("version > 0", name="ck_purchases_version_positive"),
         Index("ix_purchases_home_date_id", "home_id", "purchased_on", "id"),
+        Index("ix_purchases_home_category", "home_id", "category_id"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)

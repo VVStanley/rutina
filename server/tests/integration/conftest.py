@@ -20,6 +20,7 @@ from rutina.main import create_app
 AUTH_TABLES = {"accounts", "homes", "sessions", "login_attempt_counters"}
 PURCHASE_TABLES = {
     "categories",
+    "category_sync_changes",
     "family_cards",
     "family_card_submissions",
     "purchases",
@@ -122,10 +123,61 @@ def database() -> Settings:
             await engine.dispose()
 
     run(add_legacy_recipient())
+    command.upgrade(config, "0006_family_cards")
+
+    async def legacy_category_purchase() -> tuple[int, int]:
+        engine = build_engine(settings)
+        try:
+            async with engine.begin() as connection:
+                home = (
+                    await connection.execute(text("INSERT INTO homes DEFAULT VALUES RETURNING id"))
+                ).scalar_one()
+                category = (
+                    await connection.execute(
+                        text(
+                            "INSERT INTO categories (home_id, name) "
+                            "VALUES (:home, 'Прежняя категория') RETURNING id"
+                        ),
+                        {"home": home},
+                    )
+                ).scalar_one()
+                purchase = (
+                    await connection.execute(
+                        text(
+                            "INSERT INTO purchases (home_id, name, status, amount_kopecks, "
+                            "purchased_on, category_id) VALUES (:home, 'Прежняя покупка', "
+                            "'purchased', 150, DATE '2026-11-28', :category) RETURNING id"
+                        ),
+                        {"home": home, "category": category},
+                    )
+                ).scalar_one()
+                return int(category), int(purchase)
+        finally:
+            await engine.dispose()
+
+    category_id, purchase_id = run(legacy_category_purchase())
     command.upgrade(config, "head")
     assert run(tables()) == AUTH_TABLES | PURCHASE_TABLES | {"alembic_version"}
     command.upgrade(config, "head")
     command.check(config)
+
+    async def verify_legacy_category_purchase() -> None:
+        engine = build_engine(settings)
+        try:
+            async with engine.connect() as connection:
+                result = await connection.execute(
+                    text(
+                        "SELECT c.id, c.parent_id, c.version, c.name, p.amount_kopecks "
+                        "FROM purchases p JOIN categories c "
+                        "ON (c.home_id, c.id) = (p.home_id, p.category_id) WHERE p.id = :purchase"
+                    ),
+                    {"purchase": purchase_id},
+                )
+                assert tuple(result.one()) == (category_id, None, 1, "Прежняя категория", 150)
+        finally:
+            await engine.dispose()
+
+    run(verify_legacy_category_purchase())
 
     with TestClient(create_app(settings, clock=lambda: MIGRATION_CLOCK)) as client:
         headers = {"Authorization": f"Bearer {MIGRATION_TOKEN}"}
@@ -140,4 +192,7 @@ def database() -> Settings:
             assert client.request(method, path, headers=headers).json() == {
                 "code": "purchase_home_not_configured"
             }
+        assert client.post("/categories/sync", json={}, headers=headers).json() == {
+            "code": "purchase_home_not_configured"
+        }
     return settings

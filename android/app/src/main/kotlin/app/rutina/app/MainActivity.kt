@@ -17,6 +17,8 @@ import app.rutina.feature.home.ui.HomeNotice
 import app.rutina.feature.home.ui.HomeNoticeText
 import app.rutina.feature.home.ui.HomeScreen
 import app.rutina.feature.home.ui.HomeViewModel
+import app.rutina.feature.purchases.ui.CategoryScreen
+import app.rutina.feature.purchases.ui.CategoryViewModel
 import app.rutina.feature.purchases.ui.PurchaseScreen
 import app.rutina.feature.purchases.ui.PurchaseViewModel
 
@@ -24,6 +26,7 @@ class MainActivity : ComponentActivity() {
     private val rutina: RutinaApplication get() = application as RutinaApplication
     private val authViewModel: AuthViewModel by viewModels { AuthViewModel.factory(rutina.auth) }
     private val homeViewModel: HomeViewModel by viewModels { HomeViewModel.factory(rutina.home) }
+    private val categoryViewModel: CategoryViewModel by viewModels { CategoryViewModel.factory(rutina.categories) }
     private val purchaseViewModel: PurchaseViewModel by viewModels {
         PurchaseViewModel.factory(rutina.purchases, rutina.auth.sessionAccess)
     }
@@ -35,14 +38,26 @@ class MainActivity : ComponentActivity() {
         setContent {
             val authState by authViewModel.state.collectAsStateWithLifecycle()
             val home by homeViewModel.state.collectAsStateWithLifecycle()
+            val categories by categoryViewModel.state.collectAsStateWithLifecycle()
             val purchaseAccess by rutina.auth.purchaseHomeAccess.collectAsStateWithLifecycle()
             val signedIn = authState == AuthState.SignedIn
             LaunchedEffect(signedIn) {
-                if (signedIn) homeViewModel.refresh() else homeViewModel.closeSession()
+                if (signedIn) {
+                    homeViewModel.refresh()
+                } else {
+                    homeViewModel.closeSession()
+                    categoryViewModel.invalidate()
+                }
             }
-            LaunchedEffect(purchaseAccess.epoch) {
+            LaunchedEffect(purchaseAccess) {
+                if (purchaseAccess.blocked) categoryViewModel.invalidate()
                 if (signedIn && purchaseAccess.blocked && (home.home?.accountingStartsOn != null || home.cabinet)) {
                     homeViewModel.onHomeRestricted()
+                }
+            }
+            LaunchedEffect(signedIn, home.loaded, home.home?.accountingStartsOn, purchaseAccess.blocked) {
+                if (signedIn && home.loaded && !purchaseAccess.blocked && (home.home == null || home.home?.accountingStartsOn != null)) {
+                    categoryViewModel.refresh()
                 }
             }
             RutinaScreen {
@@ -59,16 +74,29 @@ class MainActivity : ComponentActivity() {
                         HomeScreen(home, homeViewModel)
                     }
 
+                    categories.open && !purchaseAccess.blocked -> {
+                        CategoryScreen(categories, home.home?.canManage == true, categoryViewModel)
+                    }
+
                     else -> {
                         LaunchedEffect(Unit) {
                             if (homeViewModel.takePurchaseRoute()) purchaseViewModel.openListAfterSetup() else purchaseViewModel.refresh()
+                            purchaseViewModel.refreshOptions()
                         }
                         Column {
                             if (home.notice == HomeNotice.ALREADY_CONFIGURED) HomeNoticeText(HomeNotice.ALREADY_CONFIGURED)
-                            PurchaseScreen(purchaseViewModel, homeViewModel::openCabinet) {
-                                homeViewModel.refresh()
-                                purchaseViewModel.refresh()
-                            }
+                            PurchaseScreen(
+                                purchaseViewModel,
+                                openCabinet = homeViewModel::openCabinet,
+                                catalog = categories.catalog.takeUnless { purchaseAccess.blocked },
+                                openCategories = categoryViewModel::open,
+                                refreshCategories = categoryViewModel::refresh,
+                                openSetup = {
+                                    homeViewModel.refresh()
+                                    purchaseViewModel.refresh()
+                                    categoryViewModel.refresh()
+                                },
+                            )
                         }
                     }
                 }
@@ -91,6 +119,7 @@ class MainActivity : ComponentActivity() {
         if (authViewModel.state.value == AuthState.SignedIn) {
             homeViewModel.refresh()
             purchaseViewModel.refresh()
+            categoryViewModel.refresh()
         }
     }
 }

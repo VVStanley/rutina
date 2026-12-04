@@ -10,6 +10,7 @@ import app.rutina.feature.auth.data.AuthRepository
 import app.rutina.feature.auth.data.SessionStore
 import app.rutina.feature.home.data.HomeApi
 import app.rutina.feature.home.data.HomeRepository
+import app.rutina.feature.purchases.data.CategoryRepository
 import app.rutina.feature.purchases.data.PurchaseApi
 import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.RoomPurchaseCache
@@ -20,6 +21,17 @@ class RutinaApplication : Application() {
     private val api by lazy { ApiClient(BuildConfig.API_BASE_URL) }
     private val database by lazy { RutinaDatabase.open(this) }
     internal val auth by lazy { AuthRepository(AuthApiClient(api), SessionStore(this)) }
+    private val purchaseApi by lazy { PurchaseApi(api, auth::storedToken, auth::recheckSession, auth::rejectSession) }
+    internal val categories by lazy {
+        CategoryRepository(
+            purchaseApi,
+            database.categories(),
+            auth::purchaseSession,
+            auth.purchaseHomeAccess,
+            auth::allowOfflineCategories,
+            { Log.e("RutinaCategories", "Category cache unavailable") },
+        )
+    }
     internal val home by lazy {
         HomeRepository(
             HomeApi(api, auth::rejectSession, auth::denyOfflineFamily),
@@ -33,7 +45,7 @@ class RutinaApplication : Application() {
     }
     internal val purchases by lazy {
         PurchaseRepository(
-            remote = PurchaseApi(api, auth::storedToken, auth::recheckSession, auth::rejectSession),
+            remote = purchaseApi,
             cache = RoomPurchaseCache(database, database.purchases()),
             session = auth::purchaseSession,
             setOfflineAccess = auth::setOfflineAccess,

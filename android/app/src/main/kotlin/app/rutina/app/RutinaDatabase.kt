@@ -8,7 +8,10 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import app.rutina.feature.home.data.CachedFamilyCard
 import app.rutina.feature.home.data.HomeCache
+import app.rutina.feature.purchases.data.CachedCategory
 import app.rutina.feature.purchases.data.CachedPurchase
+import app.rutina.feature.purchases.data.CategoryCache
+import app.rutina.feature.purchases.data.CategorySyncPosition
 import app.rutina.feature.purchases.data.PurchaseCacheQueries
 import app.rutina.feature.purchases.data.PurchaseCacheUpdate
 import app.rutina.feature.purchases.data.PurchasePeriodRow
@@ -17,15 +20,17 @@ import app.rutina.feature.purchases.data.PurchaseSyncPositionRow
 @Database(
     entities = [
         CachedPurchase::class, PurchaseCacheUpdate::class, PurchaseSyncPositionRow::class, PurchasePeriodRow::class,
-        CachedFamilyCard::class,
+        CachedFamilyCard::class, CachedCategory::class, CategorySyncPosition::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = true,
 )
 internal abstract class RutinaDatabase : RoomDatabase() {
     abstract fun purchases(): PurchaseCacheQueries
 
     abstract fun home(): HomeCache
+
+    abstract fun categories(): CategoryCache
 
     companion object {
         fun open(
@@ -34,10 +39,25 @@ internal abstract class RutinaDatabase : RoomDatabase() {
         ): RutinaDatabase =
             Room
                 .databaseBuilder(context, RutinaDatabase::class.java, name)
-                .addMigrations(PURCHASE_SYNC_MIGRATION, FAMILY_CACHE_MIGRATION)
+                .addMigrations(PURCHASE_SYNC_MIGRATION, FAMILY_CACHE_MIGRATION, CATEGORY_CACHE_MIGRATION)
                 .build()
     }
 }
+
+private val CATEGORY_CACHE_MIGRATION =
+    object : Migration(3, 4) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                "CREATE TABLE cached_categories (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, " +
+                    "category_id INTEGER NOT NULL, parent_id INTEGER, name TEXT NOT NULL, version INTEGER NOT NULL, " +
+                    "PRIMARY KEY(account_id, home_id, category_id))",
+            )
+            db.execSQL(
+                "CREATE TABLE category_sync_position (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, " +
+                    "generation TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(account_id, home_id))",
+            )
+        }
+    }
 
 private val FAMILY_CACHE_MIGRATION =
     object : Migration(2, 3) {
