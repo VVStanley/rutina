@@ -547,7 +547,7 @@ private fun DraftField(
 }
 
 @Composable
-private fun PurchaseDate(
+internal fun PurchaseDate(
     selected: LocalDate?,
     enabled: Boolean,
     label: Int,
@@ -565,7 +565,7 @@ private fun PurchaseDate(
 }
 
 @Composable
-private fun PurchaseDateDialog(
+internal fun PurchaseDateDialog(
     options: PurchaseOptions,
     selected: LocalDate?,
     planned: Boolean,
@@ -606,7 +606,7 @@ private fun PurchaseDateDialog(
 }
 
 @Composable
-private fun OptionPicker(
+internal fun OptionPicker(
     label: Int,
     placeholder: Int,
     options: List<PurchaseOption>,
@@ -846,7 +846,7 @@ private fun Fact(
 }
 
 @Composable
-private fun formatDate(date: LocalDate): String =
+internal fun formatDate(date: LocalDate): String =
     DateTimeFormatter
         .ofLocalizedDate(FormatStyle.MEDIUM)
         .withLocale(LocalConfiguration.current.locales[0])

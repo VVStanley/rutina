@@ -9,6 +9,10 @@ import androidx.room.Query
 import androidx.room.RoomDatabase
 import androidx.room.Upsert
 import androidx.room.withTransaction
+import app.rutina.feature.finance.data.FinanceCache
+import app.rutina.feature.finance.data.FinanceSnapshot
+import app.rutina.feature.finance.data.applyExchange
+import app.rutina.feature.finance.data.read
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
@@ -23,6 +27,7 @@ internal data class PurchaseSnapshot(
     val purchases: List<Purchase>,
     val refreshedAt: Instant?,
     val position: PurchaseCachePosition = PurchaseCachePosition(),
+    val finances: FinanceSnapshot? = null,
 )
 
 internal class PurchaseCacheException(
@@ -248,6 +253,7 @@ internal interface PurchaseCacheQueries {
 internal class RoomPurchaseCache(
     private val database: RoomDatabase,
     private val queries: PurchaseCacheQueries,
+    private val finance: FinanceCache? = null,
 ) : PurchaseCache {
     override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot =
         access {
@@ -261,20 +267,22 @@ internal class RoomPurchaseCache(
                     } else {
                         position.periods.filter { it.month in recent }.minOfOrNull(PurchasePeriod::refreshedAt)
                     }
-                PurchaseSnapshot(purchases.map(CachedPurchase::toPurchase), stamp, position)
+                PurchaseSnapshot(purchases.map(CachedPurchase::toPurchase), stamp, position, finance?.read(owner))
             }
         }
 
     override suspend fun position(owner: PurchaseOwner): PurchaseCachePosition = access { database.withTransaction { readPosition(owner) } }
 
     private suspend fun readPosition(owner: PurchaseOwner): PurchaseCachePosition {
-        val position = queries.position(owner.accountId, owner.homeId) ?: return PurchaseCachePosition()
+        val position = queries.position(owner.accountId, owner.homeId) ?: return PurchaseCachePosition(financeEnabled = finance != null)
         return PurchaseCachePosition(
             YearMonth.parse(position.currentMonth),
             UUID.fromString(position.generation),
             position.revision,
             queries.periods(owner.accountId, owner.homeId).map(PurchasePeriodRow::period),
             position.plansRefreshedAtEpochMs?.let(Instant::ofEpochMilli),
+            financeEnabled = finance != null,
+            financeCovered = finance?.balance(owner.accountId, owner.homeId)?.generation == position.generation,
         )
     }
 
@@ -312,6 +320,7 @@ internal class RoomPurchaseCache(
             }
             val purchases = response.months.flatMap(PurchaseSyncMonth::purchases) + plans?.purchases.orEmpty()
             queries.upsert(purchases.map { it.cachedFor(owner) })
+            finance?.applyExchange(owner, response, previous.keys - keep)
             val recent = recentPurchaseMonths(response.currentMonth)
             queries.recordPeriods(
                 response.months.map { period ->

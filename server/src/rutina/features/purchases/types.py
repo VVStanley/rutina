@@ -5,6 +5,8 @@ from hashlib import sha256
 from json import dumps
 from uuid import UUID
 
+from rutina.features.finance.types import FinanceSync
+
 MAX_AMOUNT_KOPECKS = (1 << 63) - 1
 
 
@@ -105,6 +107,7 @@ class PurchaseSyncRequest:
     requested_month: date | None
     include_plans: bool = False
     plans_cursor: PurchasePlansCursor | None = None
+    income_cursors: list[PurchaseSyncCursor] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,3 +134,4 @@ class PurchaseSyncResult:
     current_month: date
     months: list[PurchaseSyncMonth]
     plans: PurchaseSyncPlans | None = None
+    finances: FinanceSync | None = None

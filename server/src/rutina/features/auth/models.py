@@ -28,6 +28,7 @@ class Home(Base):
     __tablename__ = "homes"
     __table_args__ = (
         PrimaryKeyConstraint("id", name="pk_homes"),
+        CheckConstraint("opening_balance_version > 0", name="ck_homes_opening_balance_version"),
         CheckConstraint(
             "(opening_balance_kopecks IS NULL) = (accounting_starts_on IS NULL)",
             name="ck_homes_accounting_pair",
@@ -41,6 +42,7 @@ class Home(Base):
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     time_zone: Mapped[str | None] = mapped_column(Text)
     opening_balance_kopecks: Mapped[int | None] = mapped_column(BigInteger)
+    opening_balance_version: Mapped[int] = mapped_column(BigInteger, server_default="1")
     accounting_starts_on: Mapped[date | None] = mapped_column(Date)
 
 

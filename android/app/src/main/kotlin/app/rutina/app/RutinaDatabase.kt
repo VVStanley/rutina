@@ -6,6 +6,9 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import app.rutina.feature.finance.data.FinanceBalanceRow
+import app.rutina.feature.finance.data.FinanceCache
+import app.rutina.feature.finance.data.FinanceOperationRow
 import app.rutina.feature.home.data.CachedFamilyCard
 import app.rutina.feature.home.data.HomeCache
 import app.rutina.feature.purchases.data.CachedCategory
@@ -21,8 +24,9 @@ import app.rutina.feature.purchases.data.PurchaseSyncPositionRow
     entities = [
         CachedPurchase::class, PurchaseCacheUpdate::class, PurchaseSyncPositionRow::class, PurchasePeriodRow::class,
         CachedFamilyCard::class, CachedCategory::class, CategorySyncPosition::class,
+        FinanceBalanceRow::class, FinanceOperationRow::class,
     ],
-    version = 5,
+    version = 6,
     exportSchema = true,
 )
 internal abstract class RutinaDatabase : RoomDatabase() {
@@ -32,6 +36,8 @@ internal abstract class RutinaDatabase : RoomDatabase() {
 
     abstract fun categories(): CategoryCache
 
+    abstract fun finances(): FinanceCache
+
     companion object {
         fun open(
             context: Context,
@@ -39,10 +45,31 @@ internal abstract class RutinaDatabase : RoomDatabase() {
         ): RutinaDatabase =
             Room
                 .databaseBuilder(context, RutinaDatabase::class.java, name)
-                .addMigrations(PURCHASE_SYNC_MIGRATION, FAMILY_CACHE_MIGRATION, CATEGORY_CACHE_MIGRATION, PLANNED_PURCHASE_CACHE_MIGRATION)
-                .build()
+                .addMigrations(
+                    PURCHASE_SYNC_MIGRATION,
+                    FAMILY_CACHE_MIGRATION,
+                    CATEGORY_CACHE_MIGRATION,
+                    PLANNED_PURCHASE_CACHE_MIGRATION,
+                    FINANCE_CACHE_MIGRATION,
+                ).build()
     }
 }
+
+private val FINANCE_CACHE_MIGRATION =
+    object : Migration(5, 6) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                "CREATE TABLE finance_balance (accountId INTEGER NOT NULL, homeId INTEGER NOT NULL, generation TEXT NOT NULL, " +
+                    "opening INTEGER NOT NULL, openingVersion INTEGER NOT NULL, current TEXT NOT NULL, startsOn INTEGER NOT NULL, " +
+                    "today INTEGER NOT NULL, canManage INTEGER NOT NULL, PRIMARY KEY(accountId, homeId))",
+            )
+            db.execSQL(
+                "CREATE TABLE finance_operations (accountId INTEGER NOT NULL, homeId INTEGER NOT NULL, income INTEGER NOT NULL, " +
+                    "id INTEGER NOT NULL, month TEXT NOT NULL, epochDay INTEGER NOT NULL, amount INTEGER NOT NULL, title TEXT, " +
+                    "categoryId INTEGER, version INTEGER, comment TEXT, PRIMARY KEY(accountId, homeId, income, id))",
+            )
+        }
+    }
 
 private val PLANNED_PURCHASE_CACHE_MIGRATION =
     object : Migration(4, 5) {

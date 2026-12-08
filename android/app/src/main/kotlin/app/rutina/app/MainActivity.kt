@@ -5,14 +5,33 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.rutina.R
 import app.rutina.feature.auth.ui.AuthScreen
 import app.rutina.feature.auth.ui.AuthState
 import app.rutina.feature.auth.ui.AuthViewModel
+import app.rutina.feature.finance.ui.FinanceScreen
+import app.rutina.feature.finance.ui.FinanceViewModel
 import app.rutina.feature.home.ui.HomeNotice
 import app.rutina.feature.home.ui.HomeNoticeText
 import app.rutina.feature.home.ui.HomeScreen
@@ -22,6 +41,8 @@ import app.rutina.feature.purchases.ui.CategoryViewModel
 import app.rutina.feature.purchases.ui.PurchaseScreen
 import app.rutina.feature.purchases.ui.PurchaseViewModel
 
+private enum class Section { HOME, PURCHASES, FINANCES }
+
 class MainActivity : ComponentActivity() {
     private val rutina: RutinaApplication get() = application as RutinaApplication
     private val authViewModel: AuthViewModel by viewModels { AuthViewModel.factory(rutina.auth) }
@@ -29,6 +50,7 @@ class MainActivity : ComponentActivity() {
     private val categoryViewModel: CategoryViewModel by viewModels {
         CategoryViewModel.factory(rutina.categories, rutina.auth.purchaseHomeAccess, rutina.auth.sessionAccess)
     }
+    private val financeViewModel: FinanceViewModel by viewModels { FinanceViewModel.factory(rutina.purchases) }
     private val purchaseViewModel: PurchaseViewModel by viewModels {
         PurchaseViewModel.factory(rutina.purchases, rutina.auth.sessionAccess, categoryViewModel::refresh)
     }
@@ -40,6 +62,8 @@ class MainActivity : ComponentActivity() {
         setContent {
             val authState by authViewModel.state.collectAsStateWithLifecycle()
             val home by homeViewModel.state.collectAsStateWithLifecycle()
+            val finance by financeViewModel.state.collectAsStateWithLifecycle()
+            var section by rememberSaveable { mutableStateOf(Section.HOME) }
             val categories by categoryViewModel.state.collectAsStateWithLifecycle()
             val purchaseAccess by rutina.auth.purchaseHomeAccess.collectAsStateWithLifecycle()
             val sessionAccess by rutina.auth.sessionAccess.collectAsStateWithLifecycle()
@@ -56,6 +80,8 @@ class MainActivity : ComponentActivity() {
                     homeViewModel.refresh()
                 } else {
                     homeViewModel.closeSession()
+                    financeViewModel.clear()
+                    section = Section.HOME
                 }
             }
             LaunchedEffect(purchaseAccess) {
@@ -68,6 +94,21 @@ class MainActivity : ComponentActivity() {
                     categoryViewModel.refresh()
                 }
             }
+            if (signedIn && home.loaded && !purchaseAccess.blocked && sessionAccess.rejection == null) {
+                if (home.cabinet) {
+                    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { financeViewModel.refreshBalance() }
+                    LaunchedEffect(Unit) { financeViewModel.refreshBalance() }
+                } else if (section == Section.FINANCES && !categories.open) {
+                    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { financeViewModel.refreshVisible() }
+                    LaunchedEffect(Unit) {
+                        financeViewModel.refreshVisible()
+                        categoryViewModel.refresh()
+                    }
+                }
+            }
+            LaunchedEffect(finance.message) {
+                if (finance.message == R.string.finance_category_unavailable) categoryViewModel.refresh()
+            }
             RutinaScreen {
                 when {
                     !signedIn -> {
@@ -78,20 +119,64 @@ class MainActivity : ComponentActivity() {
                         LinearProgressIndicator()
                     }
 
-                    home.cabinet || (home.home != null && home.home?.accountingStartsOn == null) -> {
+                    home.home != null && home.home?.accountingStartsOn == null -> {
                         HomeScreen(home, homeViewModel)
+                    }
+
+                    home.cabinet -> {
+                        if (finance.opening != null && !purchaseAccess.blocked && sessionAccess.rejection == null) {
+                            FinanceScreen(finance, financeViewModel, catalog, categoryViewModel::open, homeViewModel::closeCabinet)
+                        } else {
+                            val edit =
+                                finance.finance?.balance?.takeIf { it.canManage && finance.online }?.let {
+                                    financeViewModel::editOpening
+                                }
+                            HomeScreen(home, homeViewModel, edit)
+                        }
                     }
 
                     categories.open && visibleCategories -> {
                         CategoryScreen(categories, home.home?.canManage == true, categoryViewModel)
                     }
 
+                    section == Section.FINANCES && !purchaseAccess.blocked && sessionAccess.rejection == null -> {
+                        FinanceScreen(finance, financeViewModel, catalog, categoryViewModel::open) { section = Section.HOME }
+                    }
+
+                    section == Section.HOME && !purchaseAccess.blocked && sessionAccess.rejection == null -> {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text(stringResource(R.string.finance_home), style = MaterialTheme.typography.titleLarge)
+                            Button(onClick = {
+                                section = Section.PURCHASES
+                                purchaseViewModel.openForm()
+                            }) {
+                                Text(stringResource(R.string.finance_add_purchase))
+                            }
+                            Button(onClick = { section = Section.FINANCES }) {
+                                Text(stringResource(R.string.finance_title))
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(onClick = { section = Section.PURCHASES }) {
+                                    Text(stringResource(R.string.finance_purchases))
+                                }
+                                TextButton(onClick = homeViewModel::openCabinet) {
+                                    Text(stringResource(R.string.home_cabinet))
+                                }
+                            }
+                        }
+                    }
+
                     else -> {
                         LaunchedEffect(Unit) {
-                            if (homeViewModel.takePurchaseRoute()) purchaseViewModel.openListAfterSetup() else purchaseViewModel.refresh()
+                            homeViewModel.takePurchaseRoute()
+                            purchaseViewModel.refresh()
                             purchaseViewModel.refreshOptions()
                         }
                         Column {
+                            TextButton(onClick = { section = Section.HOME }) { Text(stringResource(R.string.finance_home)) }
                             if (home.notice == HomeNotice.ALREADY_CONFIGURED) HomeNoticeText(HomeNotice.ALREADY_CONFIGURED)
                             PurchaseScreen(
                                 purchaseViewModel,

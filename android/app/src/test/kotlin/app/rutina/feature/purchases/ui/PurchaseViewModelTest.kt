@@ -1,10 +1,18 @@
 package app.rutina.feature.purchases.ui
 
+import app.rutina.R
 import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.AuthOutcome
 import app.rutina.feature.auth.data.LocalSession
 import app.rutina.feature.auth.data.PurchaseHomeAccess
 import app.rutina.feature.auth.data.SessionAccess
+import app.rutina.feature.finance.data.FinanceBalance
+import app.rutina.feature.finance.data.FinanceChange
+import app.rutina.feature.finance.data.FinanceSnapshot
+import app.rutina.feature.finance.data.FinanceSync
+import app.rutina.feature.finance.data.Income
+import app.rutina.feature.finance.data.IncomeMonth
+import app.rutina.feature.finance.ui.FinanceViewModel
 import app.rutina.feature.purchases.data.CategoryCatalog
 import app.rutina.feature.purchases.data.CategoryCursor
 import app.rutina.feature.purchases.data.CategoryEntry
@@ -46,6 +54,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.math.BigInteger
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
@@ -1337,6 +1346,93 @@ class PurchaseViewModelTest {
             assertEquals(1, remote.deletes.size)
         }
 
+    @Test
+    fun financeConflictOpensCurrentIncomeAndKeepsPreviousInput() =
+        runTest(dispatcher) {
+            val finance = FinanceViewModel(newRepository())
+            val original = Income(1, 100, TODAY, 3, "Old comment", 1)
+            val latest = original.copy(categoryId = 4, version = 2)
+            remote.incomes = listOf(original)
+            finance.refresh()
+            runCurrent()
+            finance.editIncome(original)
+            finance.updateEditor(checkNotNull(finance.state.value.editor).copy(comment = "My comment"))
+            remote.incomes = listOf(latest)
+            remote.incomeDetails = PurchaseResult.Success(latest)
+
+            finance.saveIncome()
+            runCurrent()
+
+            assertTrue(finance.state.value.conflict)
+            assertEquals(latest, finance.state.value.conflictIncome)
+            finance.useLatest()
+            val draft = checkNotNull(finance.state.value.editor)
+            assertEquals(latest, draft.original)
+            assertEquals(latest.categoryId, draft.categoryId)
+            assertEquals(latest.comment, draft.comment)
+            assertEquals(
+                "My comment",
+                finance.state.value.previousEditor
+                    ?.comment,
+            )
+        }
+
+    @Test
+    fun financeConflictDoesNotRebindIncomeOrCategoryInAnotherGeneration() =
+        runTest(dispatcher) {
+            val finance = FinanceViewModel(newRepository())
+            val original = Income(1, 100, TODAY, 3, "My original income", 1)
+            remote.incomes = listOf(original)
+            finance.refresh()
+            runCurrent()
+            finance.editIncome(original)
+
+            remote.generation = UUID(0, 2)
+            remote.incomes = listOf(original.copy(comment = "Different income"))
+
+            finance.saveIncome()
+            runCurrent()
+
+            assertTrue(finance.state.value.generationChanged)
+            assertEquals(0, remote.incomeLookupCalls)
+            finance.useLatest()
+            assertEquals(
+                original,
+                finance.state.value.editor
+                    ?.original,
+            )
+            finance.startNewFromConflict()
+            val draft = checkNotNull(finance.state.value.editor)
+            assertEquals(remote.generation, draft.generation)
+            assertEquals(original.comment, draft.comment)
+            assertNull(draft.original)
+            assertNull(draft.categoryId)
+        }
+
+    @Test
+    fun financeRefreshClearsNetworkErrorWithoutRevisitingPreviouslySelectedArchive() =
+        runTest(dispatcher) {
+            val finance = FinanceViewModel(newRepository())
+            remote.incomes = emptyList()
+            val archive = YearMonth.from(TODAY).minusMonths(3)
+
+            finance.refresh(archive)
+            runCurrent()
+            remote.listResult = { PurchaseResult.Unavailable }
+            finance.refreshBalance()
+            runCurrent()
+            assertTrue(finance.state.value.refreshFailed)
+
+            remote.listResult = { PurchaseResult.Success(emptyList()) }
+            finance.refreshBalance()
+            runCurrent()
+
+            assertFalse(finance.state.value.refreshFailed)
+            assertTrue(finance.state.value.online)
+            assertEquals(archive, finance.state.value.selectedMonth)
+            assertEquals(listOf(archive, null, null), remote.requestedMonths)
+        }
+
     private fun newViewModel(): PurchaseViewModel = PurchaseViewModel(newRepository(), sessionAccess)
 
     private fun newRepository(
@@ -1384,6 +1480,12 @@ class PurchaseViewModelTest {
         val creates = mutableListOf<Pair<UUID, NewPurchase>>()
         val createResults = ArrayDeque<PurchaseResult<Purchase>>()
         var generation = UUID(0, 1)
+        var incomes: List<Income>? = null
+        var incomeDetails: PurchaseResult<Income> = PurchaseResult.Unavailable
+        var incomeLookupCalls = 0
+            private set
+        val requestedMonths = mutableListOf<YearMonth?>()
+
         var stamp = STAMP
         var issueReply: suspend () -> PurchaseResult<UUID> = { PurchaseResult.Success(UUID(0, issues.toLong())) }
         var listResult: suspend () -> PurchaseResult<List<Purchase>> = { PurchaseResult.Success(emptyList()) }
@@ -1401,6 +1503,7 @@ class PurchaseViewModelTest {
 
         override suspend fun sync(sync: PurchaseSyncRequest): PurchaseResult<PurchaseSyncResponse> {
             listCalls += 1
+            requestedMonths.add(sync.requestedMonth)
             return when (val result = listResult()) {
                 is PurchaseResult.Success -> {
                     val current = YearMonth.from(TODAY)
@@ -1420,6 +1523,15 @@ class PurchaseViewModelTest {
                                     emptyList(),
                                 )
                             },
+                            finances =
+                                incomes?.let { entries ->
+                                    FinanceSync(
+                                        FinanceBalance(0, 1, BigInteger.ZERO, TODAY.minusYears(1), TODAY, true),
+                                        months.map { month ->
+                                            IncomeMonth(month, true, entries.filter { YearMonth.from(it.date) == month }, emptyList())
+                                        },
+                                    )
+                                },
                         ),
                     )
                 }
@@ -1437,6 +1549,19 @@ class PurchaseViewModelTest {
                 }
             }
         }
+
+        override suspend fun incomeDetails(
+            id: Long,
+            generation: UUID,
+        ): PurchaseResult<Income> {
+            incomeLookupCalls += 1
+            return incomeDetails
+        }
+
+        override suspend fun mutateFinance(
+            id: UUID,
+            change: FinanceChange,
+        ): PurchaseResult<Unit> = PurchaseResult.Rejected(ErrorCode.FINANCE_VERSION_CONFLICT)
 
         override suspend fun form(): PurchaseResult<PurchaseOptions> {
             formCalls += 1
@@ -1527,7 +1652,11 @@ class PurchaseViewModelTest {
                 } else {
                     PurchaseCachePosition()
                 }
-            snapshot = PurchaseSnapshot(response.months.flatMap(PurchaseSyncMonth::purchases), response.refreshedAt, position)
+            val finances =
+                response.finances?.let {
+                    FinanceSnapshot(it.balance, response.generation, it.months.flatMap(IncomeMonth::incomes), emptyList())
+                }
+            snapshot = PurchaseSnapshot(response.months.flatMap(PurchaseSyncMonth::purchases), response.refreshedAt, position, finances)
         }
 
         override suspend fun viewed(

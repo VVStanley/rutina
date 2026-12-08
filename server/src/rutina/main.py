@@ -9,6 +9,8 @@ from rutina.config import Settings
 from rutina.db.session import build_engine
 from rutina.features.auth.router import build_auth_router
 from rutina.features.auth.service import AuthService, utc_now
+from rutina.features.finance.router import build_finance_router
+from rutina.features.finance.service import FinanceService
 from rutina.features.health.router import build_health_router
 from rutina.features.homes.router import build_home_router
 from rutina.features.homes.service import HomeService
@@ -38,6 +40,7 @@ def create_app(
     app.include_router(build_health_router(engine))
     app.include_router(build_auth_router(AuthService(engine, clock)))
     app.include_router(build_home_router(HomeService(engine, clock)))
+    app.include_router(build_finance_router(FinanceService(engine, clock)))
     app.include_router(build_purchase_router(PurchaseService(engine, clock)))
     app.include_router(build_category_router(CategoryService(engine, clock)))
     return app

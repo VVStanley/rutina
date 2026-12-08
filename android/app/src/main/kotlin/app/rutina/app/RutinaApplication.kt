@@ -46,7 +46,7 @@ class RutinaApplication : Application() {
     internal val purchases by lazy {
         PurchaseRepository(
             remote = purchaseApi,
-            cache = RoomPurchaseCache(database, database.purchases()),
+            cache = RoomPurchaseCache(database, database.purchases(), database.finances()),
             session = auth::purchaseSession,
             setOfflineAccess = auth::setOfflineAccess,
             logError = { Log.e("RutinaPurchases", it) },

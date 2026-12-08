@@ -5,6 +5,10 @@ import android.database.sqlite.SQLiteException
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.rutina.app.RutinaDatabase
+import app.rutina.feature.finance.data.FinanceBalance
+import app.rutina.feature.finance.data.FinanceSync
+import app.rutina.feature.finance.data.Income
+import app.rutina.feature.finance.data.IncomeMonth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -190,6 +194,58 @@ class RoomPurchaseCacheTest {
             val stored = cache.read(OWNER)
             assertEquals(listOf(restoredPlan), stored.purchases)
             assertEquals(STAMP, stored.position.plansRefreshedAt)
+        }
+
+    @Test
+    fun financeArchiveEvictionLeavesTheConfirmedFullHistoryBalance() =
+        runBlocking(Dispatchers.IO) {
+            val financeCache = RoomPurchaseCache(database, database.purchases(), database.finances())
+            val archive = CURRENT.minusMonths(3)
+            val income = Income(1, 1000, archive.atDay(1), ITEM.category.id, null, 1)
+            val largeBalance = "18446744073709551615".toBigInteger()
+            val balance = FinanceBalance(0, 1, largeBalance, archive.atDay(1), CURRENT.atEndOfMonth(), true)
+            val original = snapshot(listOf(ITEM), extra = archive)
+            financeCache.apply(
+                OWNER,
+                original.copy(
+                    finances =
+                        FinanceSync(
+                            balance,
+                            original.months.map { month ->
+                                IncomeMonth(
+                                    month.month,
+                                    true,
+                                    listOf(income).filter { YearMonth.from(it.date) == month.month },
+                                    emptyList(),
+                                )
+                            },
+                        ),
+                ),
+                archive,
+                STAMP,
+            )
+            val confirmed = checkNotNull(financeCache.read(OWNER).finances)
+            assertEquals(listOf(income), confirmed.incomes)
+            assertEquals(ITEM.amountKopecks, confirmed.expenses.single().amount)
+
+            financeCache.save(OWNER, ITEM.copy(amountKopecks = 400))
+            assertEquals(confirmed, financeCache.read(OWNER).finances)
+
+            val weekLater = STAMP.plusSeconds(7 * 24 * 60 * 60)
+            val next = snapshot(listOf(ITEM), weekLater)
+            financeCache.apply(
+                OWNER,
+                next.copy(
+                    finances = FinanceSync(balance, next.months.map { IncomeMonth(it.month, true, emptyList(), emptyList()) }),
+                ),
+                null,
+                weekLater,
+            )
+            database.close()
+            openDatabase()
+            val reopened = RoomPurchaseCache(database, database.purchases(), database.finances()).read(OWNER)
+            assertEquals(confirmed.copy(incomes = emptyList()), reopened.finances)
+            assertTrue(reopened.position.periods.none { it.month == archive })
         }
 
     @Test

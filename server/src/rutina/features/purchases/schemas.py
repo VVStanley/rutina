@@ -11,6 +11,7 @@ from pydantic import (
     StringConstraints,
 )
 
+from rutina.features.finance.types import FinanceSync
 from rutina.features.purchases.types import (
     MAX_AMOUNT_KOPECKS,
     PurchaseDraft,
@@ -203,6 +204,9 @@ class PurchaseSyncInput(BaseModel):
     requested_month: MonthValue | None = None
     include_plans: bool = False
     plans_cursor: PurchasePlansCursorInput | None = None
+    income_cursors: list[PurchaseSyncCursorInput] | None = Field(
+        default=None, max_length=MAX_CALENDAR_MONTHS
+    )
 
     def request(self) -> PurchaseSyncRequest:
         return PurchaseSyncRequest(
@@ -211,6 +215,9 @@ class PurchaseSyncInput(BaseModel):
             date.fromisoformat(f"{self.requested_month}-01") if self.requested_month else None,
             self.include_plans,
             self.plans_cursor.cursor() if self.plans_cursor else None,
+            [cursor.cursor() for cursor in self.income_cursors]
+            if self.income_cursors is not None
+            else None,
         )
 
 
@@ -227,6 +234,55 @@ class PurchaseSyncPlansResponse(BaseModel):
     removed_ids: list[int]
 
 
+class IncomeResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    amount_kopecks: int
+    received_on: date
+    category_id: int
+    comment: str | None
+    version: int
+
+
+class IncomeMonthResponse(BaseModel):
+    month: MonthValue
+    full: bool
+    incomes: list[IncomeResponse]
+    removed_ids: list[int]
+
+
+class FinanceSyncResponse(BaseModel):
+    opening_kopecks: int
+    opening_version: int
+    current_kopecks: str
+    accounting_starts_on: date
+    today: date
+    can_manage: bool
+    months: list[IncomeMonthResponse]
+
+    @classmethod
+    def from_finances(cls, finances: FinanceSync) -> "FinanceSyncResponse":
+        balance = finances.balance
+        return cls(
+            opening_kopecks=balance.opening_kopecks,
+            opening_version=balance.opening_version,
+            current_kopecks=str(balance.current_kopecks),
+            accounting_starts_on=balance.accounting_starts_on,
+            today=balance.today,
+            can_manage=balance.can_manage,
+            months=[
+                IncomeMonthResponse(
+                    month=period.month.isoformat()[:7],
+                    full=period.full,
+                    incomes=[IncomeResponse.model_validate(item) for item in period.incomes],
+                    removed_ids=period.removed_ids,
+                )
+                for period in finances.months
+            ],
+        )
+
+
 class PurchaseSyncResponse(BaseModel):
     home_id: int
     generation: UUID
@@ -238,6 +294,10 @@ class PurchaseSyncResponse(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    finances: FinanceSyncResponse | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
     @classmethod
     def from_result(cls, result: PurchaseSyncResult) -> "PurchaseSyncResponse":
         return cls(
@@ -245,6 +305,9 @@ class PurchaseSyncResponse(BaseModel):
             generation=result.generation,
             revision=result.revision,
             refreshed_at=result.refreshed_at,
+            finances=FinanceSyncResponse.from_finances(result.finances)
+            if result.finances is not None
+            else None,
             current_month=result.current_month.isoformat()[:7],
             plans=(
                 PurchaseSyncPlansResponse(

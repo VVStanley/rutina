@@ -28,6 +28,8 @@ PURCHASE_TABLES = {
     "purchase_sync_changes",
     "purchase_plan_sync_changes",
     "purchase_sync_state",
+    "incomes",
+    "income_sync_changes",
 }
 MIGRATION_CLOCK = datetime(2026, 11, 29, tzinfo=UTC)
 MIGRATION_TOKEN = "demo-session-created-before-purchases"

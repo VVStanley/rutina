@@ -33,6 +33,7 @@ from rutina.features.auth.demo_data import (
 )
 from rutina.features.auth.models import Account, AuthSession, Home, LoginAttemptCounter
 from rutina.features.auth.service import digest_token
+from rutina.features.finance.models import Income
 from rutina.features.homes.models import FamilyCard
 from rutina.features.purchases import categories as category_service
 from rutina.features.purchases import service as purchase_service
@@ -1802,3 +1803,248 @@ def test_planned_purchase_transitions_keep_identity_and_sync_both_sets(
     assert synced_month(final, "2026-10").purchases == [confirmed_again.purchase]
     assert [item for item in api.items(member) if item.id == plan.id] == [confirmed_again.purchase]
     assert confirmed_again.purchase.amount_kopecks == 5000
+
+
+def test_finance_history_permissions_and_retry(
+    purchase_api: PurchaseTestApi, database: Settings
+) -> None:
+    api = purchase_api
+    admin = api.login(DEMO_ADMIN)
+    member = api.login(DEMO_MEMBER)
+    outsider = api.login(DEMO_OTHER_ADMIN)
+
+    def finances(token: str, cursors: list[dict[str, int | str]]) -> PurchaseSyncResponse:
+        response = api.client.post(
+            "/purchases/sync", headers=headers(token), json={"income_cursors": cursors}
+        )
+        assert response.status_code == 200
+        return PurchaseSyncResponse.model_validate(response.json())
+
+    before = finances(member, [])
+    assert before.finances is not None and not before.finances.can_manage
+    starting = int(before.finances.current_kopecks)
+    assert api.sync(member).finances is None
+    category_response = api.client.post(
+        "/categories/mutations",
+        headers=headers(member),
+        json={
+            "action": "create",
+            "submission_id": str(api.issue(member)),
+            "name": "Доход для проверки",
+        },
+    )
+    assert category_response.status_code == 200
+    category = MutationResponse.model_validate(category_response.json()).id
+    foreign = api.form(outsider).categories[0].id
+    request: dict[str, int | str] = {
+        "submission_id": str(api.issue(member)),
+        "generation": str(before.generation),
+        "amount_kopecks": 10010,
+        "received_on": "2025-01-01",
+        "category_id": category,
+    }
+    for amount, received, selected, expected in (
+        (0, "2025-01-01", category, 422),
+        (-1, "2025-01-01", category, 422),
+        (10010, "2024-12-31", category, 422),
+        (10010, "2026-12-01", category, 422),
+        (10010, "2025-01-01", foreign, 409),
+    ):
+        invalid = dict(request, amount_kopecks=amount, received_on=received, category_id=selected)
+        response = api.client.post("/finance/incomes", headers=headers(member), json=invalid)
+        assert response.status_code == expected
+    create = api.client.post("/finance/incomes", headers=headers(member), json=request)
+    assert create.status_code == 201
+    income_id = create.json()["id"]
+    assert (
+        api.client.post("/finance/incomes", headers=headers(member), json=request).json()
+        == create.json()
+    )
+    assert (
+        api.client.get(f"/finance/incomes/{income_id}", headers=headers(outsider)).status_code
+        == 404
+    )
+
+    async def verify_category_foreign_key() -> None:
+        engine = build_engine(database)
+        try:
+            async with async_sessionmaker(engine).begin() as session:
+                with pytest.raises(IntegrityError) as failure:
+                    async with session.begin_nested():
+                        await session.execute(
+                            update(Income).where(Income.id == income_id).values(category_id=foreign)
+                        )
+                assert getattr(failure.value.orig, "sqlstate", None) == "23503"
+        finally:
+            await engine.dispose()
+
+    run(verify_category_foreign_key())
+    category_delete = {
+        "action": "delete",
+        "id": category,
+        "version": 1,
+        "generation": str(before.generation),
+        "submission_id": str(api.issue(admin)),
+    }
+    refused = api.client.post("/categories/mutations", headers=headers(admin), json=category_delete)
+    assert refused.status_code == 409
+    assert refused.json() == {"code": "category_in_use"}
+
+    cursors: list[dict[str, int | str]] = [
+        {
+            "home_id": before.home_id,
+            "month": bucket.month,
+            "generation": str(before.generation),
+            "revision": before.revision,
+        }
+        for bucket in before.finances.months
+    ]
+    archived = finances(admin, cursors)
+    assert archived.finances is not None
+    assert int(archived.finances.current_kopecks) == starting + 10010
+    assert all(not bucket.full and not bucket.incomes for bucket in archived.finances.months)
+    previous = api.client.post(
+        "/purchases/sync",
+        headers=headers(admin),
+        json={"income_cursors": [], "requested_month": "2025-01"},
+    )
+    assert previous.status_code == 200
+    previous_sync = PurchaseSyncResponse.model_validate(previous.json())
+    assert previous_sync.finances is not None
+    assert any(
+        item.id == income_id for month in previous_sync.finances.months for item in month.incomes
+    )
+    previous_cursors = [
+        {
+            "home_id": previous_sync.home_id,
+            "month": bucket.month,
+            "generation": str(previous_sync.generation),
+            "revision": previous_sync.revision,
+        }
+        for bucket in previous_sync.finances.months
+    ]
+
+    edit = dict(
+        request,
+        submission_id=str(api.issue(admin)),
+        amount_kopecks=11010,
+        received_on="2026-11-30",
+        version=1,
+    )
+    path = f"/finance/incomes/{income_id}"
+    assert api.client.post(f"{path}/edit", headers=headers(admin), json=edit).status_code == 200
+    assert (
+        api.client.post(
+            f"{path}/edit",
+            headers=headers(admin),
+            json=dict(edit, submission_id=str(api.issue(admin))),
+        ).status_code
+        == 409
+    )
+    moved = api.client.post(
+        "/purchases/sync",
+        headers=headers(admin),
+        json={"income_cursors": previous_cursors, "retained_months": ["2025-01"]},
+    )
+    assert moved.status_code == 200
+    moved_sync = PurchaseSyncResponse.model_validate(moved.json())
+    assert moved_sync.finances is not None
+    assert int(moved_sync.finances.current_kopecks) == starting + 11010
+    by_month = {month.month: month for month in moved_sync.finances.months}
+    assert income_id in by_month["2025-01"].removed_ids
+    assert any(item.id == income_id and item.version == 2 for item in by_month["2026-11"].incomes)
+    assert (
+        api.client.post(
+            f"{path}/delete",
+            headers=headers(member),
+            json={
+                "submission_id": str(api.issue(member)),
+                "generation": str(before.generation),
+                "version": 2,
+            },
+        ).status_code
+        == 403
+    )
+
+    original_opening = moved_sync.finances.opening_kopecks
+    opening = {
+        "submission_id": str(api.issue(admin)),
+        "generation": str(before.generation),
+        "version": moved_sync.finances.opening_version,
+        "amount_kopecks": -1025,
+    }
+    assert (
+        api.client.post(
+            "/finance/opening-balance", headers=headers(member), json=opening
+        ).status_code
+        == 403
+    )
+    accepted = api.client.post("/finance/opening-balance", headers=headers(admin), json=opening)
+    assert accepted.status_code == 200
+    assert (
+        api.client.post("/finance/opening-balance", headers=headers(admin), json=opening).json()
+        == accepted.json()
+    )
+    removal = {
+        "submission_id": str(api.issue(admin)),
+        "generation": str(before.generation),
+        "version": 2,
+    }
+    assert (
+        api.client.post(f"{path}/delete", headers=headers(admin), json=removal).status_code == 200
+    )
+    assert (
+        api.client.post(f"{path}/delete", headers=headers(admin), json=removal).status_code == 200
+    )
+    assert (
+        api.client.post(
+            "/categories/mutations", headers=headers(admin), json=category_delete
+        ).status_code
+        == 200
+    )
+    after = finances(member, [])
+    assert after.finances is not None
+    assert after.finances.opening_kopecks == -1025
+    assert after.finances.accounting_starts_on == before.finances.accounting_starts_on
+    assert int(after.finances.current_kopecks) == starting - original_opening - 1025
+
+    generation = uuid4()
+
+    async def switch_generation() -> None:
+        engine = build_engine(database)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    update(PurchaseSyncState)
+                    .where(PurchaseSyncState.home_id == before.home_id)
+                    .values(generation=generation)
+                )
+        finally:
+            await engine.dispose()
+
+    run(switch_generation())
+    restored = finances(member, [])
+    assert restored.generation == generation
+
+    # The action and its receipt survived the simulated restore. The original UUID still
+    # confirms it, even though the income and category were subsequently removed.
+    replay = api.client.post("/finance/incomes", headers=headers(member), json=request)
+    assert replay.status_code == 201
+    assert replay.json() == create.json()
+    opening_replay = api.client.post(
+        "/finance/opening-balance", headers=headers(admin), json=opening
+    )
+    assert opening_replay.status_code == 200
+    assert opening_replay.json() == accepted.json()
+
+    changed_replay = api.client.post(
+        "/finance/incomes", headers=headers(member), json=dict(request, amount_kopecks=10011)
+    )
+    assert changed_replay.json() == {"code": "purchase_result_unavailable"}
+    old_unapplied = api.client.post(
+        "/finance/incomes",
+        headers=headers(member),
+        json=dict(request, submission_id=str(api.issue(member))),
+    )
+    assert old_unapplied.json() == {"code": "finance_version_conflict"}
+    assert finances(member, []).revision == restored.revision

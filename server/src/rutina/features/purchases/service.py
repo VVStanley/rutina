@@ -26,6 +26,7 @@ from rutina.db.queries.purchases import (
 from rutina.db.session import connect
 from rutina.features.auth.service import require_session
 from rutina.features.auth.types import AccountRole, SessionContext
+from rutina.features.finance.service import sync_finances
 from rutina.features.homes.models import FamilyCard
 from rutina.features.purchases.errors import (
     CategoryUnavailableError,
@@ -213,6 +214,16 @@ class PurchaseService:
                         if after is not None
                         else [],
                     )
+            finances = None
+            if request.income_cursors is not None:
+                finances = await sync_finances(
+                    session,
+                    state,
+                    account,
+                    refreshed_at.astimezone(time_zone).date(),
+                    months,
+                    request.income_cursors,
+                )
             return PurchaseSyncResult(
                 account.home_id,
                 state.generation,
@@ -221,6 +232,7 @@ class PurchaseService:
                 current,
                 results,
                 plans,
+                finances,
             )
 
     async def details(

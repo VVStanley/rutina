@@ -35,6 +35,7 @@ import app.rutina.feature.home.data.FamilyCardKind
 internal fun HomeScreen(
     state: HomeUiState,
     viewModel: HomeViewModel,
+    editOpening: (() -> Unit)? = null,
 ) {
     val home = state.home
     val setup = home != null && home.accountingStartsOn == null
@@ -82,6 +83,11 @@ internal fun HomeScreen(
             Text(stringResource(R.string.home_awaiting_setup))
         }
 
+        if (!setup && state.cabinet && editOpening != null) {
+            Button(onClick = editOpening, enabled = state.connected) {
+                Text(stringResource(R.string.finance_opening_edit))
+            }
+        }
         Text(stringResource(R.string.home_family), style = MaterialTheme.typography.titleMedium)
         state.cards.forEach { card ->
             Column {

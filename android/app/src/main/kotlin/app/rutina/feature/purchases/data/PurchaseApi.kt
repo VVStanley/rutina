@@ -6,6 +6,13 @@ import app.rutina.core.network.JSON_TYPE
 import app.rutina.core.network.readId
 import app.rutina.core.network.readInteger
 import app.rutina.core.network.readJson
+import app.rutina.feature.finance.data.FinanceBalance
+import app.rutina.feature.finance.data.FinanceChange
+import app.rutina.feature.finance.data.FinanceSync
+import app.rutina.feature.finance.data.Income
+import app.rutina.feature.finance.data.IncomeMonth
+import app.rutina.feature.finance.data.body
+import app.rutina.feature.finance.data.path
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -90,6 +97,16 @@ internal interface PurchaseRemote {
 
     suspend fun issueSubmission(): PurchaseResult<UUID>
 
+    suspend fun incomeDetails(
+        id: Long,
+        generation: UUID,
+    ): PurchaseResult<Income> = PurchaseResult.Unavailable
+
+    suspend fun mutateFinance(
+        id: UUID,
+        change: FinanceChange,
+    ): PurchaseResult<Unit> = PurchaseResult.Unavailable
+
     suspend fun create(
         id: UUID,
         purchase: NewPurchase,
@@ -154,6 +171,27 @@ internal class PurchaseApi(
         id: UUID,
         command: CategoryCommand,
     ): PurchaseResult<Long> = request("/categories/mutations", command.body(id), sessionToken = token) { it.readId("id") }
+
+    override suspend fun incomeDetails(
+        id: Long,
+        generation: UUID,
+    ): PurchaseResult<Income> = request("/finance/incomes/$id?generation=$generation") { parseIncome(it)?.takeIf { item -> item.id == id } }
+
+    override suspend fun mutateFinance(
+        id: UUID,
+        change: FinanceChange,
+    ): PurchaseResult<Unit> {
+        val status =
+            if (change is FinanceChange.Save && change.income == null) {
+                HttpURLConnection.HTTP_CREATED
+            } else {
+                HttpURLConnection.HTTP_OK
+            }
+        return request(change.path(), change.body(id), status) {
+            val field = if (change is FinanceChange.Opening) "version" else "id"
+            it.readId(field)?.let { Unit }
+        }
+    }
 
     override suspend fun create(
         id: UUID,
@@ -292,8 +330,8 @@ internal class PurchaseApi(
 }
 
 private fun PurchaseSyncRequest.body(): JSONObject {
-    val encodedCursors =
-        cursors.map { cursor ->
+    fun encode(values: List<PurchaseSyncCursor>) =
+        values.map { cursor ->
             JSONObject()
                 .put("home_id", cursor.homeId)
                 .put("month", cursor.month.toString())
@@ -301,7 +339,8 @@ private fun PurchaseSyncRequest.body(): JSONObject {
                 .put("revision", cursor.revision)
         }
     return JSONObject()
-        .put("cursors", JSONArray(encodedCursors))
+        .put("cursors", JSONArray(encode(cursors)))
+        .put("income_cursors", incomeCursors?.let { JSONArray(encode(it)) })
         .put("retained_months", JSONArray(retainedMonths.map(YearMonth::toString)))
         .put("requested_month", requestedMonth?.toString() ?: JSONObject.NULL)
         .put("include_plans", true)
@@ -333,7 +372,51 @@ private fun parseSync(body: JSONObject): PurchaseSyncResponse? {
     if (plans.purchases.any { !it.planned }) return null
     val ids = months.flatMap { it.purchases }.map(Purchase::id) + plans.purchases.map(Purchase::id)
     if (ids.toSet().size != ids.size) return null
-    return PurchaseSyncResponse(homeId, currentMonth, generation, revision, refreshedAt, months, plans)
+    val finances = if (body.has("finances")) body.optJSONObject("finances")?.let(::parseFinance) ?: return null else null
+    if (finances != null && YearMonth.from(finances.balance.today) != currentMonth) return null
+    return PurchaseSyncResponse(homeId, currentMonth, generation, revision, refreshedAt, months, plans, finances)
+}
+
+private fun parseFinance(body: JSONObject): FinanceSync? {
+    val opening = body.readInteger("opening_kopecks") ?: return null
+    val version = body.readId("opening_version") ?: return null
+    val current = (body.opt("current_kopecks") as? String)?.toBigIntegerOrNull() ?: return null
+    val start = body.readDate("accounting_starts_on") ?: return null
+    val today = body.readDate("today")?.takeIf { it >= start } ?: return null
+    val canManage = body.opt("can_manage") as? Boolean ?: return null
+    val months = body.optJSONArray("months")?.readObjects(::parseIncomeMonth) ?: return null
+    val ids = months.flatMap { it.incomes }.map(Income::id)
+    if (ids.size != ids.toSet().size) return null
+    return FinanceSync(FinanceBalance(opening, version, current, start, today, canManage), months)
+}
+
+private fun parseIncomeMonth(body: JSONObject): IncomeMonth? {
+    val month = body.readMonth("month") ?: return null
+    val full = body.opt("full") as? Boolean ?: return null
+    val incomes = body.optJSONArray("incomes")?.readObjects(::parseIncome) ?: return null
+    val removed = body.optJSONArray("removed_ids") ?: return null
+    val ids =
+        (0 until removed.length()).map { index ->
+            val value =
+                when (val id = removed.opt(index)) {
+                    is Int -> id.toLong()
+                    is Long -> id
+                    else -> return null
+                }
+            value.takeIf { it > 0 } ?: return null
+        }
+    if ((full && ids.isNotEmpty()) || incomes.any { YearMonth.from(it.date) != month || it.id in ids }) return null
+    return IncomeMonth(month, full, incomes, ids)
+}
+
+private fun parseIncome(body: JSONObject): Income? {
+    val id = body.readId("id") ?: return null
+    val amount = body.readId("amount_kopecks") ?: return null
+    val date = body.readDate("received_on") ?: return null
+    val category = body.readId("category_id") ?: return null
+    val version = body.readId("version") ?: return null
+    val comment = if (body.isNull("comment")) null else body.opt("comment") as? String ?: return null
+    return Income(id, amount, date, category, comment, version)
 }
 
 private fun parseSyncMonth(body: JSONObject): PurchaseSyncMonth? {
@@ -398,16 +481,18 @@ private fun purchaseStatus(code: ErrorCode): Int? =
         ErrorCode.AUTH_INVALID_SESSION -> HttpURLConnection.HTTP_UNAUTHORIZED
 
         ErrorCode.AUTH_INACTIVE_ACCOUNT,
+        ErrorCode.AUTH_HOME_FORBIDDEN,
         ErrorCode.PURCHASE_HOME_NOT_CONFIGURED,
         ErrorCode.PURCHASE_DELETE_FORBIDDEN,
         -> HttpURLConnection.HTTP_FORBIDDEN
 
-        ErrorCode.PURCHASE_NOT_FOUND -> HttpURLConnection.HTTP_NOT_FOUND
+        ErrorCode.PURCHASE_NOT_FOUND, ErrorCode.INCOME_NOT_FOUND -> HttpURLConnection.HTTP_NOT_FOUND
 
         ErrorCode.PURCHASE_CATEGORY_UNAVAILABLE,
         ErrorCode.PURCHASE_RECIPIENT_UNAVAILABLE,
         ErrorCode.PURCHASE_RESULT_UNAVAILABLE,
         ErrorCode.PURCHASE_VERSION_CONFLICT,
+        ErrorCode.FINANCE_VERSION_CONFLICT,
         -> HttpURLConnection.HTTP_CONFLICT
 
         ErrorCode.INVALID_REQUEST, ErrorCode.PURCHASE_DATE_OUT_OF_RANGE -> 422

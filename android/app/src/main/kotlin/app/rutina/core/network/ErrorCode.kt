@@ -29,4 +29,6 @@ internal enum class ErrorCode(
     PURCHASE_NOT_FOUND("purchase_not_found"),
     PURCHASE_VERSION_CONFLICT("purchase_version_conflict"),
     PURCHASE_DELETE_FORBIDDEN("purchase_delete_forbidden"),
+    INCOME_NOT_FOUND("income_not_found"),
+    FINANCE_VERSION_CONFLICT("finance_version_conflict"),
 }

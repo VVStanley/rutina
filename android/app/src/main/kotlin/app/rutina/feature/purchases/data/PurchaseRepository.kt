@@ -4,6 +4,7 @@ import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.LocalSession
 import app.rutina.feature.auth.data.PurchaseAccessEpoch
 import app.rutina.feature.auth.data.PurchaseHomeAccess
+import app.rutina.feature.finance.data.FinanceChange
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
@@ -172,6 +173,21 @@ internal class PurchaseRepository(
         if (!isCurrent(access)) return PurchaseResult.Unavailable
         return currentResult(expectedHome, result)
     }
+
+    suspend fun incomeDetails(
+        id: Long,
+        generation: UUID,
+        expectedHome: PurchaseHomeAccess,
+    ) = requestWhileConfigured(session(), expectedHome) { remote.incomeDetails(id, generation) }
+
+    suspend fun mutateFinance(
+        id: UUID,
+        change: FinanceChange,
+        expectedHome: PurchaseHomeAccess,
+    ): PurchaseResult<Unit> =
+        operations.withLock {
+            requestWhileConfigured(session(), expectedHome) { remote.mutateFinance(id, change) }
+        }
 
     suspend fun details(
         purchaseId: Long,

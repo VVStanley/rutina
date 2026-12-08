@@ -16,6 +16,7 @@ from rutina.db.queries.categories import (
     mark_category_change,
     removed_categories,
 )
+from rutina.db.queries.finance import category_has_income
 from rutina.db.queries.homes import get_home
 from rutina.db.queries.purchases import (
     lock_purchase_sync_state,
@@ -191,7 +192,9 @@ class CategoryService:
             if command.name is None:
                 if await category_has_children(session, home_id, category.id):
                     raise CategoryHasChildrenError
-                if await category_has_purchases(session, home_id, category.id):
+                if await category_has_purchases(
+                    session, home_id, category.id
+                ) or await category_has_income(session, home_id, category.id):
                     raise CategoryInUseError
                 await session.delete(category)
             else:
