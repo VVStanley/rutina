@@ -9,11 +9,14 @@ import app.rutina.feature.finance.data.FinanceBalance
 import app.rutina.feature.finance.data.FinanceSync
 import app.rutina.feature.finance.data.Income
 import app.rutina.feature.finance.data.IncomeMonth
+import app.rutina.feature.finance.data.Refund
+import app.rutina.feature.finance.data.RefundMonth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -227,6 +230,7 @@ class RoomPurchaseCacheTest {
             )
             val confirmed = checkNotNull(financeCache.read(OWNER).finances)
             assertEquals(listOf(income), confirmed.incomes)
+            assertEquals(false, confirmed.refundsCovered)
             assertEquals(ITEM.amountKopecks, confirmed.expenses.single().amount)
 
             financeCache.save(OWNER, ITEM.copy(amountKopecks = 400))
@@ -250,6 +254,66 @@ class RoomPurchaseCacheTest {
         }
 
     @Test
+    fun refundsMoveBetweenMonthsAndAnOutOfOrderSnapshotCannotRestoreOne() =
+        runBlocking(Dispatchers.IO) {
+            val financeCache = RoomPurchaseCache(database, database.purchases(), database.finances())
+            val oldMonth = CURRENT.minusMonths(1)
+            val boughtOn = oldMonth.atEndOfMonth()
+            val refund = Refund(19, ITEM.id, ITEM.name, 12540, boughtOn, ITEM.category.id, null, 500, CURRENT.atDay(1), 1)
+            val linkedPurchase = ITEM.copy(purchasedOn = boughtOn, refundId = refund.id)
+            val balance = FinanceBalance(100000, 1, 87960.toBigInteger(), oldMonth.atDay(1), CURRENT.atEndOfMonth(), true)
+            val initial = snapshot(listOf(linkedPurchase)).copy(revision = 1)
+            val previous =
+                initial.copy(
+                    finances =
+                        FinanceSync(
+                            balance,
+                            initial.months.map { IncomeMonth(it.month, true, emptyList(), emptyList()) },
+                            initial.months.map { period ->
+                                RefundMonth(period.month, true, listOf(refund).filter { period.month == CURRENT }, emptyList())
+                            },
+                        ),
+                )
+            financeCache.apply(OWNER, previous, null, STAMP)
+            assertEquals(
+                refund,
+                financeCache
+                    .read(OWNER)
+                    .finances
+                    ?.refunds
+                    ?.single(),
+            )
+            val moved = refund.copy(date = boughtOn, version = 2)
+            val changed =
+                previous.copy(
+                    revision = 2,
+                    finances =
+                        previous.finances?.copy(
+                            refundMonths =
+                                listOf(
+                                    RefundMonth(oldMonth, false, listOf(moved), emptyList()),
+                                    RefundMonth(CURRENT, false, emptyList(), listOf(refund.id)),
+                                ),
+                        ),
+                )
+            financeCache.apply(OWNER, changed, null, STAMP)
+            assertEquals(
+                moved,
+                financeCache
+                    .read(OWNER)
+                    .finances
+                    ?.refunds
+                    ?.single(),
+            )
+            financeCache.apply(OWNER, previous, null, STAMP)
+            val confirmed = financeCache.read(OWNER)
+            assertEquals(2L, confirmed.position.revision)
+            assertEquals(moved, confirmed.finances?.refunds?.single())
+            assertEquals(refund.id, confirmed.purchases.single().refundId)
+            assertTrue(confirmed.position.refundsCovered)
+        }
+
+    @Test
     fun migrationFromSixKeepsFinancialRowsAndTheExchangePosition() =
         runBlocking(Dispatchers.IO) {
             val exchange = snapshot(listOf(ITEM))
@@ -266,16 +330,23 @@ class RoomPurchaseCacheTest {
                     .bufferedReader()
                     .use { JSONObject(it.readText()).getJSONObject("database") }
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                legacy.execSQL("DROP TABLE finance_refunds")
+                legacy.execSQL("ALTER TABLE cached_purchases RENAME TO current_purchases")
                 legacy.execSQL("DROP TABLE finance_balance")
                 legacy.execSQL("DROP TABLE finance_operations")
                 val tables = schema.getJSONArray("entities")
                 for (index in 0 until tables.length()) {
                     val entity = tables.getJSONObject(index)
                     val name = entity.getString("tableName")
-                    if (name == "finance_balance" || name == "finance_operations") {
+                    if (name in setOf("finance_balance", "finance_operations", "cached_purchases")) {
                         legacy.execSQL(entity.getString("createSql").replace("\${TABLE_NAME}", name))
                     }
                 }
+                val purchaseColumns =
+                    "account_id,home_id,purchase_id,name,amount_kopecks,purchased_on_epoch_day,comment," +
+                        "due_on_epoch_day,category_id,category_name,recipient_id,recipient_name"
+                legacy.execSQL("INSERT INTO cached_purchases ($purchaseColumns) SELECT $purchaseColumns FROM current_purchases")
+                legacy.execSQL("DROP TABLE current_purchases")
                 val setup = schema.getJSONArray("setupQueries")
                 for (index in 0 until setup.length()) legacy.execSQL(setup.getString(index))
                 legacy.execSQL(
@@ -304,6 +375,7 @@ class RoomPurchaseCacheTest {
             )
             assertEquals(FinanceBalance(-100, 2, largeBalance.toBigInteger(), date, date, true), finances.balance)
             assertEquals(listOf(Income(9, 300, date, 3, "note", 2)), finances.incomes)
+            assertNull(finances.refundsCovered)
         }
 
     @Test

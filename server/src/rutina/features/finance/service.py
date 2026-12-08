@@ -15,14 +15,26 @@ from rutina.db.queries.finance import (
     mark_income_change,
 )
 from rutina.db.queries.homes import get_home
-from rutina.db.queries.purchases import find_reference, lock_purchase_sync_state, lock_submission
+from rutina.db.queries.purchases import (
+    find_reference,
+    get_purchase,
+    lock_purchase_sync_state,
+    lock_submission,
+    mark_purchase_sync_change,
+)
+from rutina.db.queries.refunds import (
+    mark_refund_change,
+    refund_changes,
+    refund_for_purchase,
+    refund_snapshots,
+)
 from rutina.db.session import connect
 from rutina.errors import AppError, ErrorCode
 from rutina.features.auth.errors import HomeForbiddenError
 from rutina.features.auth.models import Home
 from rutina.features.auth.service import require_session
 from rutina.features.auth.types import AccountRole, SessionContext
-from rutina.features.finance.models import Income
+from rutina.features.finance.models import Income, Refund
 from rutina.features.finance.types import (
     FinanceBalance,
     FinanceMutation,
@@ -30,15 +42,24 @@ from rutina.features.finance.types import (
     IncomeDraft,
     IncomeItem,
     IncomeMonth,
+    RefundDraft,
+    RefundItem,
+    RefundMonth,
 )
 from rutina.features.purchases.errors import (
     CategoryUnavailableError,
     DateOutOfRangeError,
     HomeNotConfiguredError,
+    PurchaseNotFoundError,
     ResultUnavailableError,
 )
-from rutina.features.purchases.models import Category, PurchaseSubmission, PurchaseSyncState
-from rutina.features.purchases.types import PurchaseSyncCursor
+from rutina.features.purchases.models import (
+    Category,
+    Purchase,
+    PurchaseSubmission,
+    PurchaseSyncState,
+)
+from rutina.features.purchases.types import PurchaseStatus, PurchaseSyncCursor
 
 
 class IncomeNotFoundError(AppError):
@@ -60,18 +81,32 @@ def income_item(income: Income) -> IncomeItem:
     )
 
 
-async def sync_finances(
-    session: AsyncSession,
+class RefundAmountError(AppError):
+    code = ErrorCode.INVALID_REQUEST
+
+
+def refund_item(refund: Refund, purchase: Purchase, recipient_name: str | None) -> RefundItem:
+    assert purchase.amount_kopecks is not None and purchase.purchased_on is not None
+    return RefundItem(
+        refund.id,
+        purchase.id,
+        purchase.name,
+        purchase.amount_kopecks,
+        purchase.purchased_on,
+        purchase.category_id,
+        purchase.recipient_id,
+        recipient_name,
+        refund.amount_kopecks,
+        refund.received_on,
+        refund.version,
+    )
+
+
+def month_positions(
     state: PurchaseSyncState,
-    account: SessionContext,
-    today: date,
     months: set[date],
     request_cursors: list[PurchaseSyncCursor],
-) -> FinanceSync:
-    home = await get_home(session, account.home_id)
-    if home.accounting_starts_on is None or home.opening_balance_kopecks is None:
-        raise HomeNotConfiguredError
-
+) -> tuple[list[date], dict[date, int]]:
     cursors: dict[date, PurchaseSyncCursor] = {}
     conflicting: set[date] = set()
     for candidate in request_cursors:
@@ -79,21 +114,70 @@ async def sync_finances(
             conflicting.add(candidate.month)
     snapshots: list[date] = []
     after: dict[date, int] = {}
-    periods: dict[date, IncomeMonth] = {}
-    for month in sorted(months, reverse=True):
+    for month in months:
         cursor = cursors.get(month)
-        valid = (
-            cursor is not None
-            and cursor.home_id == state.home_id
-            and cursor.generation == state.generation
-            and cursor.revision <= state.revision
-            and month not in conflicting
-        )
-        periods[month] = IncomeMonth(month, not valid, [], [])
-        if not valid:
+        if (
+            cursor is None
+            or month in conflicting
+            or cursor.home_id != state.home_id
+            or cursor.generation != state.generation
+            or cursor.revision > state.revision
+        ):
             snapshots.append(month)
-        elif cursor is not None and cursor.revision < state.revision:
+        elif cursor.revision < state.revision:
             after[month] = cursor.revision
+    return snapshots, after
+
+
+async def sync_refunds(
+    session: AsyncSession,
+    state: PurchaseSyncState,
+    months: set[date],
+    request_cursors: list[PurchaseSyncCursor],
+) -> list[RefundMonth]:
+    snapshots, after = month_positions(state, months, request_cursors)
+    periods = {
+        month: RefundMonth(month, month in snapshots, [], [])
+        for month in sorted(months, reverse=True)
+    }
+    if snapshots:
+        for refund, purchase, recipient_name in await refund_snapshots(
+            session, state.home_id, snapshots
+        ):
+            periods[refund.received_on.replace(day=1)].refunds.append(
+                refund_item(refund, purchase, recipient_name)
+            )
+    if after:
+        for change, changed_refund, linked_purchase, changed_recipient_name in await refund_changes(
+            session, state.home_id, after
+        ):
+            if change.removed:
+                periods[change.month].removed_ids.append(change.refund_id)
+            elif changed_refund is not None and linked_purchase is not None:
+                periods[change.month].refunds.append(
+                    refund_item(changed_refund, linked_purchase, changed_recipient_name)
+                )
+    return list(periods.values())
+
+
+async def sync_finances(
+    session: AsyncSession,
+    state: PurchaseSyncState,
+    account: SessionContext,
+    today: date,
+    months: set[date],
+    request_cursors: list[PurchaseSyncCursor],
+    refund_cursors: list[PurchaseSyncCursor] | None,
+) -> FinanceSync:
+    home = await get_home(session, account.home_id)
+    if home.accounting_starts_on is None or home.opening_balance_kopecks is None:
+        raise HomeNotConfiguredError
+
+    snapshots, after = month_positions(state, months, request_cursors)
+    periods = {
+        month: IncomeMonth(month, month in snapshots, [], [])
+        for month in sorted(months, reverse=True)
+    }
     if snapshots:
         for income in await income_snapshots(session, state.home_id, snapshots):
             periods[income.received_on.replace(day=1)].incomes.append(income_item(income))
@@ -104,19 +188,22 @@ async def sync_finances(
             elif changed_income is not None:
                 periods[change.month].incomes.append(income_item(changed_income))
 
-    received, spent = await finance_totals(
+    received, spent, refunded = await finance_totals(
         session, account.home_id, home.accounting_starts_on, today
     )
     return FinanceSync(
         FinanceBalance(
             home.opening_balance_kopecks,
             home.opening_balance_version,
-            home.opening_balance_kopecks + received - spent,
+            home.opening_balance_kopecks + received - spent + refunded,
             home.accounting_starts_on,
             today,
             account.role == AccountRole.ADMINISTRATOR,
         ),
         list(periods.values()),
+        await sync_refunds(session, state, months, refund_cursors)
+        if refund_cursors is not None
+        else None,
     )
 
 
@@ -249,6 +336,105 @@ class FinanceService:
             submission.mutation_target_id = income.id
             submission.fingerprint = fingerprint
             return income.id
+
+    async def refund_details(
+        self,
+        token: str | None,
+        purchase_id: int,
+        refund_id: int,
+        generation: UUID,
+    ) -> RefundItem:
+        async with connect(self._sessions) as session, session.begin():
+            account, _, _, _ = await self._access(session, token)
+            state = await lock_purchase_sync_state(session, account.home_id)
+            if generation != state.generation:
+                raise FinanceVersionConflictError
+            row = await get_purchase(session, account.home_id, purchase_id)
+            refund = await refund_for_purchase(session, account.home_id, purchase_id)
+            if row is None or refund is None or refund.id != refund_id:
+                raise PurchaseNotFoundError
+            return refund_item(refund, row[0], row[2])
+
+    async def save_refund(
+        self,
+        token: str | None,
+        command: FinanceMutation,
+        purchase_id: int,
+        version: int,
+        draft: RefundDraft | None,
+        *,
+        refund_id: int | None = None,
+    ) -> int:
+        fields = (
+            (draft.amount_kopecks, draft.received_on.isoformat()) if draft is not None else None
+        )
+        fingerprint = sha256(
+            dumps(
+                ("refund", purchase_id, refund_id, version, str(command.generation), fields)
+            ).encode()
+        ).digest()
+        async with connect(self._sessions) as session, session.begin():
+            account, home, _, today = await self._access(session, token, manage=draft is None)
+            submission = await self._submission(session, account, command)
+            applied = self._applied(submission, fingerprint)
+            if applied is not None:
+                return applied
+            # Match purchase mutations: lock the purchase before taking the house revision lock.
+            row = await get_purchase(session, home.id, purchase_id, lock=True)
+            state = await lock_purchase_sync_state(session, home.id, write=True)
+            if command.generation != state.generation:
+                raise FinanceVersionConflictError
+            if row is None:
+                raise PurchaseNotFoundError
+            purchase = row[0]
+            refund = await refund_for_purchase(session, home.id, purchase_id)
+            if refund_id is None:
+                if refund is not None or purchase.version != version:
+                    raise FinanceVersionConflictError
+            elif refund is None or refund.id != refund_id:
+                raise PurchaseNotFoundError
+            elif refund.version != version:
+                raise FinanceVersionConflictError
+            bought_on = purchase.purchased_on
+            if purchase.status != PurchaseStatus.PURCHASED or bought_on is None:
+                raise FinanceVersionConflictError
+            before = refund.received_on.replace(day=1) if refund is not None else None
+            after = None
+            if draft is not None:
+                if (
+                    purchase.amount_kopecks is None
+                    or not 0 < draft.amount_kopecks <= purchase.amount_kopecks
+                ):
+                    raise RefundAmountError
+                if not bought_on <= draft.received_on <= today:
+                    raise DateOutOfRangeError
+                if refund is None:
+                    refund = Refund(home_id=home.id, purchase_id=purchase_id, version=1)
+                    session.add(refund)
+                else:
+                    refund.version += 1
+                refund.amount_kopecks = draft.amount_kopecks
+                refund.received_on = draft.received_on
+                after = draft.received_on.replace(day=1)
+            elif refund is not None:
+                await session.delete(refund)
+            else:
+                raise PurchaseNotFoundError
+
+            state.revision += 1
+            if refund_id is None or draft is None:
+                purchase.version += 1
+                await mark_purchase_sync_change(
+                    session, state, bought_on.replace(day=1), purchase_id, removed=False
+                )
+            await session.flush()
+            if before is not None and before != after:
+                await mark_refund_change(session, state, refund, before, removed=True)
+            if after is not None:
+                await mark_refund_change(session, state, refund, after)
+            submission.mutation_target_id = refund.id
+            submission.fingerprint = fingerprint
+            return refund.id
 
     async def correct_opening(
         self, token: str | None, command: FinanceMutation, version: int, amount: int

@@ -75,6 +75,7 @@ internal data class CachedPurchase(
     @Embedded(prefix = "recipient_") val recipient: PurchaseOption?,
     val comment: String?,
     @ColumnInfo(name = "due_on_epoch_day") val dueOnEpochDay: Long? = null,
+    @ColumnInfo(name = "refund_id") val refundId: Long? = null,
 ) {
     fun toPurchase(): Purchase =
         Purchase(
@@ -86,6 +87,7 @@ internal data class CachedPurchase(
             recipient,
             comment,
             dueOnEpochDay?.let(LocalDate::ofEpochDay),
+            refundId,
         )
 }
 
@@ -275,6 +277,7 @@ internal class RoomPurchaseCache(
 
     private suspend fun readPosition(owner: PurchaseOwner): PurchaseCachePosition {
         val position = queries.position(owner.accountId, owner.homeId) ?: return PurchaseCachePosition(financeEnabled = finance != null)
+        val balance = finance?.balance(owner.accountId, owner.homeId)
         return PurchaseCachePosition(
             YearMonth.parse(position.currentMonth),
             UUID.fromString(position.generation),
@@ -282,7 +285,8 @@ internal class RoomPurchaseCache(
             queries.periods(owner.accountId, owner.homeId).map(PurchasePeriodRow::period),
             position.plansRefreshedAtEpochMs?.let(Instant::ofEpochMilli),
             financeEnabled = finance != null,
-            financeCovered = finance?.balance(owner.accountId, owner.homeId)?.generation == position.generation,
+            financeCovered = balance?.generation == position.generation,
+            refundsCovered = balance?.refundsCovered == true && balance.generation == position.generation,
         )
     }
 
@@ -294,6 +298,9 @@ internal class RoomPurchaseCache(
     ) = access {
         database.withTransaction {
             val position = readPosition(owner)
+            if (position.generation == response.generation && (position.revision ?: 0) > response.revision) {
+                return@withTransaction
+            }
             val previous = position.periods.associateBy(PurchasePeriod::month)
             val keep = response.months.map(PurchaseSyncMonth::month).toSet()
             if (position.currentMonth == null) {
@@ -415,4 +422,5 @@ private fun Purchase.cachedFor(owner: PurchaseOwner): CachedPurchase =
         recipient,
         comment,
         dueOn?.toEpochDay(),
+        refundId,
     )

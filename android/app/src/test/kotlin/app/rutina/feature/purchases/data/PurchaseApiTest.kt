@@ -3,6 +3,8 @@ package app.rutina.feature.purchases.data
 import app.rutina.core.network.ApiClient
 import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.AuthApiClient
+import app.rutina.feature.finance.data.RefundChange
+import app.rutina.feature.finance.data.RefundDraft
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -50,6 +52,30 @@ class PurchaseApiTest {
                 assertTrue(exchange.accepts(response, 5))
                 assertEquals(amount.toBigInteger(), response.finances?.balance?.current)
                 assertEquals(0, JSONObject(server.request().body).getJSONArray("income_cursors").length())
+            }
+        }
+
+    @Test
+    fun refundCommandRetriesWithTheOriginalUuidAndPayload() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val client = server.client()
+                val generation = UUID(0, 1)
+                val change = RefundChange(7, null, generation, 2, RefundDraft(150, DATE))
+                server.reply(201, """{"unexpected":19}""")
+                assertEquals(PurchaseResult.Unknown, client.mutateRefund(SUBMISSION_ID, change))
+                val first = server.request()
+                server.reply(201, """{"id":19}""")
+                assertEquals(PurchaseResult.Success(19L), client.mutateRefund(SUBMISSION_ID, change))
+                val repeated = server.request()
+                assertEquals("POST /finance/purchases/7/refunds", first.operation)
+                val fields = JSONObject(first.body)
+                assertEquals(SUBMISSION_ID.toString(), fields.getString("submission_id"))
+                assertEquals(generation.toString(), fields.getString("generation"))
+                assertEquals(2L, fields.getLong("version"))
+                assertEquals(150L, fields.getLong("amount_kopecks"))
+                assertEquals(DATE.toString(), fields.getString("received_on"))
+                assertEquals(first.body, repeated.body)
             }
         }
 

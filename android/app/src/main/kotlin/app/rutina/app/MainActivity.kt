@@ -32,6 +32,8 @@ import app.rutina.feature.auth.ui.AuthState
 import app.rutina.feature.auth.ui.AuthViewModel
 import app.rutina.feature.finance.ui.FinanceScreen
 import app.rutina.feature.finance.ui.FinanceViewModel
+import app.rutina.feature.finance.ui.RefundScreen
+import app.rutina.feature.finance.ui.RefundViewModel
 import app.rutina.feature.home.ui.HomeNotice
 import app.rutina.feature.home.ui.HomeNoticeText
 import app.rutina.feature.home.ui.HomeScreen
@@ -53,6 +55,9 @@ class MainActivity : ComponentActivity() {
     private val financeViewModel: FinanceViewModel by viewModels {
         FinanceViewModel.factory(rutina.purchases, categoryViewModel::refreshAfterExchange)
     }
+    private val refundViewModel: RefundViewModel by viewModels {
+        RefundViewModel.factory(rutina.purchases, categoryViewModel::refreshAfterExchange)
+    }
     private val purchaseViewModel: PurchaseViewModel by viewModels {
         PurchaseViewModel.factory(rutina.purchases, rutina.auth.sessionAccess, categoryViewModel::refresh)
     }
@@ -65,6 +70,7 @@ class MainActivity : ComponentActivity() {
             val authState by authViewModel.state.collectAsStateWithLifecycle()
             val home by homeViewModel.state.collectAsStateWithLifecycle()
             val finance by financeViewModel.state.collectAsStateWithLifecycle()
+            val refund by refundViewModel.state.collectAsStateWithLifecycle()
             var section by rememberSaveable { mutableStateOf(Section.HOME) }
             val categories by categoryViewModel.state.collectAsStateWithLifecycle()
             val purchaseAccess by rutina.auth.purchaseHomeAccess.collectAsStateWithLifecycle()
@@ -105,6 +111,17 @@ class MainActivity : ComponentActivity() {
                     LaunchedEffect(Unit) { financeViewModel.refreshVisible() }
                 }
             }
+            LaunchedEffect(signedIn, purchaseAccess.epoch, sessionAccess) { refundViewModel.close() }
+            LaunchedEffect(refund?.saved) {
+                if (refund?.saved == true) {
+                    if (section == Section.PURCHASES) {
+                        purchaseViewModel.refresh()
+                        purchaseViewModel.refreshDetails()
+                    } else if (section == Section.FINANCES) {
+                        financeViewModel.refreshVisible()
+                    }
+                }
+            }
             LaunchedEffect(finance.message) {
                 if (finance.message == R.string.finance_category_unavailable) categoryViewModel.refresh()
             }
@@ -124,7 +141,7 @@ class MainActivity : ComponentActivity() {
 
                     home.cabinet -> {
                         if (finance.opening != null && !purchaseAccess.blocked && sessionAccess.rejection == null) {
-                            FinanceScreen(finance, financeViewModel, catalog, categoryViewModel::open, homeViewModel::closeCabinet)
+                            FinanceScreen(finance, financeViewModel, catalog, categoryViewModel::open, close = homeViewModel::closeCabinet)
                         } else {
                             val edit =
                                 finance.finance?.balance?.takeIf { it.canManage && finance.online }?.let {
@@ -139,7 +156,9 @@ class MainActivity : ComponentActivity() {
                     }
 
                     section == Section.FINANCES && !purchaseAccess.blocked && sessionAccess.rejection == null -> {
-                        FinanceScreen(finance, financeViewModel, catalog, categoryViewModel::open) { section = Section.HOME }
+                        FinanceScreen(finance, financeViewModel, catalog, categoryViewModel::open, refundViewModel::openRefund) {
+                            section = Section.HOME
+                        }
                     }
 
                     section == Section.HOME && !purchaseAccess.blocked && sessionAccess.rejection == null -> {
@@ -184,6 +203,7 @@ class MainActivity : ComponentActivity() {
                                 openCategories = categoryViewModel::open,
                                 createCategory = categoryViewModel::openCreate,
                                 refreshCategories = categoryViewModel::refresh,
+                                openRefund = refundViewModel::openPurchase,
                                 openSetup = {
                                     homeViewModel.refresh()
                                     purchaseViewModel.refresh()
@@ -193,6 +213,11 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+            }
+            val shownRefund = refund
+            if (shownRefund != null && signedIn && !purchaseAccess.blocked && sessionAccess.rejection == null) {
+                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refundViewModel.refresh() }
+                RefundScreen(shownRefund, refundViewModel, catalog, refundViewModel::close)
             }
         }
     }

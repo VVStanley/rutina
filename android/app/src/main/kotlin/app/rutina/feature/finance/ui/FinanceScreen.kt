@@ -28,7 +28,9 @@ import app.rutina.R
 import app.rutina.feature.finance.data.FinanceChange
 import app.rutina.feature.finance.data.FinanceExpense
 import app.rutina.feature.finance.data.FinanceOperation
+import app.rutina.feature.finance.data.FinanceSnapshot
 import app.rutina.feature.finance.data.Income
+import app.rutina.feature.finance.data.Refund
 import app.rutina.feature.home.ui.parseOpeningBalance
 import app.rutina.feature.purchases.data.CategoryCatalog
 import app.rutina.feature.purchases.data.PurchaseOption
@@ -52,6 +54,7 @@ internal fun FinanceScreen(
     viewModel: FinanceViewModel,
     catalog: CategoryCatalog?,
     openCategories: () -> Unit,
+    openRefund: ((Refund, FinanceSnapshot) -> Unit)? = null,
     close: () -> Unit,
 ) {
     val back = { if (!viewModel.back()) close() }
@@ -100,21 +103,22 @@ internal fun FinanceScreen(
                 item { FinanceOverview(state, viewModel, openCategories) }
                 val finance = state.finance
                 val month = state.month
-                if (finance != null && month != null &&
-                    state.snapshot
-                        ?.position
-                        ?.periods
-                        ?.any { it.month == month } == true
-                ) {
+                if (finance != null && month != null && state.hasMonthOperations) {
                     val incomes = finance.incomes.filter { YearMonth.from(it.date) == month }
                     val expenses = finance.expenses.filter { YearMonth.from(it.date) == month }
+                    val refunds = finance.refunds.filter { YearMonth.from(it.date) == month }
+                    val spent = expenses.sumOf { it.amount.toBigInteger() } - refunds.sumOf { it.amount.toBigInteger() }
                     item {
                         Text(stringResource(R.string.finance_income_total, money(incomes.sumOf { it.amount.toBigInteger() })))
-                        Text(stringResource(R.string.finance_expense_total, money(expenses.sumOf { it.amount.toBigInteger() })))
+                        Text(stringResource(R.string.finance_expense_total, money(spent)))
                         Text(stringResource(R.string.finance_operations), style = MaterialTheme.typography.titleMedium)
-                        if (incomes.isEmpty() && expenses.isEmpty()) Text(stringResource(R.string.finance_no_operations))
+                        if (incomes.isEmpty() && expenses.isEmpty() &&
+                            refunds.isEmpty()
+                        ) {
+                            Text(stringResource(R.string.finance_no_operations))
+                        }
                     }
-                    val operations = (incomes + expenses).sortedByDescending(FinanceOperation::date)
+                    val operations = (incomes + expenses + refunds).sortedByDescending(FinanceOperation::date)
                     items(operations) { operation ->
                         val date = operation.date
                         when (operation) {
@@ -126,6 +130,19 @@ internal fun FinanceScreen(
                                             R.string.finance_operation,
                                             formatDate(date),
                                             name,
+                                            money(operation.amount.toBigInteger()),
+                                        ),
+                                    )
+                                }
+                            }
+
+                            is Refund -> {
+                                TextButton(onClick = { openRefund?.invoke(operation, finance) }) {
+                                    Text(
+                                        stringResource(
+                                            R.string.finance_operation,
+                                            formatDate(date),
+                                            stringResource(R.string.refund_operation, operation.purchaseName),
                                             money(operation.amount.toBigInteger()),
                                         ),
                                     )

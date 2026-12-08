@@ -4,7 +4,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from rutina.features.finance.models import Income, IncomeSyncChange
+from rutina.features.finance.models import Income, IncomeSyncChange, Refund
 from rutina.features.purchases.models import Purchase, PurchaseSyncState
 from rutina.features.purchases.types import PurchaseStatus
 
@@ -24,7 +24,7 @@ async def category_has_income(session: AsyncSession, home_id: int, category_id: 
 
 async def finance_totals(
     session: AsyncSession, home_id: int, starts_on: date, today: date
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     received = select(func.coalesce(func.sum(Income.amount_kopecks), 0)).where(
         Income.home_id == home_id, Income.received_on.between(starts_on, today)
     )
@@ -33,10 +33,15 @@ async def finance_totals(
         Purchase.status == PurchaseStatus.PURCHASED,
         Purchase.purchased_on.between(starts_on, today),
     )
+    refunded = select(func.coalesce(func.sum(Refund.amount_kopecks), 0)).where(
+        Refund.home_id == home_id, Refund.received_on.between(starts_on, today)
+    )
     totals = (
-        await session.execute(select(received.scalar_subquery(), spent.scalar_subquery()))
+        await session.execute(
+            select(received.scalar_subquery(), spent.scalar_subquery(), refunded.scalar_subquery())
+        )
     ).one()
-    return int(totals[0]), int(totals[1])
+    return int(totals[0]), int(totals[1]), int(totals[2])
 
 
 async def income_snapshots(session: AsyncSession, home_id: int, months: list[date]) -> list[Income]:

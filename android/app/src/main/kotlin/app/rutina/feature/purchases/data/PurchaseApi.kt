@@ -11,6 +11,9 @@ import app.rutina.feature.finance.data.FinanceChange
 import app.rutina.feature.finance.data.FinanceSync
 import app.rutina.feature.finance.data.Income
 import app.rutina.feature.finance.data.IncomeMonth
+import app.rutina.feature.finance.data.Refund
+import app.rutina.feature.finance.data.RefundChange
+import app.rutina.feature.finance.data.RefundMonth
 import app.rutina.feature.finance.data.body
 import app.rutina.feature.finance.data.path
 import org.json.JSONArray
@@ -37,6 +40,7 @@ internal data class Purchase(
     val recipient: PurchaseOption?,
     val comment: String?,
     val dueOn: LocalDate? = null,
+    val refundId: Long? = null,
 ) {
     val planned: Boolean get() = purchasedOn == null
 }
@@ -106,6 +110,17 @@ internal interface PurchaseRemote {
         id: UUID,
         change: FinanceChange,
     ): PurchaseResult<Unit> = PurchaseResult.Unavailable
+
+    suspend fun refundDetails(
+        purchaseId: Long,
+        refundId: Long,
+        generation: UUID,
+    ): PurchaseResult<Refund> = PurchaseResult.Unavailable
+
+    suspend fun mutateRefund(
+        id: UUID,
+        change: RefundChange,
+    ): PurchaseResult<Long> = PurchaseResult.Unavailable
 
     suspend fun create(
         id: UUID,
@@ -192,6 +207,25 @@ internal class PurchaseApi(
             it.readId(field)?.let { Unit }
         }
     }
+
+    override suspend fun refundDetails(
+        purchaseId: Long,
+        refundId: Long,
+        generation: UUID,
+    ): PurchaseResult<Refund> =
+        request("/finance/purchases/$purchaseId/refunds/$refundId?generation=$generation") {
+            parseRefund(it)?.takeIf { refund -> refund.id == refundId && refund.purchaseId == purchaseId }
+        }
+
+    override suspend fun mutateRefund(
+        id: UUID,
+        change: RefundChange,
+    ): PurchaseResult<Long> =
+        request(
+            change.path(),
+            change.body(id),
+            if (change.refundId == null) HttpURLConnection.HTTP_CREATED else HttpURLConnection.HTTP_OK,
+        ) { it.readId("id") }
 
     override suspend fun create(
         id: UUID,
@@ -341,6 +375,7 @@ private fun PurchaseSyncRequest.body(): JSONObject {
     return JSONObject()
         .put("cursors", JSONArray(encode(cursors)))
         .put("income_cursors", incomeCursors?.let { JSONArray(encode(it)) })
+        .put("refund_cursors", refundCursors?.let { JSONArray(encode(it)) })
         .put("retained_months", JSONArray(retainedMonths.map(YearMonth::toString)))
         .put("requested_month", requestedMonth?.toString() ?: JSONObject.NULL)
         .put("include_plans", true)
@@ -387,7 +422,49 @@ private fun parseFinance(body: JSONObject): FinanceSync? {
     val months = body.optJSONArray("months")?.readObjects(::parseIncomeMonth) ?: return null
     val ids = months.flatMap { it.incomes }.map(Income::id)
     if (ids.size != ids.toSet().size) return null
-    return FinanceSync(FinanceBalance(opening, version, current, start, today, canManage), months)
+    val refunds =
+        if (body.has("refund_months")) {
+            body.optJSONArray("refund_months")?.readObjects(::parseRefundMonth) ?: return null
+        } else {
+            null
+        }
+    val refundIds = refunds.orEmpty().flatMap { it.refunds }.map(Refund::id)
+    if (refundIds.size != refundIds.toSet().size) return null
+    return FinanceSync(FinanceBalance(opening, version, current, start, today, canManage), months, refunds)
+}
+
+private fun parseRefundMonth(body: JSONObject): RefundMonth? {
+    val month = body.readMonth("month") ?: return null
+    val full = body.opt("full") as? Boolean ?: return null
+    val refunds = body.optJSONArray("refunds")?.readObjects(::parseRefund) ?: return null
+    val removed = body.optJSONArray("removed_ids") ?: return null
+    val ids =
+        List(removed.length()) { index ->
+            val value =
+                when (val id = removed.opt(index)) {
+                    is Int -> id.toLong()
+                    is Long -> id
+                    else -> return null
+                }
+            value.takeIf { it > 0 } ?: return null
+        }
+    if ((full && ids.isNotEmpty()) || refunds.any { YearMonth.from(it.date) != month || it.id in ids }) return null
+    return RefundMonth(month, full, refunds, ids)
+}
+
+private fun parseRefund(body: JSONObject): Refund? {
+    val id = body.readId("id") ?: return null
+    val purchaseId = body.readId("purchase_id") ?: return null
+    val name = body.opt("purchase_name") as? String ?: return null
+    val purchaseAmount = body.readId("purchase_kopecks") ?: return null
+    val purchaseDate = body.readDate("purchased_on") ?: return null
+    val category = body.readId("category_id") ?: return null
+    val recipient = if (body.isNull("recipient_id")) null else body.readId("recipient_id") ?: return null
+    val amount = body.readId("amount_kopecks")?.takeIf { it <= purchaseAmount } ?: return null
+    val date = body.readDate("received_on")?.takeIf { it >= purchaseDate } ?: return null
+    val version = body.readId("version") ?: return null
+    val recipientName = if (body.isNull("recipient_name")) null else body.opt("recipient_name") as? String ?: return null
+    return Refund(id, purchaseId, name, purchaseAmount, purchaseDate, category, recipient, amount, date, version, recipientName)
 }
 
 private fun parseIncomeMonth(body: JSONObject): IncomeMonth? {
@@ -573,7 +650,9 @@ private fun parsePurchase(body: JSONObject): Purchase? {
         } else {
             body.opt("comment") as? String ?: return null
         }
-    return Purchase(id, name, amount, date, category, recipient, comment, due)
+    val refund = if (body.isNull("refund_id")) null else body.readId("refund_id") ?: return null
+    if (refund != null && status != PurchaseStatus.PURCHASED) return null
+    return Purchase(id, name, amount, date, category, recipient, comment, due, refund)
 }
 
 private fun JSONObject.readDate(field: String): LocalDate? {

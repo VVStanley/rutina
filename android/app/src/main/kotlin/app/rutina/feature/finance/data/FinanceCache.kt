@@ -22,6 +22,7 @@ internal data class FinanceBalanceRow(
     @ColumnInfo(name = "accounting_starts_on_epoch_day") val startsOn: Long,
     @ColumnInfo(name = "today_epoch_day") val today: Long,
     @ColumnInfo(name = "can_manage") val canManage: Boolean,
+    @ColumnInfo(name = "refunds_covered") val refundsCovered: Boolean? = null,
 )
 
 @Entity(tableName = "finance_operations", primaryKeys = ["account_id", "home_id", "is_income", "id"])
@@ -38,6 +39,39 @@ internal data class FinanceOperationRow(
     val version: Long?,
     val comment: String?,
 )
+
+@Entity(tableName = "finance_refunds", primaryKeys = ["account_id", "home_id", "id"])
+internal data class RefundRow(
+    @ColumnInfo(name = "account_id") val accountId: Long,
+    @ColumnInfo(name = "home_id") val homeId: Long,
+    val id: Long,
+    val month: String,
+    @ColumnInfo(name = "purchase_id") val purchaseId: Long,
+    @ColumnInfo(name = "purchase_name") val purchaseName: String,
+    @ColumnInfo(name = "purchase_kopecks") val purchaseAmount: Long,
+    @ColumnInfo(name = "purchased_on_epoch_day") val purchasedOn: Long,
+    @ColumnInfo(name = "category_id") val categoryId: Long,
+    @ColumnInfo(name = "recipient_id") val recipientId: Long?,
+    @ColumnInfo(name = "amount_kopecks") val amount: Long,
+    @ColumnInfo(name = "received_on_epoch_day") val receivedOn: Long,
+    val version: Long,
+    @ColumnInfo(name = "recipient_name") val recipientName: String?,
+) {
+    fun refund(): Refund =
+        Refund(
+            id,
+            purchaseId,
+            purchaseName,
+            purchaseAmount,
+            LocalDate.ofEpochDay(purchasedOn),
+            categoryId,
+            recipientId,
+            amount,
+            LocalDate.ofEpochDay(receivedOn),
+            version,
+            recipientName,
+        )
+}
 
 @Dao
 internal interface FinanceCache {
@@ -79,6 +113,36 @@ internal interface FinanceCache {
         ids: List<Long>,
     )
 
+    @Query("SELECT * FROM finance_refunds WHERE account_id = :account AND home_id = :home")
+    suspend fun refunds(
+        account: Long,
+        home: Long,
+    ): List<RefundRow>
+
+    @Query("DELETE FROM finance_refunds WHERE account_id = :account AND home_id = :home")
+    suspend fun clearRefunds(
+        account: Long,
+        home: Long,
+    )
+
+    @Query("DELETE FROM finance_refunds WHERE account_id = :account AND home_id = :home AND month = :month")
+    suspend fun clearRefundMonth(
+        account: Long,
+        home: Long,
+        month: String,
+    )
+
+    @Query("DELETE FROM finance_refunds WHERE account_id = :account AND home_id = :home AND month = :month AND id IN (:ids)")
+    suspend fun removeRefunds(
+        account: Long,
+        home: Long,
+        month: String,
+        ids: List<Long>,
+    )
+
+    @Upsert
+    suspend fun upsertRefunds(rows: List<RefundRow>)
+
     @Upsert
     suspend fun upsertBalance(row: FinanceBalanceRow)
 
@@ -105,6 +169,8 @@ internal suspend fun FinanceCache.read(owner: PurchaseOwner): FinanceSnapshot? {
         rows.filterNot(FinanceOperationRow::income).map {
             FinanceExpense(it.id, checkNotNull(it.title), LocalDate.ofEpochDay(it.epochDay), it.amount)
         },
+        refunds(owner.accountId, owner.homeId).map(RefundRow::refund),
+        balance.refundsCovered,
     )
 }
 
@@ -161,6 +227,38 @@ internal suspend fun FinanceCache.applyExchange(
                 }
             },
     )
+    val refundMonths = finances.refundMonths
+    if (refundMonths == null || balance(account, home)?.generation != response.generation.toString()) {
+        clearRefunds(account, home)
+    }
+    expired.forEach { clearRefundMonth(account, home, it.toString()) }
+    for (period in refundMonths.orEmpty()) {
+        val month = period.month.toString()
+        if (period.full) clearRefundMonth(account, home, month)
+        for (ids in period.removedIds.chunked(500)) removeRefunds(account, home, month, ids)
+    }
+    upsertRefunds(
+        refundMonths.orEmpty().flatMap { period ->
+            period.refunds.map {
+                RefundRow(
+                    account,
+                    home,
+                    it.id,
+                    period.month.toString(),
+                    it.purchaseId,
+                    it.purchaseName,
+                    it.purchaseAmount,
+                    it.purchasedOn.toEpochDay(),
+                    it.categoryId,
+                    it.recipientId,
+                    it.amount,
+                    it.date.toEpochDay(),
+                    it.version,
+                    it.recipientName,
+                )
+            }
+        },
+    )
     val balance = finances.balance
     upsertBalance(
         FinanceBalanceRow(
@@ -173,6 +271,7 @@ internal suspend fun FinanceCache.applyExchange(
             balance.startsOn.toEpochDay(),
             balance.today.toEpochDay(),
             balance.canManage,
+            refundMonths != null,
         ),
     )
 }

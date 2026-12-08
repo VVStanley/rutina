@@ -5,6 +5,9 @@ from sqlalchemy.engine import Connection
 
 from rutina.config import Environment, Settings
 from rutina.db.session import build_engine
+from rutina.features.finance import (
+    models as finance_models,  # noqa: F401  # Register models on shared metadata.
+)
 from rutina.features.homes import (
     models as home_models,  # noqa: F401  # Register models on shared metadata.
 )

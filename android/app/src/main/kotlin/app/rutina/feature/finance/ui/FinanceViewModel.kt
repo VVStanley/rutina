@@ -57,6 +57,8 @@ internal data class FinanceUiState(
 ) {
     val finance get() = snapshot?.finances
     val month get() = selectedMonth ?: snapshot?.position?.currentMonth
+    val hasMonthOperations get() =
+        finance?.refundsCovered != null && snapshot?.position?.periods?.any { it.month == month } == true
     val conflict get() = conflictGeneration != null
     val generationChanged get() = conflictGeneration != null && finance?.generation != conflictGeneration
     val cachedIncome get() = finance?.incomes?.find { it.id == selectedIncome }

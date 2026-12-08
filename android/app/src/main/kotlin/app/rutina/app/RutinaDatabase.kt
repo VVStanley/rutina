@@ -9,6 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import app.rutina.feature.finance.data.FinanceBalanceRow
 import app.rutina.feature.finance.data.FinanceCache
 import app.rutina.feature.finance.data.FinanceOperationRow
+import app.rutina.feature.finance.data.RefundRow
 import app.rutina.feature.home.data.CachedFamilyCard
 import app.rutina.feature.home.data.HomeCache
 import app.rutina.feature.purchases.data.CachedCategory
@@ -24,9 +25,9 @@ import app.rutina.feature.purchases.data.PurchaseSyncPositionRow
     entities = [
         CachedPurchase::class, PurchaseCacheUpdate::class, PurchaseSyncPositionRow::class, PurchasePeriodRow::class,
         CachedFamilyCard::class, CachedCategory::class, CategorySyncPosition::class,
-        FinanceBalanceRow::class, FinanceOperationRow::class,
+        FinanceBalanceRow::class, FinanceOperationRow::class, RefundRow::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = true,
 )
 internal abstract class RutinaDatabase : RoomDatabase() {
@@ -52,9 +53,30 @@ internal abstract class RutinaDatabase : RoomDatabase() {
                     PLANNED_PURCHASE_CACHE_MIGRATION,
                     FINANCE_CACHE_MIGRATION,
                     FINANCE_COLUMN_NAMES_MIGRATION,
+                    REFUND_CACHE_MIGRATION,
                 ).build()
     }
 }
+
+private val REFUND_CACHE_MIGRATION =
+    object : Migration(7, 8) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE cached_purchases ADD COLUMN refund_id INTEGER")
+            db.execSQL("ALTER TABLE finance_balance ADD COLUMN refunds_covered INTEGER")
+            db.execSQL(
+                """
+                CREATE TABLE finance_refunds (
+                    account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, id INTEGER NOT NULL,
+                    month TEXT NOT NULL, purchase_id INTEGER NOT NULL, purchase_name TEXT NOT NULL,
+                    purchase_kopecks INTEGER NOT NULL, purchased_on_epoch_day INTEGER NOT NULL,
+                    category_id INTEGER NOT NULL, recipient_id INTEGER, recipient_name TEXT, amount_kopecks INTEGER NOT NULL,
+                    received_on_epoch_day INTEGER NOT NULL, version INTEGER NOT NULL,
+                    PRIMARY KEY(account_id, home_id, id)
+                )
+                """.trimIndent(),
+            )
+        }
+    }
 
 private val FINANCE_COLUMN_NAMES_MIGRATION =
     object : Migration(6, 7) {

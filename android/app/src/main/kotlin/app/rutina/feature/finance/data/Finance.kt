@@ -26,6 +26,27 @@ internal data class IncomeMonth(
     val removedIds: List<Long>,
 )
 
+internal data class Refund(
+    val id: Long,
+    val purchaseId: Long,
+    val purchaseName: String,
+    val purchaseAmount: Long,
+    val purchasedOn: LocalDate,
+    val categoryId: Long,
+    val recipientId: Long?,
+    val amount: Long,
+    override val date: LocalDate,
+    val version: Long,
+    val recipientName: String? = null,
+) : FinanceOperation
+
+internal data class RefundMonth(
+    val month: YearMonth,
+    val full: Boolean,
+    val refunds: List<Refund>,
+    val removedIds: List<Long>,
+)
+
 internal data class FinanceBalance(
     val opening: Long,
     val openingVersion: Long,
@@ -38,6 +59,7 @@ internal data class FinanceBalance(
 internal data class FinanceSync(
     val balance: FinanceBalance,
     val months: List<IncomeMonth>,
+    val refundMonths: List<RefundMonth>? = null,
 )
 
 internal data class FinanceExpense(
@@ -52,6 +74,8 @@ internal data class FinanceSnapshot(
     val generation: UUID,
     val incomes: List<Income>,
     val expenses: List<FinanceExpense>,
+    val refunds: List<Refund> = emptyList(),
+    val refundsCovered: Boolean? = null,
 )
 
 internal sealed interface FinanceChange {

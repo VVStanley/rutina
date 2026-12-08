@@ -5,6 +5,7 @@ import app.rutina.feature.auth.data.LocalSession
 import app.rutina.feature.auth.data.PurchaseAccessEpoch
 import app.rutina.feature.auth.data.PurchaseHomeAccess
 import app.rutina.feature.finance.data.FinanceChange
+import app.rutina.feature.finance.data.RefundChange
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
@@ -187,6 +188,27 @@ internal class PurchaseRepository(
     ): PurchaseResult<Unit> =
         operations.withLock {
             requestWhileConfigured(session(), expectedHome) { remote.mutateFinance(id, change) }
+        }
+
+    suspend fun refundDetails(
+        purchaseId: Long,
+        refundId: Long,
+        generation: UUID,
+        expectedHome: PurchaseHomeAccess,
+    ) = requestWhileConfigured(session(), expectedHome) { remote.refundDetails(purchaseId, refundId, generation) }
+
+    suspend fun refundPurchase(
+        purchaseId: Long,
+        expectedHome: PurchaseHomeAccess,
+    ) = requestWhileConfigured(session(), expectedHome) { remote.details(purchaseId) }
+
+    suspend fun mutateRefund(
+        id: UUID,
+        change: RefundChange,
+        expectedHome: PurchaseHomeAccess,
+    ): PurchaseResult<Long> =
+        operations.withLock {
+            requestWhileConfigured(session(), expectedHome) { remote.mutateRefund(id, change) }
         }
 
     suspend fun details(

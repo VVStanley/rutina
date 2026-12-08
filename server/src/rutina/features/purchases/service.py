@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
@@ -23,10 +24,11 @@ from rutina.db.queries.purchases import (
     removed_month_purchase_ids,
     removed_plan_ids,
 )
+from rutina.db.queries.refunds import mark_refund_change, refund_for_purchase, refund_links
 from rutina.db.session import connect
 from rutina.features.auth.service import require_session
 from rutina.features.auth.types import AccountRole, SessionContext
-from rutina.features.finance.service import sync_finances
+from rutina.features.finance.service import RefundAmountError, sync_finances
 from rutina.features.homes.models import FamilyCard
 from rutina.features.purchases.errors import (
     CategoryUnavailableError,
@@ -158,6 +160,17 @@ def purchase_item(
     )
 
 
+async def with_refund_link(
+    session: AsyncSession,
+    home_id: int,
+    item: PurchaseItem,
+) -> PurchaseItem:
+    if item.status != PurchaseStatus.PURCHASED:
+        return item
+    refund = await refund_for_purchase(session, home_id, item.id)
+    return replace(item, refund_id=refund.id) if refund is not None else item
+
+
 class PurchaseService:
     def __init__(self, engine: AsyncEngine, clock: Callable[[], datetime]) -> None:
         self._sessions = async_sessionmaker(engine)
@@ -189,7 +202,22 @@ class PurchaseService:
             months.update(month for month in request.retained_months if month < earliest)
             if request.requested_month is not None and request.requested_month < earliest:
                 months.add(request.requested_month)
-            results = await sync_months(session, state, months, request.cursors)
+            cursors = request.cursors
+            if request.refund_cursors is not None:
+                refund_months = {cursor.month for cursor in request.refund_cursors}
+                cursors = [cursor for cursor in cursors if cursor.month in refund_months]
+            results = await sync_months(session, state, months, cursors)
+            if request.refund_cursors is not None:
+                links = await refund_links(
+                    session,
+                    account.home_id,
+                    {item.id for month in results for item in month.purchases},
+                )
+                for month in results:
+                    month.purchases[:] = [
+                        replace(item, refund_id=links.get(item.id)) for item in month.purchases
+                    ]
+
             plans = None
             if request.include_plans:
                 cursor = request.plans_cursor
@@ -223,6 +251,7 @@ class PurchaseService:
                     refreshed_at.astimezone(time_zone).date(),
                     months,
                     request.income_cursors,
+                    request.refund_cursors,
                 )
             return PurchaseSyncResult(
                 account.home_id,
@@ -244,7 +273,8 @@ class PurchaseService:
             row = await get_purchase(session, account.home_id, purchase_id)
             if row is None or (row[0].status == PurchaseStatus.PLANNED and not include_plans):
                 raise PurchaseNotFoundError
-            return self._details(account, purchase_item(*row), row[0].version, state.generation)
+            item = await with_refund_link(session, account.home_id, purchase_item(*row))
+            return self._details(account, item, row[0].version, state.generation)
 
     async def form(self, token: str | None) -> PurchaseForm:
         async with connect(self._sessions) as session:
@@ -294,6 +324,7 @@ class PurchaseService:
             if submission.purchase_id is not None:
                 if submission.fingerprint != fingerprint:
                     raise ResultUnavailableError
+                await lock_purchase_sync_state(session, account.home_id)
                 row = await get_purchase(session, account.home_id, submission.purchase_id)
                 if row is None or (
                     not include_plans
@@ -301,7 +332,7 @@ class PurchaseService:
                     and row[0].status == PurchaseStatus.PLANNED
                 ):
                     raise ResultUnavailableError
-                return purchase_item(*row)
+                return await with_refund_link(session, account.home_id, purchase_item(*row))
 
             if draft.purchased_on is not None and not (
                 starts_on <= draft.purchased_on <= now.astimezone(time_zone).date()
@@ -365,16 +396,14 @@ class PurchaseService:
                 raise PurchaseVersionConflictError
             if applied:
                 row = await get_purchase(session, account.home_id, purchase_id)
-                return (
-                    self._details(account, purchase_item(*row), row[0].version, state.generation)
-                    if row
-                    and (
-                        include_plans
-                        or draft.status == PurchaseStatus.PLANNED
-                        or row[0].status == PurchaseStatus.PURCHASED
-                    )
-                    else None
-                )
+                if row is None or (
+                    not include_plans
+                    and draft.status == PurchaseStatus.PURCHASED
+                    and row[0].status == PurchaseStatus.PLANNED
+                ):
+                    return None
+                item = await with_refund_link(session, account.home_id, purchase_item(*row))
+                return self._details(account, item, row[0].version, state.generation)
 
             if row is None:
                 raise PurchaseNotFoundError
@@ -385,6 +414,12 @@ class PurchaseService:
                 starts_on <= draft.purchased_on <= self._clock().astimezone(time_zone).date()
             ):
                 raise DateOutOfRangeError
+            refund = await refund_for_purchase(session, account.home_id, purchase_id)
+            if refund is not None:
+                if draft.amount_kopecks is None or draft.amount_kopecks < refund.amount_kopecks:
+                    raise RefundAmountError
+                if draft.purchased_on is None or draft.purchased_on > refund.received_on:
+                    raise DateOutOfRangeError
             category, recipient = await self._references(session, account.home_id, draft)
 
             original_month = purchase_month(purchase)
@@ -408,6 +443,9 @@ class PurchaseService:
                 is_planned=draft.status == PurchaseStatus.PLANNED,
             )
             item = purchase_item(purchase, category.name, recipient.name if recipient else None)
+            if refund is not None:
+                await mark_refund_change(session, state, refund, refund.received_on.replace(day=1))
+                item = replace(item, refund_id=refund.id)
             return self._details(account, item, purchase.version, state.generation)
 
     async def delete(
@@ -448,6 +486,8 @@ class PurchaseService:
             if purchase.version != expected_version:
                 raise PurchaseVersionConflictError
 
+            if await refund_for_purchase(session, account.home_id, purchase_id) is not None:
+                raise PurchaseDeleteForbiddenError
             await session.delete(purchase)
             submission.mutation_target_id = purchase_id
             submission.fingerprint = fingerprint
@@ -491,20 +531,20 @@ class PurchaseService:
                     return PurchaseTransition(None)
                 raise PurchaseNotFoundError
             purchase = row[0]
-            if applied:
-                return PurchaseTransition(
-                    self._details(account, purchase_item(*row), purchase.version, state.generation)
-                )
-            if (
-                confirmation is not None
+            already_purchased = (
+                not applied
+                and confirmation is not None
                 and purchase.status == PurchaseStatus.PURCHASED
                 and (purchase.amount_kopecks, purchase.purchased_on) == confirmation
-            ):
-                submission.mutation_target_id = purchase_id
-                submission.fingerprint = fingerprint
+            )
+            if applied or already_purchased:
+                if already_purchased:
+                    submission.mutation_target_id = purchase_id
+                    submission.fingerprint = fingerprint
+                item = await with_refund_link(session, account.home_id, purchase_item(*row))
                 return PurchaseTransition(
-                    self._details(account, purchase_item(*row), purchase.version, state.generation),
-                    already_purchased=True,
+                    self._details(account, item, purchase.version, state.generation),
+                    already_purchased=already_purchased,
                 )
             if purchase.version != expected_version:
                 raise PurchaseVersionConflictError
@@ -514,6 +554,8 @@ class PurchaseService:
 
             original_month = purchase_month(purchase)
             if confirmation is None:
+                if await refund_for_purchase(session, account.home_id, purchase_id) is not None:
+                    raise PurchaseVersionConflictError
                 purchase.status = PurchaseStatus.PLANNED
                 purchase.purchased_on = None
             else:
@@ -576,5 +618,8 @@ class PurchaseService:
         account: SessionContext, purchase: PurchaseItem, version: int, generation: UUID
     ) -> PurchaseDetails:
         return PurchaseDetails(
-            purchase, version, account.role == AccountRole.ADMINISTRATOR, generation
+            purchase,
+            version,
+            account.role == AccountRole.ADMINISTRATOR and purchase.refund_id is None,
+            generation,
         )

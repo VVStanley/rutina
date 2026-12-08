@@ -24,6 +24,7 @@ internal data class PurchaseSyncRequest(
     val requestedMonth: YearMonth?,
     val plansCursor: PurchasePlansCursor? = null,
     val incomeCursors: List<PurchaseSyncCursor>? = null,
+    val refundCursors: List<PurchaseSyncCursor>? = null,
 ) {
     fun accepts(
         response: PurchaseSyncResponse,
@@ -50,6 +51,18 @@ internal data class PurchaseSyncRequest(
             val incomeKnown = incomeCursors.associateBy(PurchaseSyncCursor::month)
             if (finance.months.any { month ->
                     val cursor = incomeKnown[month.month]
+                    !month.full && (cursor?.generation != response.generation || cursor.revision > response.revision)
+                }
+            ) {
+                return false
+            }
+        }
+        val refundMonths = finance?.refundMonths
+        if (refundMonths != null) {
+            val refundKnown = refundCursors?.associateBy(PurchaseSyncCursor::month) ?: return false
+            if (refundMonths.map { it.month }.toSet() != expected || refundMonths.size != expected.size) return false
+            if (refundMonths.any { month ->
+                    val cursor = refundKnown[month.month]
                     !month.full && (cursor?.generation != response.generation || cursor.revision > response.revision)
                 }
             ) {
@@ -103,6 +116,7 @@ internal data class PurchaseCachePosition(
     val plansRefreshedAt: Instant? = null,
     val financeEnabled: Boolean = false,
     val financeCovered: Boolean = false,
+    val refundsCovered: Boolean = false,
 ) {
     fun request(
         owner: PurchaseOwner,
@@ -125,6 +139,7 @@ internal data class PurchaseCachePosition(
         return PurchaseSyncRequest(
             cursors = cursors,
             incomeCursors = cursors.takeIf { financeEnabled },
+            refundCursors = (if (refundsCovered) cursors else emptyList()).takeIf { financeEnabled },
             retainedMonths = retained.map(PurchasePeriod::month),
             requestedMonth = requestedMonth,
             plansCursor =

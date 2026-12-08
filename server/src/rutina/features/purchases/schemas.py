@@ -169,6 +169,7 @@ class PurchaseResponse(BaseModel):
     category: PurchaseOptionResponse
     recipient: PurchaseOptionResponse | None
     comment: str | None
+    refund_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PurchaseListResponse(BaseModel):
@@ -208,6 +209,10 @@ class PurchaseSyncInput(BaseModel):
         default=None, max_length=MAX_CALENDAR_MONTHS
     )
 
+    refund_cursors: list[PurchaseSyncCursorInput] | None = Field(
+        default=None, max_length=MAX_CALENDAR_MONTHS
+    )
+
     def request(self) -> PurchaseSyncRequest:
         return PurchaseSyncRequest(
             [cursor.cursor() for cursor in self.cursors],
@@ -217,6 +222,9 @@ class PurchaseSyncInput(BaseModel):
             self.plans_cursor.cursor() if self.plans_cursor else None,
             [cursor.cursor() for cursor in self.income_cursors]
             if self.income_cursors is not None
+            else None,
+            [cursor.cursor() for cursor in self.refund_cursors]
+            if self.refund_cursors is not None
             else None,
         )
 
@@ -252,6 +260,29 @@ class IncomeMonthResponse(BaseModel):
     removed_ids: list[int]
 
 
+class RefundResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    purchase_id: int
+    purchase_name: str
+    purchase_kopecks: int
+    purchased_on: date
+    category_id: int
+    recipient_id: int | None
+    recipient_name: str | None
+    amount_kopecks: int
+    received_on: date
+    version: int
+
+
+class RefundMonthResponse(BaseModel):
+    month: MonthValue
+    full: bool
+    refunds: list[RefundResponse]
+    removed_ids: list[int]
+
+
 class FinanceSyncResponse(BaseModel):
     opening_kopecks: int
     opening_version: int
@@ -260,6 +291,9 @@ class FinanceSyncResponse(BaseModel):
     today: date
     can_manage: bool
     months: list[IncomeMonthResponse]
+    refund_months: list[RefundMonthResponse] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @classmethod
     def from_finances(cls, finances: FinanceSync) -> "FinanceSyncResponse":
@@ -280,6 +314,17 @@ class FinanceSyncResponse(BaseModel):
                 )
                 for period in finances.months
             ],
+            refund_months=[
+                RefundMonthResponse(
+                    month=period.month.isoformat()[:7],
+                    full=period.full,
+                    refunds=[RefundResponse.model_validate(item) for item in period.refunds],
+                    removed_ids=period.removed_ids,
+                )
+                for period in finances.refund_months
+            ]
+            if finances.refund_months is not None
+            else None,
         )
 
 

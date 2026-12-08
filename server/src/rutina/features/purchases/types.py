@@ -69,6 +69,7 @@ class PurchaseItem:
     recipient: PurchaseOption | None
     comment: str | None
     due_on: date | None
+    refund_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +109,7 @@ class PurchaseSyncRequest:
     include_plans: bool = False
     plans_cursor: PurchasePlansCursor | None = None
     income_cursors: list[PurchaseSyncCursor] | None = None
+    refund_cursors: list[PurchaseSyncCursor] | None = None
 
 
 @dataclass(frozen=True, slots=True)

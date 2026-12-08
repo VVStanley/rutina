@@ -49,6 +49,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.rutina.R
 import app.rutina.feature.purchases.data.CategoryCatalog
 import app.rutina.feature.purchases.data.Purchase
+import app.rutina.feature.purchases.data.PurchaseDetails
 import app.rutina.feature.purchases.data.PurchaseOption
 import app.rutina.feature.purchases.data.PurchaseOptions
 import java.math.BigDecimal
@@ -69,6 +70,7 @@ internal fun PurchaseScreen(
     createCategory: (() -> Unit)? = null,
     refreshCategories: (() -> Unit)? = null,
     openSetup: (() -> Unit)? = null,
+    openRefund: ((Purchase, PurchaseDetails?) -> Unit)? = null,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val page = state.page
@@ -151,7 +153,7 @@ internal fun PurchaseScreen(
 
             is PurchasePage.Detail -> {
                 val purchase = page.details?.purchase ?: state.purchases.find { it.id == page.id }
-                PurchaseDetail(page, purchase, state.suspendedForm == null, viewModel, catalog)
+                PurchaseDetail(page, purchase, state.suspendedForm == null, viewModel, catalog, openRefund)
             }
         }
     }
@@ -651,6 +653,7 @@ private fun PurchaseDetail(
     canEdit: Boolean,
     viewModel: PurchaseViewModel,
     catalog: CategoryCatalog?,
+    openRefund: ((Purchase, PurchaseDetails?) -> Unit)?,
 ) {
     Column(
         modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
@@ -690,6 +693,14 @@ private fun PurchaseDetail(
             }
 
             null -> {
+                if (cached != null && !cached.planned && openRefund != null && !page.loading &&
+                    (cached.refundId != null || (details != null && canEdit && (cached.amountKopecks ?: 0) > 0))
+                ) {
+                    OutlinedButton(onClick = { openRefund(cached, details) }, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(if (cached.refundId != null) R.string.refund_title else R.string.refund_add))
+                    }
+                }
+                if (cached?.refundId != null) Text(stringResource(R.string.refund_purchase_locked))
                 PurchaseDetailActions(page, hasPurchase = cached != null, canEdit = canEdit, viewModel = viewModel)
             }
         }
@@ -711,7 +722,7 @@ private fun PurchaseDetailActions(
 
         details != null -> {
             if (canEdit) {
-                if (details.generation != null) {
+                if (details.generation != null && details.purchase.refundId == null) {
                     Button(onClick = viewModel::openTransition, modifier = Modifier.fillMaxWidth()) {
                         Text(stringResource(if (details.purchase.planned) R.string.purchase_mark_bought else R.string.purchase_unconfirm))
                     }
