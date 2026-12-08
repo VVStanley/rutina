@@ -122,6 +122,7 @@
     <string name="home_family_forbidden">The family list is unavailable in the current home state.</string>
     <string name="category_title">Categories</string>
     <string name="category_add">Add category</string>
+    <string name="purchase_create_category">Create category</string>
     <string name="category_add_child">Add subcategory</string>
     <string name="category_rename">Rename</string>
     <string name="category_name">Name</string>

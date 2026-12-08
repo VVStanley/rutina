@@ -98,6 +98,7 @@ class MainActivity : ComponentActivity() {
                                 openCabinet = homeViewModel::openCabinet,
                                 catalog = catalog,
                                 openCategories = categoryViewModel::open,
+                                createCategory = categoryViewModel::openCreate,
                                 refreshCategories = categoryViewModel::refresh,
                                 openSetup = {
                                     homeViewModel.refresh()

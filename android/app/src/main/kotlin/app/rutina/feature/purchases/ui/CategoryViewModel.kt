@@ -42,6 +42,7 @@ internal data class CategoryState(
     val epoch: PurchaseAccessEpoch? = null,
     val session: SessionAccess? = null,
     val open: Boolean = false,
+    val returnsToPurchase: Boolean = false,
     val catalog: CategoryCatalog? = null,
     val selected: Long? = null,
     val draft: CategoryDraft? = null,
@@ -100,10 +101,24 @@ internal class CategoryViewModel(
         return true
     }
 
-    fun open() {
+    fun open() = open(draft = null)
+
+    fun openCreate() = open(draft = CategoryDraft())
+
+    private fun open(draft: CategoryDraft?) {
         synchronizeAccess()
         if (!hasAccess(homeAccess.value, sessionAccess.value)) return
-        mutableState.value = state.value.copy(open = true, error = null, resultUnavailable = false)
+        mutableState.value =
+            state.value.copy(
+                open = true,
+                returnsToPurchase = draft != null,
+                selected = null,
+                draft = draft,
+                error = null,
+                resultUnavailable = false,
+                draftIssue = null,
+                savedAwaitingRefresh = false,
+            )
         refresh()
     }
 
@@ -122,6 +137,20 @@ internal class CategoryViewModel(
         if (current.busy) return
         mutableState.value =
             when {
+                current.returnsToPurchase -> {
+                    current.copy(
+                        open = false,
+                        returnsToPurchase = false,
+                        selected = null,
+                        draft = null,
+                        pending = null,
+                        error = null,
+                        resultUnavailable = false,
+                        draftIssue = null,
+                        savedAwaitingRefresh = false,
+                    )
+                }
+
                 current.draft != null || current.confirmation != null || current.pending != null -> {
                     current.copy(
                         draft = null,
@@ -347,8 +376,12 @@ internal class CategoryViewModel(
         mutableState.value =
             when (result) {
                 is PurchaseResult.Success -> {
+                    val returnToPurchase = state.value.returnsToPurchase && state.value.savedAwaitingRefresh
                     state.value.copy(
                         catalog = result.value,
+                        open = state.value.open && !returnToPurchase,
+                        returnsToPurchase = state.value.returnsToPurchase && !returnToPurchase,
+                        selected = state.value.selected.takeUnless { returnToPurchase },
                         online = true,
                         savedAwaitingRefresh = false,
                         draftIssue = state.value.draftIssue ?: parentIssue(state.value.draft, result.value),

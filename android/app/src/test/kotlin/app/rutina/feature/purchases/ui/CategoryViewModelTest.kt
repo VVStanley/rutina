@@ -48,6 +48,32 @@ class CategoryViewModelTest {
     fun tearDown() = Dispatchers.resetMain()
 
     @Test
+    fun opensCreationFromPurchaseWithExistingCategoriesAndReturnsAfterRefresh() =
+        runTest(dispatcher) {
+            model.openCreate()
+            runCurrent()
+            assertEquals(listOf(ROOT), model.state.value.entries)
+            assertEquals(CategoryDraft(), model.state.value.draft)
+
+            model.back()
+            assertFalse(model.state.value.open)
+            assertEquals(0, repository.issues)
+
+            model.openCreate()
+            runCurrent()
+            model.edit("New category")
+            val created = ROOT.copy(id = ROOT.id + 1, name = "New category")
+            repository.catalog = CATALOG.copy(entries = listOf(ROOT, created))
+            repository.mutations.add(PurchaseResult.Success(created.id))
+            model.save()
+            runCurrent()
+            assertEquals(CategoryCommand.Create(null, "New category", null), repository.sent.single().second)
+            assertFalse(model.state.value.open)
+            assertNull(model.state.value.draft)
+            assertEquals(listOf(ROOT, created), model.state.value.entries)
+        }
+
+    @Test
     fun recoveredEpochClearsPublishedCatalogAndOldCompletionCannotClearNewBusyFlag() =
         runTest(dispatcher) {
             model.open()

@@ -122,6 +122,7 @@
     <string name="home_family_forbidden">Состав семьи недоступен при текущем состоянии дома.</string>
     <string name="category_title">Категории</string>
     <string name="category_add">Добавить категорию</string>
+    <string name="purchase_create_category">Создать категорию</string>
     <string name="category_add_child">Добавить подкатегорию</string>
     <string name="category_rename">Изменить название</string>
     <string name="category_name">Название</string>

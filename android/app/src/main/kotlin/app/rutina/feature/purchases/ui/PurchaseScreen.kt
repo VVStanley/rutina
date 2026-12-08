@@ -63,6 +63,7 @@ internal fun PurchaseScreen(
     openCabinet: (() -> Unit)? = null,
     catalog: CategoryCatalog? = null,
     openCategories: (() -> Unit)? = null,
+    createCategory: (() -> Unit)? = null,
     refreshCategories: (() -> Unit)? = null,
     openSetup: (() -> Unit)? = null,
 ) {
@@ -126,7 +127,7 @@ internal fun PurchaseScreen(
             }
 
             is PurchasePage.Form -> {
-                PurchaseForm(page, viewModel, catalog, openCategories, refreshCategories)
+                PurchaseForm(page, viewModel, catalog, createCategory, refreshCategories)
             }
 
             is PurchasePage.Detail -> {
@@ -328,7 +329,7 @@ private fun PurchaseForm(
     form: PurchasePage.Form,
     viewModel: PurchaseViewModel,
     catalog: CategoryCatalog?,
-    openCategories: (() -> Unit)?,
+    createCategory: (() -> Unit)?,
     refreshCategories: (() -> Unit)?,
 ) {
     if (form.conflict != null) {
@@ -368,10 +369,16 @@ private fun PurchaseForm(
                     selectedId = draft.categoryId,
                     enabled = editable && !form.loadingOptions,
                 ) { id -> if (id != null) viewModel.selectCategory(id, catalog) }
-                if (catalog.entries.isEmpty() && openCategories != null && !form.submitting) CategoryLink(openCategories)
             } else if (refreshCategories != null) {
                 TextButton(onClick = refreshCategories, enabled = editable) { Text(stringResource(R.string.category_not_loaded)) }
             }
+        }
+        if (form.baseline == null && createCategory != null) {
+            OutlinedButton(onClick = createCategory, enabled = editable, modifier = Modifier.fillMaxWidth()) {
+                Text(stringResource(R.string.purchase_create_category))
+            }
+        }
+        if (options != null) {
             OptionPicker(
                 label = R.string.purchase_recipient,
                 placeholder = if (form.recipientNeedsChoice) R.string.purchase_choose_recipient else R.string.purchase_family,
