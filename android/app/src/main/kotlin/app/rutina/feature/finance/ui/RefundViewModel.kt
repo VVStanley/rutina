@@ -17,6 +17,7 @@ import app.rutina.feature.purchases.data.PurchaseCachePosition
 import app.rutina.feature.purchases.data.PurchaseDetails
 import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.PurchaseResult
+import app.rutina.feature.purchases.data.PurchaseSnapshot
 import app.rutina.feature.purchases.ui.parseKopecks
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
 import java.time.LocalDate
+import java.time.YearMonth
 import java.util.UUID
 
 internal data class RefundInput(
@@ -54,6 +56,7 @@ internal data class RefundUiState(
     val compared: Boolean = false,
     val removed: Boolean = false,
     val catalogRevision: Long? = null,
+    val linkConfirmed: Boolean = false,
     val generationChanged: Boolean = false,
     val pending: PendingRefund? = null,
     val uncertainExpired: Boolean = false,
@@ -133,21 +136,18 @@ internal class RefundViewModel(
         value: RefundUiState,
         expected: PurchaseHomeAccess,
     ): RefundUiState {
-        var finance = value.finance
-        var catalogRevision = value.catalogRevision
+        var cached: PurchaseSnapshot? = null
         var online = false
-        repository.refresh(loadCached = true, onCached = { cached ->
-            finance = cached.finances ?: finance
-            catalogRevision = cached.position.revision
-        }) {
+        repository.refresh(loadCached = true, onCached = { cached = it }) {
             (it.result as? PurchaseResult.Success)?.value?.let { snapshot ->
-                finance = snapshot.finances
-                catalogRevision = snapshot.position.revision
+                cached = snapshot
                 online = true
-                if (access === expected && finance != null) refreshCategories(snapshot.position)
+                if (access === expected && snapshot.finances != null) refreshCategories(snapshot.position)
             }
         }
-        val snapshot = finance
+        val local = cached
+        val snapshot = local?.finances ?: value.finance
+        val revision = local?.position?.revision
         val originalGeneration = value.finance?.generation ?: value.purchase?.generation
         if (snapshot != null && originalGeneration != null && snapshot.generation != originalGeneration) {
             return value.copy(
@@ -155,6 +155,7 @@ internal class RefundViewModel(
                 finance = snapshot,
                 refundId = null,
                 refund = null,
+                linkConfirmed = false,
                 online = false,
                 busy = false,
                 conflict = true,
@@ -166,23 +167,42 @@ internal class RefundViewModel(
         val purchaseResult = if (online) repository.refundPurchase(value.purchaseId, expected) else PurchaseResult.Unavailable
         val purchase = (purchaseResult as? PurchaseResult.Success)?.value
         val purchaseDeleted = purchaseResult == PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND)
+        val serverLink = purchase?.takeIf { snapshot?.refundsCovered == true && it.generation == snapshot.generation }
+        val cachedPurchase =
+            local?.takeIf { it.finances?.refundsCovered == true }?.purchases?.find { it.id == value.purchaseId }
+        val cachedRefund = local?.finances?.refunds?.find { it.purchaseId == value.purchaseId }
+        // Details and mutation receipts can arrive after the last exchange.
+        val keepConfirmedLink = value.linkConfirmed && (revision == null || revision == value.catalogRevision)
         val linkedId =
             when {
-                purchase != null -> purchase.purchase.refundId
                 purchaseDeleted -> null
+                serverLink != null -> serverLink.purchase.refundId
+                keepConfirmedLink -> value.refundId
+                cachedPurchase != null -> cachedPurchase.refundId
+                cachedRefund != null -> cachedRefund.id
                 else -> value.refundId
             }
         val refundResult =
-            if (online && snapshot != null && linkedId != null) {
+            if (online && snapshot?.refundsCovered == true && linkedId != null) {
                 repository.refundDetails(value.purchaseId, linkedId, snapshot.generation, expected)
             } else {
                 PurchaseResult.Unavailable
             }
+        val missing = refundResult == PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND)
+        val cachedDetails = cachedRefund?.takeIf { it.id == linkedId }
+        val previousDetails = value.refund?.takeIf { it.id == linkedId }
+        val directDetails =
+            previousDetails?.takeIf { details ->
+                keepConfirmedLink && local?.finances?.refundsCovered == true &&
+                    local.position.periods.any { it.month == YearMonth.from(details.date) } &&
+                    details.version >= (cachedDetails?.version ?: 0)
+            }
         val refund =
-            when (refundResult) {
-                is PurchaseResult.Success -> refundResult.value
-                PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND) -> null
-                else -> snapshot?.refunds?.find { it.id == linkedId } ?: value.refund?.takeIf { it.id == linkedId && !online }
+            when {
+                refundResult is PurchaseResult.Success -> refundResult.value
+                missing || purchaseDeleted -> null
+                local == null -> previousDetails
+                else -> directDetails ?: cachedDetails
             }
         val comparable =
             purchase != null && purchase.generation == snapshot?.generation &&
@@ -190,15 +210,14 @@ internal class RefundViewModel(
         val input = value.input
         val version = refund?.version ?: purchase?.version
         val changed = comparable && input != null && (input.version != version || input.refundId != linkedId)
-        val missing = refundResult == PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND)
         val originalRefundId = input?.refundId ?: value.refundId
+        val linkRemoved = originalRefundId != null && originalRefundId != linkedId
         val removed =
-            value.removed || purchaseDeleted || missing ||
-                (purchase != null && originalRefundId != null && originalRefundId != linkedId)
+            value.removed || purchaseDeleted || missing || linkRemoved
         val conflict = !removed && (value.conflict || changed)
         val message =
             when {
-                removed && purchase != null && originalRefundId != null && !missing -> R.string.refund_removed
+                removed && (linkRemoved || (purchase != null && originalRefundId != null && !missing)) -> R.string.refund_removed
                 removed -> R.string.refund_missing
                 snapshot?.refundsCovered == false && online -> R.string.refund_server_unsupported
                 conflict && comparable -> R.string.refund_conflict
@@ -206,17 +225,18 @@ internal class RefundViewModel(
                 else -> null
             }
         return value.copy(
-            purchaseName = purchase?.purchase?.name ?: refund?.purchaseName ?: value.purchaseName,
+            purchaseName = purchase?.purchase?.name ?: refund?.purchaseName ?: cachedPurchase?.name ?: value.purchaseName,
             purchase = purchase,
             finance = snapshot,
-            refundId = linkedId,
+            refundId = linkedId.takeUnless { missing },
             refund = refund,
             online = comparable && snapshot?.refundsCovered == true,
             busy = false,
             conflict = conflict,
             compared = conflict && comparable,
             removed = removed,
-            catalogRevision = catalogRevision,
+            catalogRevision = revision ?: value.catalogRevision,
+            linkConfirmed = serverLink != null || purchaseDeleted || keepConfirmedLink,
             message = message,
         )
     }
@@ -315,6 +335,7 @@ internal class RefundViewModel(
                         clean.copy(
                             refundId = result.value.takeUnless { deleted },
                             refund = null,
+                            linkConfirmed = true,
                             input = null,
                             previousInput = null,
                             conflict = false,
@@ -343,7 +364,9 @@ internal class RefundViewModel(
 
                         ErrorCode.PURCHASE_NOT_FOUND -> {
                             clean.copy(
+                                refundId = null,
                                 refund = null,
+                                linkConfirmed = true,
                                 online = false,
                                 conflict = false,
                                 removed = true,

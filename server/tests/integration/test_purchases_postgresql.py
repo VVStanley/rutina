@@ -36,7 +36,11 @@ from rutina.features.auth.models import Account, AuthSession, Home, LoginAttempt
 from rutina.features.auth.service import digest_token
 from rutina.features.finance import service as finance_service
 from rutina.features.finance.models import Income, Refund
-from rutina.features.finance.service import FinanceService, FinanceVersionConflictError
+from rutina.features.finance.service import (
+    FinanceService,
+    FinanceVersionConflictError,
+    RefundAmountError,
+)
 from rutina.features.finance.types import FinanceMutation, IncomeDraft, RefundDraft
 from rutina.features.homes.models import FamilyCard
 from rutina.features.purchases import categories as category_service
@@ -49,6 +53,7 @@ from rutina.features.purchases.errors import (
     CategoryInUseError,
     CategoryParentInvalidError,
     CategoryUnavailableError,
+    DateOutOfRangeError,
     PurchaseNotFoundError,
     PurchaseVersionConflictError,
 )
@@ -2366,6 +2371,31 @@ def test_finance_exact_totals_deltas_and_replay_after_access_revocation(
         )
 
 
+def _sync_with_refunds(
+    api: PurchaseTestApi, token: str, cursor: PurchaseSyncResponse | None = None
+) -> PurchaseSyncResponse:
+    positions = (
+        [
+            dict(
+                home_id=cursor.home_id,
+                generation=str(cursor.generation),
+                revision=cursor.revision,
+                month=period.month,
+            )
+            for period in cursor.months
+        ]
+        if cursor is not None
+        else []
+    )
+    response = api.client.post(
+        "/purchases/sync",
+        headers=headers(token),
+        json={"cursors": positions, "income_cursors": positions, "refund_cursors": positions},
+    )
+    assert response.status_code == 200, response.json()
+    return PurchaseSyncResponse.model_validate(response.json())
+
+
 def test_refund_bounds_rights_finances_and_sync(
     purchase_api: PurchaseTestApi, database: Settings
 ) -> None:
@@ -2374,31 +2404,9 @@ def test_refund_bounds_rights_finances_and_sync(
         api.login(account) for account in (DEMO_ADMIN, DEMO_MEMBER, DEMO_OTHER_ADMIN)
     )
 
-    def exchange(token: str, cursor: PurchaseSyncResponse | None = None) -> PurchaseSyncResponse:
-        positions = (
-            [
-                dict(
-                    home_id=cursor.home_id,
-                    generation=str(cursor.generation),
-                    revision=cursor.revision,
-                    month=period.month,
-                )
-                for period in cursor.months
-            ]
-            if cursor is not None
-            else []
-        )
-        response = api.client.post(
-            "/purchases/sync",
-            headers=headers(token),
-            json={"cursors": positions, "income_cursors": positions, "refund_cursors": positions},
-        )
-        assert response.status_code == 200, response.json()
-        return PurchaseSyncResponse.model_validate(response.json())
-
-    other_home = exchange(outsider)
+    other_home = _sync_with_refunds(api, outsider)
     outsider_generation = str(other_home.generation)
-    before = exchange(admin)
+    before = _sync_with_refunds(api, admin)
     assert before.finances is not None
     beginning = int(before.finances.current_kopecks)
     form = api.form(member)
@@ -2498,7 +2506,7 @@ def test_refund_bounds_rights_finances_and_sync(
         ).status_code
         == 404
     )
-    delta = exchange(admin, before)
+    delta = _sync_with_refunds(api, admin, before)
     assert delta.finances is not None and delta.finances.refund_months is not None
     assert int(delta.finances.current_kopecks) == beginning - 40040 + 15015
     assert [refund.id for bucket in delta.finances.refund_months for refund in bucket.refunds] == [
@@ -2518,7 +2526,7 @@ def test_refund_bounds_rights_finances_and_sync(
         json=command | {"amount_kopecks": 40040, "received_on": bought_on.isoformat()},
     )
     assert edited.status_code == 200, edited.json()
-    moved = exchange(admin, delta)
+    moved = _sync_with_refunds(api, admin, delta)
     assert moved.finances is not None and moved.finances.refund_months is not None
     assert int(moved.finances.current_kopecks) == beginning
     affected = {month.month: month for month in moved.finances.refund_months}
@@ -2559,7 +2567,7 @@ def test_refund_bounds_rights_finances_and_sync(
         )
     renamed = api.client.post(f"{purchase_path}/edit", headers=headers(admin), json=purchase_edit)
     assert renamed.status_code == 200, renamed.json()
-    renamed_delta = exchange(admin, moved)
+    renamed_delta = _sync_with_refunds(api, admin, moved)
     assert renamed_delta.finances is not None and renamed_delta.finances.refund_months is not None
     updated = next(
         refund for bucket in renamed_delta.finances.refund_months for refund in bucket.refunds
@@ -2575,12 +2583,12 @@ def test_refund_bounds_rights_finances_and_sync(
         json={"generation": generation, "version": 2, "submission_id": str(api.issue(admin))},
     )
     assert removed.status_code == 200, removed.json()
-    latest = exchange(admin, renamed_delta)
+    latest = _sync_with_refunds(api, admin, renamed_delta)
     assert latest.finances is not None and latest.finances.refund_months is not None
     assert any(bucket.removed_ids == [refund_id] for bucket in latest.finances.refund_months)
     assert int(latest.finances.current_kopecks) == beginning - 40040
     assert api.client.get(purchase_path, headers=headers(admin)).json()["can_delete"] is True
-    steady = exchange(admin, latest)
+    steady = _sync_with_refunds(api, admin, latest)
     assert steady.finances is not None and steady.finances.refund_months is not None
     assert steady.revision == latest.revision
     assert all(
@@ -2681,54 +2689,248 @@ def test_refund_serializes_with_purchase_writes(
                 PurchaseNotFoundError if operation == "delete" else FinanceVersionConflictError
             )
 
-        held, release = Event(), Event()
-
-        async def pause_after_lock(
-            session: AsyncSession,
-            home_id: int,
-            *,
-            write: bool = False,
-        ) -> PurchaseSyncState:
-            state = await lock_purchase_sync_state(session, home_id, write=write)
-            held.set()
-            await wait_for(release.wait(), timeout=5)
-            return state
-
-        async def wait_for_blocked_writer() -> None:
-            async with engine.connect() as observer:
-                while not await observer.scalar(
-                    text(
-                        "SELECT EXISTS (SELECT FROM pg_stat_activity "
-                        "WHERE datname = current_database() "
-                        "AND cardinality(pg_blocking_pids(pid)) > 0)"
-                    )
-                ):
-                    await sleep(0.01)
-
-        async def succeed() -> object:
-            return await first()
-
-        async def reject() -> None:
-            with pytest.raises(expected):
-                await second()
-
-        monkeypatch.setattr(
-            finance_service if refund_first else purchase_service,
-            "lock_purchase_sync_state",
-            pause_after_lock,
-        )
         try:
-            async with TaskGroup() as tasks:
-                winner = tasks.create_task(succeed())
-                await wait_for(held.wait(), timeout=5)
-                loser = tasks.create_task(reject())
-                try:
-                    await wait_for(wait_for_blocked_writer(), timeout=5)
-                finally:
-                    release.set()
-                await wait_for(winner, timeout=5)
-                await wait_for(loser, timeout=5)
+            await _assert_serialized_writes(
+                engine, monkeypatch, refund_first, first, second, expected
+            )
         finally:
             await engine.dispose()
 
     run(race())
+
+
+async def _assert_serialized_writes(
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    finance_first: bool,
+    first: Callable[[], Awaitable[object]],
+    second: Callable[[], Awaitable[object]],
+    expected_error: type[Exception],
+) -> object:
+    held, release = Event(), Event()
+    blocking_pid: int | None = None
+
+    async def pause_after_lock(
+        session: AsyncSession, home_id: int, *, write: bool = False
+    ) -> PurchaseSyncState:
+        nonlocal blocking_pid
+        state = await lock_purchase_sync_state(session, home_id, write=write)
+        if blocking_pid is None:
+            blocking_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+            held.set()
+            await wait_for(release.wait(), timeout=5)
+        return state
+
+    async def wait_for_blocked_writer() -> None:
+        async with engine.connect() as observer:
+            while not await observer.scalar(
+                text(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND :pid = ANY(pg_blocking_pids(pid)))"
+                ),
+                {"pid": blocking_pid},
+            ):
+                await sleep(0.01)
+
+    async def succeed() -> object:
+        return await first()
+
+    async def reject() -> None:
+        with pytest.raises(expected_error):
+            await second()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            finance_service if finance_first else purchase_service,
+            "lock_purchase_sync_state",
+            pause_after_lock,
+        )
+        async with TaskGroup() as tasks:
+            winner = tasks.create_task(succeed())
+            await wait_for(held.wait(), timeout=5)
+            tasks.create_task(reject())
+            try:
+                await wait_for(wait_for_blocked_writer(), timeout=5)
+            finally:
+                release.set()
+            await wait_for(winner, timeout=5)
+        return winner.result()
+
+
+@pytest.mark.parametrize("operation", ["price", "date", "edit", "delete"])
+@pytest.mark.parametrize("refund_first", [True, False])
+def test_existing_refund_serializes_with_incompatible_writes(
+    purchase_api: PurchaseTestApi,
+    database: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    refund_first: bool,
+) -> None:
+    api = purchase_api
+    admin, member = api.login(DEMO_ADMIN), api.login(DEMO_MEMBER)
+    category = api.form(admin).categories[0].id
+    bought_on = date(2026, 10, 30)
+    earlier_refund_date = date(2026, 10, 31)
+    later_purchase_date = date(2026, 11, 1)
+    initial = _sync_with_refunds(api, admin)
+    assert initial.finances is not None
+    generation = initial.generation
+    purchase_price, changed_price = 100000, 50000
+    original_amount, edited_amount, competing_amount = 30000, 80000, 60000
+    purchase = api.save(
+        admin,
+        CreatePurchaseRequest(
+            submission_id=api.issue(admin),
+            name=f"Правка возврата: {operation}, {refund_first}",
+            amount_kopecks=purchase_price,
+            purchased_on=bought_on,
+            category_id=category,
+            recipient_id=None,
+            comment=None,
+        ),
+    )
+    created = api.client.post(
+        f"/finance/purchases/{purchase.id}/refunds",
+        headers=headers(member),
+        json={
+            "submission_id": str(api.issue(member)),
+            "generation": str(generation),
+            "version": 1,
+            "amount_kopecks": original_amount,
+            "received_on": HOME_TODAY.isoformat(),
+        },
+    )
+    assert created.status_code == 201, created.json()
+    refund_id = int(created.json()["id"])
+    before = _sync_with_refunds(api, admin)
+    edit_ticket = FinanceMutation(api.issue(member), generation)
+    competing_ticket = FinanceMutation(api.issue(admin), generation)
+    edit_date = earlier_refund_date if operation in {"date", "delete"} else HOME_TODAY
+    purchase_edit = PurchaseDraft(
+        purchase.name,
+        changed_price if operation == "price" else purchase_price,
+        later_purchase_date if operation == "date" else bought_on,
+        category,
+        None,
+        None,
+    )
+
+    expected_price = purchase_price
+    expected_date = bought_on
+    expected_purchase_version = 2
+    expected_refund: tuple[int, int, date, int] | None
+    if refund_first:
+        expected_refund = (refund_id, edited_amount, edit_date, 2)
+    elif operation == "edit":
+        expected_refund = (refund_id, competing_amount, HOME_TODAY, 2)
+    elif operation == "delete":
+        expected_refund = None
+        expected_purchase_version = 3
+    else:
+        expected_refund = (refund_id, original_amount, HOME_TODAY, 1)
+        expected_price = changed_price if operation == "price" else purchase_price
+        expected_date = later_purchase_date if operation == "date" else bought_on
+        expected_purchase_version = 3
+
+    async def race() -> None:
+        engine = build_engine(database)
+        finances = FinanceService(engine, api.clock)
+        purchases = PurchaseService(engine, api.clock)
+
+        async def edit_refund() -> int:
+            return await finances.save_refund(
+                member,
+                edit_ticket,
+                purchase.id,
+                1,
+                RefundDraft(edited_amount, edit_date),
+                refund_id=refund_id,
+            )
+
+        async def compete() -> object:
+            if operation in {"price", "date"}:
+                return await purchases.edit(
+                    admin,
+                    purchase.id,
+                    competing_ticket.submission_id,
+                    2,
+                    purchase_edit,
+                    expected_generation=generation,
+                )
+            draft = RefundDraft(competing_amount, HOME_TODAY) if operation == "edit" else None
+            return await finances.save_refund(
+                admin, competing_ticket, purchase.id, 1, draft, refund_id=refund_id
+            )
+
+        errors: dict[str, type[Exception]] = {
+            "price": RefundAmountError,
+            "date": DateOutOfRangeError,
+            "edit": FinanceVersionConflictError,
+            "delete": FinanceVersionConflictError if refund_first else PurchaseNotFoundError,
+        }
+        first, second = (edit_refund, compete) if refund_first else (compete, edit_refund)
+        try:
+            winner = await _assert_serialized_writes(
+                engine,
+                monkeypatch,
+                refund_first or operation in {"edit", "delete"},
+                first,
+                second,
+                errors[operation],
+            )
+            assert await first() == winner
+
+            async with engine.connect() as connection:
+                actual_purchase = (
+                    await connection.execute(
+                        select(
+                            Purchase.amount_kopecks, Purchase.purchased_on, Purchase.version
+                        ).where(Purchase.id == purchase.id)
+                    )
+                ).one()
+                actual_refunds = (
+                    await connection.execute(
+                        select(
+                            Refund.id, Refund.amount_kopecks, Refund.received_on, Refund.version
+                        ).where(Refund.purchase_id == purchase.id)
+                    )
+                ).all()
+            assert tuple(actual_purchase) == (
+                expected_price,
+                expected_date,
+                expected_purchase_version,
+            )
+            assert list(map(tuple, actual_refunds)) == (
+                [expected_refund] if expected_refund else []
+            )
+        finally:
+            await engine.dispose()
+
+    run(race())
+
+    delta, full = _sync_with_refunds(api, admin, before), _sync_with_refunds(api, admin)
+    assert delta.revision == full.revision == before.revision + 1
+    assert delta.finances is not None and delta.finances.refund_months is not None
+    assert full.finances is not None and full.finances.refund_months is not None
+    amount = expected_refund[1] if expected_refund else 0
+    assert (
+        int(delta.finances.current_kopecks)
+        == int(initial.finances.current_kopecks) - expected_price + amount
+    )
+    assert delta.finances.current_kopecks == full.finances.current_kopecks
+    full_refunds = [
+        r for period in full.finances.refund_months for r in period.refunds if r.id == refund_id
+    ]
+    assert [r.amount_kopecks for r in full_refunds] == ([amount] if expected_refund else [])
+    delta_refunds = [
+        r for period in delta.finances.refund_months for r in period.refunds if r.id == refund_id
+    ]
+    assert delta_refunds == full_refunds
+    removed_from = [
+        period.month for period in delta.finances.refund_months if refund_id in period.removed_ids
+    ]
+    moved = refund_first and edit_date != HOME_TODAY
+    assert removed_from == (["2026-11"] if moved or expected_refund is None else [])
+    purchases = [p for period in full.months for p in period.purchases if p.id == purchase.id]
+    assert len(purchases) == 1
+    assert purchases[0].refund_id == (refund_id if expected_refund else None)
