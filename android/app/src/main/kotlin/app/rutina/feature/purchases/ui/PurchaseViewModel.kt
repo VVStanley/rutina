@@ -270,13 +270,20 @@ internal class PurchaseViewModel(
         if (generationChanged) blockHome()
         mutableState.update {
             it.withSnapshot(snapshot).copy(
-                page = it.page.afterListRefresh(snapshot.purchases),
+                page = it.page.afterListRefresh(next),
                 refreshing = it.refreshing && !fromNetwork,
                 homeNotConfigured = false,
                 cacheWriteFailed = false,
             )
         }
-        if (previous.homeNotConfigured || generationChanged) resumeAfterHomeRefresh()
+        if (previous.homeNotConfigured || generationChanged) {
+            resumeAfterHomeRefresh()
+        } else if (fromNetwork) {
+            val detail = detail()
+            if (detail?.details?.purchase?.outsideLoadedMonths(next) == true && next.purchases.none { it.id == detail.id }) {
+                loadDetails(keepVisible = true)
+            }
+        }
     }
 
     fun showPlans(show: Boolean) {
@@ -364,25 +371,35 @@ internal class PurchaseViewModel(
 
     fun refreshDetails() = loadDetails()
 
-    private fun loadDetails(afterRefresh: PurchaseMessage? = null) {
+    private fun loadDetails(
+        afterRefresh: PurchaseMessage? = null,
+        keepVisible: Boolean = false,
+    ) {
         if (!hasAccess() || mutableState.value.homeNotConfigured) return
         val detail = detail() ?: return
         if (detail.loading || detail.deletion != null || detail.message == PurchaseMessage.RESULT_UNAVAILABLE) return
-        updateDetail { it.copy(loading = true, details = null, message = null) }
+        updateDetail { it.copy(loading = true, details = it.details.takeIf { keepVisible }, message = null) }
         detailsJob =
             viewModelScope.launch {
                 repository.details(detail.id) { (result, cacheWriteFailed) ->
                     ensureActiveSession()
+                    val current = detail()
+                    if (current?.id != detail.id || !current.loading) return@details
                     recordCacheWriteFailure(cacheWriteFailed)
                     when (result) {
                         is PurchaseResult.Success -> {
                             updateDisplayed(detail.id, result.value.purchase)
-                            updateDetail { it.copy(details = result.value, loading = false, message = afterRefresh) }
+                            val retainedMessage =
+                                detail.message.takeIf {
+                                    keepVisible && detail.details == result.value &&
+                                        it != PurchaseMessage.DETAILS_FAILED
+                                }
+                            updateDetail { it.copy(details = result.value, loading = false, message = afterRefresh ?: retainedMessage) }
                         }
 
                         PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND) -> {
                             updateDisplayed(detail.id, null)
-                            updateDetail { it.copy(loading = false, message = PurchaseMessage.PURCHASE_REMOVED) }
+                            updateDetail { it.copy(details = null, loading = false, message = PurchaseMessage.PURCHASE_REMOVED) }
                         }
 
                         else -> {
@@ -594,7 +611,7 @@ internal class PurchaseViewModel(
         if (!hasAccess()) return
         val latest = form()?.conflict?.latest ?: return
         mutableState.update {
-            it.copy(page = PurchasePage.Detail(latest.purchase.id, details = latest).afterListRefresh(it.purchases))
+            it.copy(page = PurchasePage.Detail(latest.purchase.id, details = latest).afterListRefresh(it))
         }
     }
 
@@ -986,6 +1003,7 @@ internal class PurchaseViewModel(
         val current = mutableState.value.currentMonth
         val needsRefresh = month != null && current != null && month > current
         mutableState.update {
+            val purchase = confirmed.purchase?.takeUnless { purchase -> purchase.outsideLoadedMonths(it) }
             it.copy(
                 page =
                     if (details !=
@@ -997,7 +1015,7 @@ internal class PurchaseViewModel(
                     },
                 showingPlans = confirmed.purchase?.planned ?: it.showingPlans,
                 selectedMonth = if (needsRefresh) null else it.selectedMonth,
-                purchases = it.purchases.withPurchase(confirmed.purchaseId, confirmed.purchase),
+                purchases = it.purchases.withPurchase(confirmed.purchaseId, purchase),
                 notice = notice,
             )
         }
@@ -1017,7 +1035,9 @@ internal class PurchaseViewModel(
         purchaseId: Long,
         purchase: Purchase?,
     ) {
-        mutableState.update { it.copy(purchases = it.purchases.withPurchase(purchaseId, purchase)) }
+        mutableState.update { state ->
+            state.copy(purchases = state.purchases.withPurchase(purchaseId, purchase?.takeUnless { it.outsideLoadedMonths(state) }))
+        }
     }
 
     private fun unknown(pending: PendingPurchase) {
@@ -1111,12 +1131,18 @@ private fun PurchasePage.Detail.withoutHomeData(): PurchasePage.Detail {
     return PurchasePage.Detail(id, message = PurchaseMessage.RESULT_UNAVAILABLE.takeIf { uncertain })
 }
 
-private fun PurchasePage.afterListRefresh(purchases: List<Purchase>): PurchasePage {
+private fun Purchase.outsideLoadedMonths(state: PurchaseState): Boolean {
+    val month = purchasedOn?.let(YearMonth::from) ?: return false
+    val currentMonth = state.currentMonth ?: return false
+    return month <= currentMonth && month !in state.periodStamps
+}
+
+private fun PurchasePage.afterListRefresh(state: PurchaseState): PurchasePage {
     if (this !is PurchasePage.Detail || details == null || deletion is Deletion.Submitting || deletion is Deletion.Unknown) {
         return this
     }
-    val current = purchases.find { it.id == id }
-    if (current == details.purchase) return this
+    val current = state.purchases.find { it.id == id }
+    if (current == details.purchase || (current == null && details.purchase.outsideLoadedMonths(state))) return this
     return copy(
         details = null,
         deletion = null,

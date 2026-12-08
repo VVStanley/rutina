@@ -8,6 +8,7 @@ import app.rutina.feature.auth.data.SessionAccess
 import app.rutina.feature.purchases.data.CategoryCatalog
 import app.rutina.feature.purchases.data.CategoryCursor
 import app.rutina.feature.purchases.data.CategoryEntry
+import app.rutina.feature.purchases.data.ConfirmPurchase
 import app.rutina.feature.purchases.data.EditedPurchase
 import app.rutina.feature.purchases.data.NewPurchase
 import app.rutina.feature.purchases.data.Purchase
@@ -89,6 +90,58 @@ class PurchaseViewModelTest {
             assertNull(submitted.purchasedOn)
             assertTrue(viewModel.state.value.showingPlans)
             assertEquals(listOf(plan), viewModel.state.value.displayedPurchases)
+        }
+
+    @Test
+    fun archivedConfirmationKeepsOpenDetailUntilServerReportsDeletion() =
+        runTest(dispatcher) {
+            val archiveDate = TODAY.minusMonths(5)
+            val plan = ITEM.copy(purchasedOn = null)
+            val bought = PurchaseDetails(ITEM.copy(purchasedOn = archiveDate), 2, true, remote.generation)
+            remote.options = OPTIONS.copy(accountingStartsOn = archiveDate)
+            cache.emulatePositions = true
+            viewModel.openList()
+            runCurrent()
+
+            remote.detailResult = PurchaseResult.Success(PurchaseDetails(plan, 1, true, remote.generation))
+            viewModel.openDetail(plan.id)
+            runCurrent()
+            viewModel.openTransition()
+            runCurrent()
+            viewModel.edit { it.copy(date = archiveDate) }
+            remote.transitionResult = PurchaseResult.Success(EditedPurchase(bought))
+            viewModel.save()
+            runCurrent()
+
+            assertEquals(bought, currentDetail().details)
+            assertTrue(cache.snapshot.purchases.isEmpty())
+            assertEquals(emptyList<Purchase>(), viewModel.state.value.purchases)
+
+            remote.listResult = { PurchaseResult.Unavailable }
+            viewModel.refresh()
+            runCurrent()
+            assertEquals(bought, currentDetail().details)
+
+            remote.listResult = { PurchaseResult.Success(emptyList()) }
+            remote.detailResult = PurchaseResult.Unavailable
+            viewModel.refresh()
+            runCurrent()
+            assertEquals(bought, currentDetail().details)
+            assertEquals(PurchaseMessage.DETAILS_FAILED, currentDetail().message)
+
+            val updated = bought.copy(purchase = bought.purchase.copy(amountKopecks = 5000), version = 3)
+            remote.detailResult = PurchaseResult.Success(updated)
+            viewModel.refresh()
+            runCurrent()
+            assertEquals(updated, currentDetail().details)
+            assertNull(currentDetail().message)
+            assertEquals(emptyList<Purchase>(), viewModel.state.value.purchases)
+
+            remote.detailResult = PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND)
+            viewModel.refresh()
+            runCurrent()
+            assertNull(currentDetail().details)
+            assertEquals(PurchaseMessage.PURCHASE_REMOVED, currentDetail().message)
         }
 
     @Test
@@ -1339,6 +1392,7 @@ class PurchaseViewModelTest {
         var editReply: suspend () -> PurchaseResult<EditedPurchase> = { editResult }
         var detailResult: PurchaseResult<PurchaseDetails> = PurchaseResult.Unavailable
         var detailsResult: suspend () -> PurchaseResult<PurchaseDetails> = { detailResult }
+        var transitionResult: PurchaseResult<EditedPurchase> = PurchaseResult.Unavailable
         var deleteResult: PurchaseResult<Unit> = PurchaseResult.Unavailable
         var deleteReply: suspend () -> PurchaseResult<Unit> = { deleteResult }
         val edits = mutableListOf<Pair<Long, NewPurchase>>()
@@ -1419,6 +1473,14 @@ class PurchaseViewModelTest {
             return editReply()
         }
 
+        override suspend fun transition(
+            purchaseId: Long,
+            expectedVersion: Long,
+            id: UUID,
+            generation: UUID,
+            confirmation: ConfirmPurchase?,
+        ): PurchaseResult<EditedPurchase> = transitionResult
+
         override suspend fun delete(
             purchaseId: Long,
             expectedVersion: Long,
@@ -1480,6 +1542,12 @@ class PurchaseViewModelTest {
         ) {
             beforeSave()
             if (failSave) throw PurchaseCacheException(IllegalStateException("Test cache save failed"))
+            val month = purchase.purchasedOn?.let(YearMonth::from)
+            val currentMonth = snapshot.position.currentMonth
+            if (month != null && currentMonth != null && month <= currentMonth && snapshot.position.periods.none { it.month == month }) {
+                remove(owner, purchase.id)
+                return
+            }
             snapshot = snapshot.copy(purchases = listOf(purchase) + snapshot.purchases.filterNot { it.id == purchase.id })
         }
 

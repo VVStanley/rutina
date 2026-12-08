@@ -150,7 +150,7 @@ internal fun PurchaseScreen(
             }
 
             is PurchasePage.Detail -> {
-                val purchase = state.purchases.find { it.id == page.id }
+                val purchase = page.details?.purchase ?: state.purchases.find { it.id == page.id }
                 PurchaseDetail(page, purchase, state.suspendedForm == null, viewModel, catalog)
             }
         }
@@ -705,6 +705,10 @@ private fun PurchaseDetailActions(
 ) {
     val details = page.details
     when {
+        page.loading -> {
+            Unit
+        }
+
         details != null -> {
             if (canEdit) {
                 if (details.generation != null) {
@@ -729,13 +733,11 @@ private fun PurchaseDetailActions(
             }
         }
 
-        !page.loading && (
-            hasPurchase || page.message in
-                setOf(
-                    PurchaseMessage.DETAILS_FAILED,
-                    PurchaseMessage.DETAILS_REFRESH_REQUIRED,
-                )
-        ) -> {
+        hasPurchase || page.message in
+            setOf(
+                PurchaseMessage.DETAILS_FAILED,
+                PurchaseMessage.DETAILS_REFRESH_REQUIRED,
+            ) -> {
             OutlinedButton(onClick = viewModel::refreshDetails, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.purchase_refresh))
             }

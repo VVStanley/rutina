@@ -1,4 +1,4 @@
-from asyncio import Event, create_task, gather, run, wait_for
+from asyncio import Event, TaskGroup, create_task, gather, run, wait_for
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -736,6 +736,110 @@ def test_parallel_edit_and_delete_respect_the_first_accepted_version(
                 task.cancel()
             await gather(*tasks, return_exceptions=True)
             await engine.dispose()
+
+    run(compete())
+
+
+@pytest.mark.parametrize("operation", ["confirm", "edit"])
+def test_purchase_replay_reads_after_concurrent_unconfirm(
+    purchase_api: PurchaseTestApi,
+    database: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    api = purchase_api
+    admin, item, request = saved_purchase_for_mutation(api)
+    member = api.login(DEMO_MEMBER)
+    generation = api.sync(admin).generation
+    unconfirm_id, mutation_id, concurrent_id = api.issue(admin), api.issue(admin), api.issue(member)
+    cleanup_id = api.issue(admin)
+
+    async def compete() -> None:
+        engine = build_engine(database)
+        service = PurchaseService(engine, api.clock)
+
+        async def mutate() -> PurchaseDetails | None:
+            if operation == "edit":
+                return await service.edit(
+                    admin,
+                    item.id,
+                    mutation_id,
+                    1,
+                    request.draft(),
+                    expected_generation=generation,
+                    include_plans=True,
+                )
+            return (
+                await service.transition(
+                    admin,
+                    item.id,
+                    mutation_id,
+                    2,
+                    generation,
+                    confirmation=(125, HOME_TODAY),
+                )
+            ).details
+
+        unconfirm_locked, replay_ready = Event(), Event()
+        backends: list[int] = []
+
+        async def coordinate_state(
+            session: AsyncSession, home_id: int, *, write: bool = False
+        ) -> PurchaseSyncState:
+            backend = await session.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(backend, int)
+            backends.append(backend)
+            if unconfirm_locked.is_set():
+                replay_ready.set()
+                return await lock_purchase_sync_state(session, home_id, write=write)
+            state = await lock_purchase_sync_state(session, home_id, write=write)
+            unconfirm_locked.set()
+            await wait_for(replay_ready.wait(), 5)
+            return state
+
+        try:
+            if operation == "confirm":
+                await service.transition(
+                    admin, item.id, unconfirm_id, 1, generation, confirmation=None
+                )
+            original = await mutate()
+            assert original is not None
+            with monkeypatch.context() as patch:
+                patch.setattr(purchase_service, "lock_purchase_sync_state", coordinate_state)
+                async with TaskGroup() as tasks:
+                    unconfirm = tasks.create_task(
+                        service.transition(
+                            member,
+                            item.id,
+                            concurrent_id,
+                            original.version,
+                            generation,
+                            confirmation=None,
+                        )
+                    )
+                    await wait_for(unconfirm_locked.wait(), 5)
+                    replay = tasks.create_task(mutate())
+            assert len(set(backends)) == 2
+            current = unconfirm.result().details
+            assert current is not None and current.purchase.status == PurchaseStatus.PLANNED
+            assert current.version == original.version + 1
+            replayed = replay.result()
+            assert replayed is not None and replayed.purchase == current.purchase
+            assert (replayed.version, replayed.generation) == (current.version, current.generation)
+            assert replayed.can_delete and not current.can_delete
+        finally:
+            try:
+                details = await service.details(admin, item.id, include_plans=True)
+                await service.delete(
+                    admin,
+                    item.id,
+                    cleanup_id,
+                    details.version,
+                    expected_generation=generation,
+                    include_plans=True,
+                )
+            finally:
+                await engine.dispose()
 
     run(compete())
 
@@ -1677,3 +1781,24 @@ def test_planned_purchase_transitions_keep_identity_and_sync_both_sets(
     assert synced_month(delta, "2026-11").removed_ids == [plan.id]
     assert synced_month(api.sync(member, moved), "2026-11").removed_ids == [plan.id]
     assert all(item.id != plan.id for item in api.items(member))
+
+    assert bought.version == edited.version + 1
+    assert restored.version == bought.version + 1
+    reconfirm = command | {
+        "expected_version": restored.version,
+        "submission_id": str(api.issue(member)),
+        "amount_kopecks": 5000,
+        "purchased_on": "2026-10-31",
+    }
+    for _ in range(2):
+        response = api.client.post(f"{endpoint}/confirm", headers=headers(member), json=reconfirm)
+        assert response.status_code == 200, response.json()
+        confirmed_again = PurchaseDetailsResponse.model_validate(response.json()["details"])
+        assert confirmed_again.version == restored.version + 1
+        assert confirmed_again.purchase.id == plan.id
+    final = sync(delta)
+    assert final.revision == delta.revision + 1
+    assert final.plans is not None and final.plans.removed_ids == [plan.id]
+    assert synced_month(final, "2026-10").purchases == [confirmed_again.purchase]
+    assert [item for item in api.items(member) if item.id == plan.id] == [confirmed_again.purchase]
+    assert confirmed_again.purchase.amount_kopecks == 5000

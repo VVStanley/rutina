@@ -343,11 +343,16 @@ class PurchaseService:
             account, starts_on, time_zone = await self._access(session, token, lock_home=True)
             submission = await self._submission(session, account, submission_id)
             applied = self._was_applied(submission, purchase_id, fingerprint)
-            row = await get_purchase(session, account.home_id, purchase_id, lock=not applied)
+            row = (
+                None
+                if applied
+                else await get_purchase(session, account.home_id, purchase_id, lock=True)
+            )
             state = await lock_purchase_sync_state(session, account.home_id, write=True)
             if expected_generation is not None and expected_generation != state.generation:
                 raise PurchaseVersionConflictError
             if applied:
+                row = await get_purchase(session, account.home_id, purchase_id)
                 return (
                     self._details(account, purchase_item(*row), row[0].version, state.generation)
                     if row
@@ -459,10 +464,16 @@ class PurchaseService:
             account, starts_on, time_zone = await self._access(session, token, lock_home=True)
             submission = await self._submission(session, account, submission_id)
             applied = self._was_applied(submission, purchase_id, fingerprint)
-            row = await get_purchase(session, account.home_id, purchase_id, lock=not applied)
+            row = (
+                None
+                if applied
+                else await get_purchase(session, account.home_id, purchase_id, lock=True)
+            )
             state = await lock_purchase_sync_state(session, account.home_id, write=True)
             if expected_generation != state.generation:
                 raise PurchaseVersionConflictError
+            if applied:
+                row = await get_purchase(session, account.home_id, purchase_id)
             if row is None:
                 if applied:
                     return PurchaseTransition(None)
