@@ -1410,6 +1410,80 @@ class PurchaseViewModelTest {
         }
 
     @Test
+    fun selectedIncomeFollowsExchangeAfterDeleteConflict() =
+        runTest(dispatcher) {
+            val finance = FinanceViewModel(newRepository())
+            val original = Income(1, 10000, TODAY, 3, null, 1)
+            val moved = original.copy(amount = 20000, date = TODAY.minusMonths(4), version = 2)
+            remote.incomes = listOf(original)
+            finance.refresh()
+            runCurrent()
+            finance.showIncome(original.id)
+            remote.incomes = listOf(moved)
+            remote.incomeDetails = PurchaseResult.Success(moved)
+
+            finance.deleteIncome(FinanceChange.Delete(remote.generation, original))
+            runCurrent()
+            finance.useLatest()
+            assertEquals(moved, finance.state.value.income)
+
+            val updatedOutsideWindow = moved.copy(amount = 25000, version = 3)
+            remote.incomes = listOf(updatedOutsideWindow)
+            remote.incomeDetails = PurchaseResult.Success(updatedOutsideWindow)
+            finance.refreshVisible()
+            runCurrent()
+            assertEquals(updatedOutsideWindow, finance.state.value.income)
+            assertEquals(2, remote.incomeLookupCalls)
+
+            val inWindow = updatedOutsideWindow.copy(amount = 30000, date = TODAY, version = 4)
+            remote.incomes = listOf(inWindow)
+            finance.refreshVisible()
+            runCurrent()
+            assertEquals(inWindow, finance.state.value.income)
+            assertEquals(2, remote.incomeLookupCalls)
+
+            remote.incomes = emptyList()
+            remote.incomeDetails = PurchaseResult.Rejected(ErrorCode.INCOME_NOT_FOUND)
+            finance.refreshVisible()
+            runCurrent()
+            assertNull(finance.state.value.income)
+            assertNull(finance.state.value.selectedIncome)
+            assertEquals(R.string.finance_missing, finance.state.value.message)
+
+            remote.incomes = listOf(inWindow)
+            finance.refreshVisible()
+            runCurrent()
+            finance.showIncome(inWindow.id)
+            remote.generation = UUID(0, 2)
+            finance.refreshVisible()
+            runCurrent()
+            assertNull(finance.state.value.income)
+            assertNull(finance.state.value.selectedIncome)
+            assertEquals(3, remote.incomeLookupCalls)
+        }
+
+    @Test
+    fun financeExchangeRequestsCatalogRefreshAndKeepsTheOpenDraft() =
+        runTest(dispatcher) {
+            cache.emulatePositions = true
+            val positions = mutableListOf<PurchaseCachePosition>()
+            val finance = FinanceViewModel(newRepository(), positions::add)
+            remote.incomes = emptyList()
+            finance.refresh()
+            runCurrent()
+            assertEquals(listOf(remote.generation), positions.map { it.generation })
+            finance.editIncome(null)
+            val draft = checkNotNull(finance.state.value.editor).copy(amount = "330", categoryId = 3, comment = "Draft")
+            finance.updateEditor(draft)
+
+            finance.refreshVisible()
+            runCurrent()
+
+            assertEquals(listOf(remote.generation, remote.generation), positions.map { it.generation })
+            assertEquals(draft, finance.state.value.editor)
+        }
+
+    @Test
     fun financeRefreshClearsNetworkErrorWithoutRevisitingPreviouslySelectedArchive() =
         runTest(dispatcher) {
             val finance = FinanceViewModel(newRepository())

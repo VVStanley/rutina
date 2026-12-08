@@ -1,5 +1,6 @@
 package app.rutina.feature.finance.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Entity
 import androidx.room.Query
@@ -10,56 +11,56 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.util.UUID
 
-@Entity(tableName = "finance_balance", primaryKeys = ["accountId", "homeId"])
+@Entity(tableName = "finance_balance", primaryKeys = ["account_id", "home_id"])
 internal data class FinanceBalanceRow(
-    val accountId: Long,
-    val homeId: Long,
+    @ColumnInfo(name = "account_id") val accountId: Long,
+    @ColumnInfo(name = "home_id") val homeId: Long,
     val generation: String,
-    val opening: Long,
-    val openingVersion: Long,
-    val current: String,
-    val startsOn: Long,
-    val today: Long,
-    val canManage: Boolean,
+    @ColumnInfo(name = "opening_balance_kopecks") val opening: Long,
+    @ColumnInfo(name = "opening_balance_version") val openingVersion: Long,
+    @ColumnInfo(name = "current_balance_kopecks") val current: String,
+    @ColumnInfo(name = "accounting_starts_on_epoch_day") val startsOn: Long,
+    @ColumnInfo(name = "today_epoch_day") val today: Long,
+    @ColumnInfo(name = "can_manage") val canManage: Boolean,
 )
 
-@Entity(tableName = "finance_operations", primaryKeys = ["accountId", "homeId", "income", "id"])
+@Entity(tableName = "finance_operations", primaryKeys = ["account_id", "home_id", "is_income", "id"])
 internal data class FinanceOperationRow(
-    val accountId: Long,
-    val homeId: Long,
-    val income: Boolean,
+    @ColumnInfo(name = "account_id") val accountId: Long,
+    @ColumnInfo(name = "home_id") val homeId: Long,
+    @ColumnInfo(name = "is_income") val income: Boolean,
     val id: Long,
     val month: String,
-    val epochDay: Long,
-    val amount: Long,
+    @ColumnInfo(name = "operation_epoch_day") val epochDay: Long,
+    @ColumnInfo(name = "amount_kopecks") val amount: Long,
     val title: String?,
-    val categoryId: Long?,
+    @ColumnInfo(name = "category_id") val categoryId: Long?,
     val version: Long?,
     val comment: String?,
 )
 
 @Dao
 internal interface FinanceCache {
-    @Query("SELECT * FROM finance_balance WHERE accountId = :account AND homeId = :home")
+    @Query("SELECT * FROM finance_balance WHERE account_id = :account AND home_id = :home")
     suspend fun balance(
         account: Long,
         home: Long,
     ): FinanceBalanceRow?
 
-    @Query("SELECT * FROM finance_operations WHERE accountId = :account AND homeId = :home ORDER BY epochDay DESC, id DESC")
+    @Query("SELECT * FROM finance_operations WHERE account_id = :account AND home_id = :home ORDER BY operation_epoch_day DESC, id DESC")
     suspend fun operations(
         account: Long,
         home: Long,
     ): List<FinanceOperationRow>
 
-    @Query("DELETE FROM finance_operations WHERE accountId = :account AND homeId = :home AND month = :month")
+    @Query("DELETE FROM finance_operations WHERE account_id = :account AND home_id = :home AND month = :month")
     suspend fun clearMonth(
         account: Long,
         home: Long,
         month: String,
     )
 
-    @Query("DELETE FROM finance_operations WHERE accountId = :account AND homeId = :home AND month = :month AND income = :income")
+    @Query("DELETE FROM finance_operations WHERE account_id = :account AND home_id = :home AND month = :month AND is_income = :income")
     suspend fun clearKind(
         account: Long,
         home: Long,
@@ -68,7 +69,7 @@ internal interface FinanceCache {
     )
 
     @Query(
-        "DELETE FROM finance_operations WHERE accountId = :account AND homeId = :home AND month = :month AND income = :income AND id IN (:ids)",
+        "DELETE FROM finance_operations WHERE account_id = :account AND home_id = :home AND month = :month AND is_income = :income AND id IN (:ids)",
     )
     suspend fun remove(
         account: Long,

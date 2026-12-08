@@ -9,6 +9,8 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import app.rutina.core.network.ErrorCode
+import app.rutina.feature.purchases.data.PurchaseResult
 import java.util.concurrent.TimeUnit
 
 private const val PURCHASE_SYNC_WORK = "purchase-sync"
@@ -22,7 +24,24 @@ internal class PurchaseSyncWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as RutinaApplication
         if (app.purchaseScreenVisible) return Result.success()
-        return if (app.purchases.retryBackgroundRefresh()) Result.retry() else Result.success()
+        val retry =
+            app.purchases.retryBackgroundRefresh { snapshot ->
+                if (snapshot.finances == null) return@retryBackgroundRefresh false
+                when (val categories = app.categories.refresh(snapshot.position)) {
+                    is PurchaseResult.Success -> {
+                        false
+                    }
+
+                    is PurchaseResult.Rejected -> {
+                        categories.code == ErrorCode.DATABASE_UNAVAILABLE || categories.code == ErrorCode.INTERNAL_ERROR
+                    }
+
+                    PurchaseResult.Unavailable, PurchaseResult.Unknown -> {
+                        app.auth.purchaseSession() != null && !app.auth.purchaseHomeAccess.value.blocked
+                    }
+                }
+            }
+        return if (retry) Result.retry() else Result.success()
     }
 }
 

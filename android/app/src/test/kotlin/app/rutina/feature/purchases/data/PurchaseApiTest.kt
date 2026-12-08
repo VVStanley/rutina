@@ -7,6 +7,7 @@ import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.DataInputStream
 import java.io.InputStream
@@ -21,6 +22,37 @@ import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 
 class PurchaseApiTest {
+    @Test
+    fun readsFinanceBalanceAboveLongRange() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val month = YearMonth.from(DATE)
+                val amount = "18446744073709551615"
+                val purchases =
+                    recentPurchaseMonths(month).joinToString {
+                        """{"month":"$it","full":true,"purchases":[],"removed_ids":[]}"""
+                    }
+                val incomes =
+                    recentPurchaseMonths(month).joinToString {
+                        """{"month":"$it","full":true,"incomes":[],"removed_ids":[]}"""
+                    }
+                server.reply(
+                    200,
+                    """{"home_id":5,"generation":"${UUID(0, 1)}","revision":9,"refreshed_at":"2026-11-30T00:00:00Z",
+                    "current_month":"$month","months":[$purchases],"plans":{"full":true,"purchases":[],"removed_ids":[]},
+                    "finances":{"opening_kopecks":0,
+                    "opening_version":1,"current_kopecks":"$amount","accounting_starts_on":"${month.atDay(1)}",
+                    "today":"$DATE","can_manage":true,"months":[$incomes]}}""",
+                )
+
+                val exchange = PurchaseSyncRequest(emptyList(), emptyList(), null, incomeCursors = emptyList())
+                val response = (server.client().sync(exchange) as PurchaseResult.Success).value
+                assertTrue(exchange.accepts(response, 5))
+                assertEquals(amount.toBigInteger(), response.finances?.balance?.current)
+                assertEquals(0, JSONObject(server.request().body).getJSONArray("income_cursors").length())
+            }
+        }
+
     @Test
     fun readsPurchaseExchangeFormAndServerSubmissionId() =
         runBlocking {

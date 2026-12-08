@@ -9,6 +9,7 @@ import app.rutina.feature.purchases.data.CategoryCommand
 import app.rutina.feature.purchases.data.CategoryCursor
 import app.rutina.feature.purchases.data.CategoryData
 import app.rutina.feature.purchases.data.CategoryEntry
+import app.rutina.feature.purchases.data.PurchaseCachePosition
 import app.rutina.feature.purchases.data.PurchaseResult
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +47,34 @@ class CategoryViewModelTest {
 
     @After
     fun tearDown() = Dispatchers.resetMain()
+
+    @Test
+    fun financialRefreshUpdatesCatalogAfterAnInFlightCategoryRequest() =
+        runTest(dispatcher) {
+            val releaseInitial = CompletableDeferred<Unit>()
+            repository.refreshes.add {
+                releaseInitial.await()
+                PurchaseResult.Success(CATALOG)
+            }
+            val renamed =
+                CATALOG.copy(
+                    cursor = CATALOG.cursor.copy(revision = 2),
+                    entries = listOf(ROOT.copy(name = "Current name", version = 2)),
+                )
+            repository.refreshes.add { PurchaseResult.Success(renamed) }
+            model.refresh()
+            runCurrent()
+            val position = PurchaseCachePosition(generation = renamed.cursor.generation, revision = 2)
+            model.refreshAfterExchange(position)
+            runCurrent()
+            assertEquals(listOf<PurchaseCachePosition?>(null), repository.requestedPositions)
+
+            releaseInitial.complete(Unit)
+            runCurrent()
+
+            assertEquals(listOf(null, position), repository.requestedPositions)
+            assertEquals(renamed, model.state.value.catalog)
+        }
 
     @Test
     fun opensCreationFromPurchaseWithExistingCategoriesAndReturnsAfterRefresh() =
@@ -176,11 +205,14 @@ class CategoryViewModelTest {
         val refreshes = ArrayDeque<suspend () -> PurchaseResult<CategoryCatalog>>()
         val mutations = ArrayDeque<PurchaseResult<Long>>()
         val sent = mutableListOf<Pair<UUID, CategoryCommand>>()
+        val requestedPositions = mutableListOf<PurchaseCachePosition?>()
 
         override suspend fun cached(): CategoryCatalog? = null
 
-        override suspend fun refresh(): PurchaseResult<CategoryCatalog> =
-            refreshes.removeFirstOrNull()?.invoke() ?: PurchaseResult.Success(catalog)
+        override suspend fun refresh(through: PurchaseCachePosition?): PurchaseResult<CategoryCatalog> {
+            requestedPositions += through
+            return refreshes.removeFirstOrNull()?.invoke() ?: PurchaseResult.Success(catalog)
+        }
 
         override suspend fun issue(epoch: PurchaseAccessEpoch): PurchaseResult<UUID> = PurchaseResult.Success(UUID(1, (++issues).toLong()))
 

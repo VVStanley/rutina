@@ -11,6 +11,7 @@ import app.rutina.feature.finance.data.Income
 import app.rutina.feature.finance.data.IncomeMonth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -246,6 +247,63 @@ class RoomPurchaseCacheTest {
             val reopened = RoomPurchaseCache(database, database.purchases(), database.finances()).read(OWNER)
             assertEquals(confirmed.copy(incomes = emptyList()), reopened.finances)
             assertTrue(reopened.position.periods.none { it.month == archive })
+        }
+
+    @Test
+    fun migrationFromSixKeepsFinancialRowsAndTheExchangePosition() =
+        runBlocking(Dispatchers.IO) {
+            val exchange = snapshot(listOf(ITEM))
+            cache.apply(OWNER, exchange, null, STAMP)
+            val previous = cache.read(OWNER)
+            database.close()
+            val largeBalance = "18446744073709551615"
+            val date = CURRENT.atDay(1)
+            val schema =
+                InstrumentationRegistry
+                    .getInstrumentation()
+                    .context.assets
+                    .open("app.rutina.app.RutinaDatabase/6.json")
+                    .bufferedReader()
+                    .use { JSONObject(it.readText()).getJSONObject("database") }
+            context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                legacy.execSQL("DROP TABLE finance_balance")
+                legacy.execSQL("DROP TABLE finance_operations")
+                val tables = schema.getJSONArray("entities")
+                for (index in 0 until tables.length()) {
+                    val entity = tables.getJSONObject(index)
+                    val name = entity.getString("tableName")
+                    if (name == "finance_balance" || name == "finance_operations") {
+                        legacy.execSQL(entity.getString("createSql").replace("\${TABLE_NAME}", name))
+                    }
+                }
+                val setup = schema.getJSONArray("setupQueries")
+                for (index in 0 until setup.length()) legacy.execSQL(setup.getString(index))
+                legacy.execSQL(
+                    "INSERT INTO finance_balance VALUES (?, ?, ?, -100, 2, ?, ?, ?, 1)",
+                    arrayOf<Any>(
+                        OWNER.accountId,
+                        OWNER.homeId,
+                        exchange.generation.toString(),
+                        largeBalance,
+                        date.toEpochDay(),
+                        date.toEpochDay(),
+                    ),
+                )
+                legacy.execSQL(
+                    "INSERT INTO finance_operations VALUES (?, ?, 1, 9, ?, ?, 300, NULL, 3, 2, 'note')",
+                    arrayOf<Any>(OWNER.accountId, OWNER.homeId, CURRENT.toString(), date.toEpochDay()),
+                )
+                legacy.version = 6
+            }
+            openDatabase()
+            val migrated = RoomPurchaseCache(database, database.purchases(), database.finances()).read(OWNER)
+            val finances = checkNotNull(migrated.finances)
+            assertEquals(
+                previous.copy(position = previous.position.copy(financeEnabled = true, financeCovered = true)),
+                migrated.copy(finances = null),
+            )
+            assertEquals(FinanceBalance(-100, 2, largeBalance.toBigInteger(), date, date, true), finances.balance)
+            assertEquals(listOf(Income(9, 300, date, 3, "note", 2)), finances.incomes)
         }
 
     @Test

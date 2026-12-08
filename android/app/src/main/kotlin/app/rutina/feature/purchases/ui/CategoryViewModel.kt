@@ -13,6 +13,7 @@ import app.rutina.feature.purchases.data.CategoryCatalog
 import app.rutina.feature.purchases.data.CategoryCommand
 import app.rutina.feature.purchases.data.CategoryData
 import app.rutina.feature.purchases.data.CategoryEntry
+import app.rutina.feature.purchases.data.PurchaseCachePosition
 import app.rutina.feature.purchases.data.PurchaseResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -131,6 +132,21 @@ internal class CategoryViewModel(
             }
             load()
         }
+
+    fun refreshAfterExchange(position: PurchaseCachePosition) {
+        val startedHome = homeAccess.value.epoch
+        val startedSession = sessionAccess.value
+        viewModelScope.launch {
+            while (homeAccess.value.epoch === startedHome && sessionAccess.value === startedSession) {
+                val inFlight = work?.takeUnless { it.isCompleted }
+                if (inFlight == null) {
+                    runBusy { load(position) }
+                    return@launch
+                }
+                inFlight.join()
+            }
+        }
+    }
 
     fun back() {
         val current = state.value
@@ -370,8 +386,8 @@ internal class CategoryViewModel(
         }
     }
 
-    private suspend fun load() {
-        val result = repository.refresh()
+    private suspend fun load(through: PurchaseCachePosition? = null) {
+        val result = repository.refresh(through)
         ensureAccess()
         mutableState.value =
             when (result) {

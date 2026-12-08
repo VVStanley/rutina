@@ -26,7 +26,7 @@ import app.rutina.feature.purchases.data.PurchaseSyncPositionRow
         CachedFamilyCard::class, CachedCategory::class, CategorySyncPosition::class,
         FinanceBalanceRow::class, FinanceOperationRow::class,
     ],
-    version = 6,
+    version = 7,
     exportSchema = true,
 )
 internal abstract class RutinaDatabase : RoomDatabase() {
@@ -51,9 +51,30 @@ internal abstract class RutinaDatabase : RoomDatabase() {
                     CATEGORY_CACHE_MIGRATION,
                     PLANNED_PURCHASE_CACHE_MIGRATION,
                     FINANCE_CACHE_MIGRATION,
+                    FINANCE_COLUMN_NAMES_MIGRATION,
                 ).build()
     }
 }
+
+private val FINANCE_COLUMN_NAMES_MIGRATION =
+    object : Migration(6, 7) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE finance_balance RENAME COLUMN accountId TO account_id")
+            db.execSQL("ALTER TABLE finance_balance RENAME COLUMN homeId TO home_id")
+            db.execSQL("ALTER TABLE finance_balance RENAME COLUMN opening TO opening_balance_kopecks")
+            db.execSQL("ALTER TABLE finance_balance RENAME COLUMN openingVersion TO opening_balance_version")
+            db.execSQL("ALTER TABLE finance_balance RENAME COLUMN current TO current_balance_kopecks")
+            db.execSQL("ALTER TABLE finance_balance RENAME COLUMN startsOn TO accounting_starts_on_epoch_day")
+            db.execSQL("ALTER TABLE finance_balance RENAME COLUMN today TO today_epoch_day")
+            db.execSQL("ALTER TABLE finance_balance RENAME COLUMN canManage TO can_manage")
+            db.execSQL("ALTER TABLE finance_operations RENAME COLUMN accountId TO account_id")
+            db.execSQL("ALTER TABLE finance_operations RENAME COLUMN homeId TO home_id")
+            db.execSQL("ALTER TABLE finance_operations RENAME COLUMN income TO is_income")
+            db.execSQL("ALTER TABLE finance_operations RENAME COLUMN epochDay TO operation_epoch_day")
+            db.execSQL("ALTER TABLE finance_operations RENAME COLUMN amount TO amount_kopecks")
+            db.execSQL("ALTER TABLE finance_operations RENAME COLUMN categoryId TO category_id")
+        }
+    }
 
 private val FINANCE_CACHE_MIGRATION =
     object : Migration(5, 6) {

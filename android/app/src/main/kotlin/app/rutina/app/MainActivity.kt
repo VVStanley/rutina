@@ -50,7 +50,9 @@ class MainActivity : ComponentActivity() {
     private val categoryViewModel: CategoryViewModel by viewModels {
         CategoryViewModel.factory(rutina.categories, rutina.auth.purchaseHomeAccess, rutina.auth.sessionAccess)
     }
-    private val financeViewModel: FinanceViewModel by viewModels { FinanceViewModel.factory(rutina.purchases) }
+    private val financeViewModel: FinanceViewModel by viewModels {
+        FinanceViewModel.factory(rutina.purchases, categoryViewModel::refreshAfterExchange)
+    }
     private val purchaseViewModel: PurchaseViewModel by viewModels {
         PurchaseViewModel.factory(rutina.purchases, rutina.auth.sessionAccess, categoryViewModel::refresh)
     }
@@ -100,10 +102,7 @@ class MainActivity : ComponentActivity() {
                     LaunchedEffect(Unit) { financeViewModel.refreshBalance() }
                 } else if (section == Section.FINANCES && !categories.open) {
                     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { financeViewModel.refreshVisible() }
-                    LaunchedEffect(Unit) {
-                        financeViewModel.refreshVisible()
-                        categoryViewModel.refresh()
-                    }
+                    LaunchedEffect(Unit) { financeViewModel.refreshVisible() }
                 }
             }
             LaunchedEffect(finance.message) {

@@ -1,7 +1,8 @@
-from asyncio import Event, TaskGroup, create_task, gather, run, wait_for
-from collections.abc import Iterator, Sequence
+from asyncio import Event, TaskGroup, create_task, gather, run, sleep, wait_for
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from uuid import UUID, uuid4
 
 import pytest
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 from httpx2 import Response
 from sqlalchemy import delete, func, insert, select, text, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
 
 from rutina.config import Settings
@@ -33,7 +34,10 @@ from rutina.features.auth.demo_data import (
 )
 from rutina.features.auth.models import Account, AuthSession, Home, LoginAttemptCounter
 from rutina.features.auth.service import digest_token
+from rutina.features.finance import service as finance_service
 from rutina.features.finance.models import Income
+from rutina.features.finance.service import FinanceService, FinanceVersionConflictError
+from rutina.features.finance.types import FinanceMutation, IncomeDraft
 from rutina.features.homes.models import FamilyCard
 from rutina.features.purchases import categories as category_service
 from rutina.features.purchases import service as purchase_service
@@ -1675,21 +1679,30 @@ def test_planned_purchase_transitions_keep_identity_and_sync_both_sets(
             if previous is not None
             else None
         )
+        cursors = (
+            [cursor | {"month": row.month} for row in previous.months]
+            if previous is not None and cursor is not None
+            else []
+        )
         response = api.client.post(
             "/purchases/sync",
             headers=headers(member),
             json={
                 "include_plans": True,
                 "plans_cursor": cursor,
-                "cursors": [cursor | {"month": row.month} for row in previous.months]
-                if previous is not None and cursor is not None
-                else [],
+                "cursors": cursors,
+                "income_cursors": cursors,
             },
         )
         assert response.status_code == 200, response.json()
         return PurchaseSyncResponse.model_validate(response.json())
 
+    def balance(snapshot: PurchaseSyncResponse) -> int:
+        assert snapshot.finances is not None
+        return int(snapshot.finances.current_kopecks)
+
     empty = sync()
+    starting_balance = balance(empty)
     assert empty.plans is not None and empty.plans.full and empty.plans.purchases == []
     form = api.form(admin)
     payload = {
@@ -1736,6 +1749,7 @@ def test_planned_purchase_transitions_keep_identity_and_sync_both_sets(
     assert edited.purchase.status == PurchaseStatus.PLANNED and edited.purchase.amount_kopecks == 0
     changed = sync(created)
     assert changed.plans is not None and changed.plans.purchases == [edited.purchase]
+    assert balance(changed) == starting_balance
 
     command = reference | {
         "expected_version": edited.version,
@@ -1760,6 +1774,7 @@ def test_planned_purchase_transitions_keep_identity_and_sync_both_sets(
     )
     assert conflict.status_code == 409
     moved = sync(changed)
+    assert balance(moved) == starting_balance - 4321
     assert moved.revision == changed.revision + 1
     assert moved.plans is not None and moved.plans.removed_ids == [plan.id]
     assert synced_month(moved, "2026-11").purchases == [bought.purchase]
@@ -1777,6 +1792,7 @@ def test_planned_purchase_transitions_keep_identity_and_sync_both_sets(
         restored = PurchaseDetailsResponse.model_validate(response.json()["details"])
         assert restored.purchase == plan.model_copy(update={"amount_kopecks": 4321})
     delta = sync(moved)
+    assert balance(delta) == starting_balance
     assert delta.revision == moved.revision + 1
     assert delta.plans is not None and delta.plans.purchases == [restored.purchase]
     assert synced_month(delta, "2026-11").removed_ids == [plan.id]
@@ -1798,11 +1814,55 @@ def test_planned_purchase_transitions_keep_identity_and_sync_both_sets(
         assert confirmed_again.version == restored.version + 1
         assert confirmed_again.purchase.id == plan.id
     final = sync(delta)
+    assert balance(final) == starting_balance - 5000
     assert final.revision == delta.revision + 1
     assert final.plans is not None and final.plans.removed_ids == [plan.id]
     assert synced_month(final, "2026-10").purchases == [confirmed_again.purchase]
     assert [item for item in api.items(member) if item.id == plan.id] == [confirmed_again.purchase]
     assert confirmed_again.purchase.amount_kopecks == 5000
+
+    archive_day = date(2025, 1, 2)
+    archive_edit = EditPurchaseRequest(
+        submission_id=api.issue(member),
+        expected_version=confirmed_again.version,
+        expected_generation=confirmed_again.generation,
+        name=plan.name,
+        amount_kopecks=6000,
+        purchased_on=archive_day,
+        category_id=plan.category.id,
+        recipient_id=plan.recipient.id if plan.recipient is not None else None,
+    )
+    response = api.client.post(
+        f"{endpoint}/edit?include_plans=true",
+        headers=headers(member),
+        json=archive_edit.model_dump(mode="json"),
+    )
+    assert response.status_code == 200, response.json()
+    archived = PurchaseDetailsResponse.model_validate(response.json()["details"])
+    archived_sync = sync(final)
+    assert balance(archived_sync) == starting_balance - 6000
+    assert synced_month(archived_sync, "2026-10").removed_ids == [plan.id]
+    stop = reference | {
+        "expected_version": archived.version,
+        "submission_id": str(api.issue(admin)),
+    }
+    assert (
+        api.client.post(f"{endpoint}/unconfirm", headers=headers(admin), json=stop).status_code
+        == 200
+    )
+    assert balance(sync()) == starting_balance
+    archive_reconfirm = reconfirm | {
+        "expected_version": archived.version + 1,
+        "submission_id": str(api.issue(member)),
+        "purchased_on": archive_day.isoformat(),
+    }
+    assert (
+        api.client.post(
+            f"{endpoint}/confirm", headers=headers(member), json=archive_reconfirm
+        ).status_code
+        == 200
+    )
+    assert balance(sync()) == starting_balance - 5000
 
 
 def test_finance_history_permissions_and_retry(
@@ -2048,3 +2108,259 @@ def test_finance_history_permissions_and_retry(
     )
     assert old_unapplied.json() == {"code": "finance_version_conflict"}
     assert finances(member, []).revision == restored.revision
+
+
+@pytest.mark.parametrize(
+    ("operation", "delete_first"),
+    [
+        ("create", False),
+        ("create", True),
+        ("edit", False),
+        ("edit", True),
+        ("income_version", False),
+        ("opening_version", False),
+    ],
+)
+def test_finance_commands_serialize_on_postgresql(
+    purchase_api: PurchaseTestApi,
+    database: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    delete_first: bool,
+) -> None:
+    api = purchase_api
+    admin, member = api.login(DEMO_ADMIN), api.login(DEMO_MEMBER)
+    before = api.client.post("/purchases/sync", headers=headers(admin), json={"income_cursors": []})
+    initial = PurchaseSyncResponse.model_validate(before.json())
+    assert initial.finances is not None
+    opening_version = initial.finances.opening_version
+    category_id = api.form(member).categories[0].id
+
+    async def wait_for_blocked_writer(engine: AsyncEngine) -> None:
+        async with engine.connect() as observer:
+            while True:
+                waiting = await observer.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT FROM pg_stat_activity "
+                        "WHERE datname = current_database() "
+                        "AND cardinality(pg_blocking_pids(pid)) > 0)"
+                    )
+                )
+                if waiting:
+                    return
+                await sleep(0.01)
+
+    async def race() -> None:
+        engine = build_engine(database)
+        try:
+            finance = FinanceService(engine, api.clock)
+            categories = CategoryService(engine, api.clock)
+            purchases = PurchaseService(engine, api.clock)
+
+            async def ticket(token: str) -> FinanceMutation:
+                return FinanceMutation(await purchases.issue_submission(token), initial.generation)
+
+            first_ticket = await ticket(member)
+            original = None
+            if operation in {"edit", "income_version"}:
+                original = await finance.save_income(
+                    member, await ticket(member), IncomeDraft(100, HOME_TODAY, category_id, None)
+                )
+            first: Callable[[], Awaitable[int]]
+            second: Callable[[], Awaitable[int]]
+            expected: type[Exception]
+
+            if operation == "opening_version":
+                one, two = await ticket(admin), await ticket(admin)
+                first = partial(finance.correct_opening, admin, one, opening_version, -1025)
+                second = partial(finance.correct_opening, admin, two, opening_version, -1026)
+                expected = FinanceVersionConflictError
+            elif operation == "income_version":
+                other = await ticket(admin)
+                draft = IncomeDraft(200, HOME_TODAY, category_id, None)
+                first = partial(
+                    finance.save_income, member, first_ticket, draft, income_id=original, version=1
+                )
+                second = partial(
+                    finance.save_income, admin, other, draft, income_id=original, version=1
+                )
+                expected = FinanceVersionConflictError
+            else:
+                target = await categories.apply(
+                    admin,
+                    await purchases.issue_submission(admin),
+                    CreateCategory(f"Конкурентный доход {operation} {delete_first}", None),
+                )
+                delete_ticket = await purchases.issue_submission(admin)
+                deletion = ChangeCategory(target, 1, initial.generation, None)
+                target_draft = IncomeDraft(200, HOME_TODAY, target, None)
+
+                async def write_income() -> int:
+                    return await finance.save_income(
+                        member,
+                        first_ticket,
+                        target_draft,
+                        income_id=original,
+                        version=1 if original is not None else None,
+                    )
+
+                async def delete_category() -> int:
+                    return await categories.apply(admin, delete_ticket, deletion)
+
+                first, second = (
+                    (delete_category, write_income)
+                    if delete_first
+                    else (write_income, delete_category)
+                )
+                expected = CategoryUnavailableError if delete_first else CategoryInUseError
+
+            held, release = Event(), Event()
+
+            async def pause_after_lock(
+                session: AsyncSession,
+                home_id: int,
+                *,
+                write: bool = False,
+            ) -> PurchaseSyncState:
+                state = await lock_purchase_sync_state(session, home_id, write=write)
+                if not held.is_set():
+                    held.set()
+                    await wait_for(release.wait(), timeout=5)
+                return state
+
+            async def succeed() -> int:
+                return await first()
+
+            async def reject() -> None:
+                with pytest.raises(expected):
+                    await second()
+
+            monkeypatch.setattr(
+                category_service if delete_first else finance_service,
+                "lock_purchase_sync_state",
+                pause_after_lock,
+            )
+            async with TaskGroup() as tasks:
+                winner = tasks.create_task(succeed())
+                await wait_for(held.wait(), timeout=5)
+                loser = tasks.create_task(reject())
+                try:
+                    await wait_for(wait_for_blocked_writer(engine), timeout=5)
+                finally:
+                    release.set()
+                await wait_for(winner, timeout=5)
+                await wait_for(loser, timeout=5)
+        finally:
+            await engine.dispose()
+
+    run(race())
+
+
+def test_finance_exact_totals_deltas_and_replay_after_access_revocation(
+    purchase_api: PurchaseTestApi, database: Settings
+) -> None:
+    api = purchase_api
+    admin, member = api.login(DEMO_ADMIN), api.login(DEMO_MEMBER)
+    category = api.form(member).categories[0].id
+
+    def exchange(previous: PurchaseSyncResponse | None = None) -> Response:
+        cursors = (
+            [
+                {
+                    "home_id": previous.home_id,
+                    "generation": str(previous.generation),
+                    "month": month.month,
+                    "revision": previous.revision,
+                }
+                for month in previous.months
+            ]
+            if previous is not None
+            else []
+        )
+        result = api.client.post(
+            "/purchases/sync",
+            headers=headers(member),
+            json={"cursors": cursors, "income_cursors": cursors},
+        )
+        assert result.status_code == 200, result.json()
+        return result
+
+    initial = PurchaseSyncResponse.model_validate(exchange().json())
+    assert initial.finances is not None
+    before = int(initial.finances.current_kopecks)
+    unit = (1 << 63) - 1
+    body = {
+        "generation": str(initial.generation),
+        "amount_kopecks": unit,
+        "received_on": HOME_TODAY.isoformat(),
+        "category_id": category,
+    }
+    ids = []
+    for _ in range(2):
+        saved = api.client.post(
+            "/finance/incomes",
+            headers=headers(member),
+            json=body | {"submission_id": str(api.issue(member))},
+        )
+        assert saved.status_code == 201, saved.json()
+        ids.append(int(saved.json()["id"]))
+    full = PurchaseSyncResponse.model_validate(exchange().json())
+    assert full.finances is not None
+    assert full.finances.current_kopecks == str(before + 2 * unit)
+    assert int(full.finances.current_kopecks) > unit
+
+    path = f"/finance/incomes/{ids[0]}"
+    edit = body | {
+        "submission_id": str(api.issue(member)),
+        "amount_kopecks": unit - 1,
+        "version": 1,
+    }
+    assert api.client.post(f"{path}/edit", headers=headers(member), json=edit).status_code == 200
+    delta_response = exchange(full)
+    delta = PurchaseSyncResponse.model_validate(delta_response.json())
+    assert delta.finances is not None
+    assert delta.finances.current_kopecks == str(before + 2 * unit - 1)
+    assert [income.id for month in delta.finances.months for income in month.incomes] == ids[:1]
+    empty_response = exchange(delta)
+    empty = PurchaseSyncResponse.model_validate(empty_response.json())
+    assert empty.finances is not None
+    assert all(
+        not month.full and not month.incomes and not month.removed_ids
+        for month in empty.finances.months
+    )
+    assert empty.revision == delta.revision
+    assert len(empty_response.content) < len(delta_response.content)
+
+    async def set_active(active: bool) -> None:
+        engine = build_engine(database)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    update(Account)
+                    .where(Account.normalized_email == DEMO_MEMBER.email)
+                    .values(is_active=active)
+                )
+        finally:
+            await engine.dispose()
+
+    run(set_active(False))
+    try:
+        replay = api.client.post(f"{path}/edit", headers=headers(member), json=edit)
+        assert replay.status_code == 403
+        assert replay.json() == {"code": "auth_inactive_account"}
+        assert api.client.get(path, headers=headers(admin)).json()["version"] == 2
+    finally:
+        run(set_active(True))
+
+    for income_id, version in zip(ids, (2, 1), strict=True):
+        command = {
+            "submission_id": str(api.issue(admin)),
+            "generation": str(initial.generation),
+            "version": version,
+        }
+        assert (
+            api.client.post(
+                f"/finance/incomes/{income_id}/delete", headers=headers(admin), json=command
+            ).status_code
+            == 200
+        )

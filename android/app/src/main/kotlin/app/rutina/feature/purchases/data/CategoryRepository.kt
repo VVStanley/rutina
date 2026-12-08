@@ -12,7 +12,7 @@ import java.util.UUID
 internal interface CategoryData {
     suspend fun cached(): CategoryCatalog?
 
-    suspend fun refresh(): PurchaseResult<CategoryCatalog>
+    suspend fun refresh(through: PurchaseCachePosition? = null): PurchaseResult<CategoryCatalog>
 
     suspend fun issue(epoch: PurchaseAccessEpoch): PurchaseResult<UUID>
 
@@ -38,13 +38,22 @@ internal class CategoryRepository(
 
     private val refreshLock = Mutex()
 
-    override suspend fun refresh(): PurchaseResult<CategoryCatalog> =
+    override suspend fun refresh(through: PurchaseCachePosition?): PurchaseResult<CategoryCatalog> =
         refreshLock.withLock {
-            withAccess<PurchaseResult<CategoryCatalog>>(PurchaseResult.Unavailable, action = ::loadCatalog)
+            withAccess<PurchaseResult<CategoryCatalog>>(PurchaseResult.Unavailable) { access ->
+                loadCatalog(access, through)
+            }
         }
 
-    private suspend fun loadCatalog(access: Access): PurchaseResult<CategoryCatalog> {
+    private suspend fun loadCatalog(
+        access: Access,
+        through: PurchaseCachePosition?,
+    ): PurchaseResult<CategoryCatalog> {
         val cursor = if (access.session.categoryOfflineAllowed) cache.position(access.account, access.home)?.cursor() else null
+        val revision = through?.revision
+        if (revision != null && cursor != null && cursor.generation == through.generation && cursor.revision >= revision) {
+            cache.catalog(access.account, access.home)?.let { return PurchaseResult.Success(it) }
+        }
         val sync =
             when (val result = api.syncCategories(access.token, cursor)) {
                 is PurchaseResult.Success -> result.value

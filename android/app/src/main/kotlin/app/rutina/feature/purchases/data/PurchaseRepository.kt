@@ -102,14 +102,14 @@ internal class PurchaseRepository(
         }
     }
 
-    suspend fun retryBackgroundRefresh(): Boolean {
+    suspend fun retryBackgroundRefresh(retryAfterSync: suspend (PurchaseSnapshot) -> Boolean = { false }): Boolean {
         if (session() == null) return false
         var result: PurchaseResult<PurchaseSnapshot> = PurchaseResult.Unavailable
         refresh(loadCached = false, onCached = {}) { result = it.result }
         return when (val outcome = result) {
             is PurchaseResult.Rejected -> outcome.code == ErrorCode.DATABASE_UNAVAILABLE || outcome.code == ErrorCode.INTERNAL_ERROR
             PurchaseResult.Unavailable, PurchaseResult.Unknown -> session() != null
-            is PurchaseResult.Success -> false
+            is PurchaseResult.Success -> retryAfterSync(outcome.value)
         }
     }
 

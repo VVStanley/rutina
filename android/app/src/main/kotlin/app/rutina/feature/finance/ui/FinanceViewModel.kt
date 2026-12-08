@@ -8,6 +8,7 @@ import app.rutina.core.network.ErrorCode
 import app.rutina.feature.finance.data.FinanceChange
 import app.rutina.feature.finance.data.Income
 import app.rutina.feature.home.ui.parseOpeningBalance
+import app.rutina.feature.purchases.data.PurchaseCachePosition
 import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.PurchaseResult
 import app.rutina.feature.purchases.data.PurchaseSnapshot
@@ -39,6 +40,7 @@ internal data class FinanceUiState(
     val snapshot: PurchaseSnapshot? = null,
     val selectedMonth: YearMonth? = null,
     val selectedIncome: Long? = null,
+    val selectedIncomeDetails: Income? = null,
     val editor: IncomeDraft? = null,
     val opening: OpeningDraft? = null,
     val previousEditor: IncomeDraft? = null,
@@ -57,11 +59,12 @@ internal data class FinanceUiState(
     val month get() = selectedMonth ?: snapshot?.position?.currentMonth
     val conflict get() = conflictGeneration != null
     val generationChanged get() = conflictGeneration != null && finance?.generation != conflictGeneration
+    val cachedIncome get() = finance?.incomes?.find { it.id == selectedIncome }
     val income get() =
         when {
             generationChanged -> null
-            conflictResolved -> conflictIncome
-            else -> finance?.incomes?.find { it.id == selectedIncome }
+            conflict && conflictResolved -> conflictIncome
+            else -> cachedIncome?.takeIf { it.version >= (selectedIncomeDetails?.version ?: 0) } ?: selectedIncomeDetails
         }
 
     fun updated(snapshot: PurchaseSnapshot): FinanceUiState {
@@ -72,6 +75,7 @@ internal data class FinanceUiState(
             snapshot = snapshot,
             conflictGeneration = conflictGeneration ?: editorGeneration?.takeIf { generation != null && generation != it },
             selectedIncome = selectedIncome.takeUnless { differentGeneration },
+            selectedIncomeDetails = income.takeUnless { differentGeneration },
             conflictResolved = conflictResolved && !differentGeneration,
             conflictIncome = conflictIncome.takeUnless { differentGeneration },
             previousEditor = previousEditor.takeUnless { differentGeneration },
@@ -82,6 +86,7 @@ internal data class FinanceUiState(
 
 internal class FinanceViewModel(
     private val repository: PurchaseRepository,
+    private val refreshCategories: (PurchaseCachePosition) -> Unit = {},
 ) : ViewModel() {
     private val current = MutableStateFlow(FinanceUiState())
     val state = current.asStateFlow()
@@ -154,11 +159,11 @@ internal class FinanceViewModel(
         month: YearMonth?,
         keepBusy: Boolean = false,
     ) {
-        val epoch = repository.homeAccess.value.epoch
+        val access = repository.homeAccess.value
         repository.refresh(loadCached = true, requestedMonth = month, onCached = { snapshot ->
             current.value = current.value.updated(snapshot)
         }) { outcome ->
-            if (repository.homeAccess.value.blocked || repository.homeAccess.value.epoch !== epoch) {
+            if (repository.homeAccess.value.blocked || repository.homeAccess.value.epoch !== access.epoch) {
                 clear()
             } else {
                 val snapshot = (outcome.result as? PurchaseResult.Success)?.value
@@ -166,19 +171,46 @@ internal class FinanceViewModel(
                 val updated = if (snapshot != null) previous.updated(snapshot) else previous
                 current.value =
                     updated.copy(
-                        busy = keepBusy,
                         online = snapshot?.finances != null,
                         refreshFailed = snapshot == null,
                         message = previous.message.takeUnless { snapshot != null && it == R.string.finance_refresh_failed },
                     )
+                if (snapshot?.finances != null) refreshCategories(snapshot.position)
             }
         }
+        if (keepBusy) return
+        val value = current.value
+        val id = value.selectedIncome
+        val generation = value.finance?.generation
+        val cached = value.cachedIncome
+        if (value.online && !value.conflict && value.editor == null && id != null && generation != null &&
+            (cached == null || cached != value.income)
+        ) {
+            val result = repository.incomeDetails(id, generation, access)
+            if (repository.homeAccess.value.blocked || repository.homeAccess.value.epoch !== access.epoch) return
+            current.value =
+                when (result) {
+                    is PurchaseResult.Success -> {
+                        current.value.copy(selectedIncomeDetails = result.value)
+                    }
+
+                    PurchaseResult.Rejected(ErrorCode.INCOME_NOT_FOUND) -> {
+                        current.value.copy(selectedIncome = null, selectedIncomeDetails = null, message = R.string.finance_missing)
+                    }
+
+                    else -> {
+                        current.value.copy(online = false, refreshFailed = true)
+                    }
+                }
+        }
+        current.value = current.value.copy(busy = false)
     }
 
     fun showIncome(id: Long) {
         current.value =
             current.value.copy(
                 selectedIncome = id,
+                selectedIncomeDetails = null,
                 message = null,
                 conflictGeneration = null,
                 conflictResolved = false,
@@ -193,6 +225,7 @@ internal class FinanceViewModel(
                 editor = income?.draft(finance.generation) ?: IncomeDraft(null, finance.generation, finance.balance.today),
                 previousEditor = null,
                 selectedIncome = income?.id,
+                selectedIncomeDetails = income,
                 message = null,
                 conflictGeneration = null,
             )
@@ -286,6 +319,7 @@ internal class FinanceViewModel(
             value.copy(
                 editor = latest?.takeIf { editor != null }?.draft(finance.generation),
                 previousEditor = editor,
+                selectedIncomeDetails = latest,
                 opening =
                     opening?.copy(
                         original = balance.opening,
@@ -295,6 +329,8 @@ internal class FinanceViewModel(
                 previousOpening = opening,
                 message = null,
                 conflictGeneration = null,
+                conflictIncome = null,
+                conflictResolved = false,
             )
     }
 
@@ -316,6 +352,7 @@ internal class FinanceViewModel(
                         categoryId = editor.categoryId.takeUnless { value.generationChanged },
                     ),
                 selectedIncome = null,
+                selectedIncomeDetails = null,
                 conflictGeneration = null,
                 conflictIncome = null,
                 conflictResolved = false,
@@ -331,6 +368,7 @@ internal class FinanceViewModel(
                 editor = null,
                 opening = null,
                 selectedIncome = null,
+                selectedIncomeDetails = null,
                 previousEditor = null,
                 previousOpening = null,
                 conflictGeneration = null,
@@ -359,7 +397,7 @@ internal class FinanceViewModel(
             when {
                 value.opening != null -> clean.copy(opening = null)
                 value.editor != null -> clean.copy(editor = null)
-                value.selectedIncome != null -> clean.copy(selectedIncome = null)
+                value.selectedIncome != null -> clean.copy(selectedIncome = null, selectedIncomeDetails = null)
                 else -> return false
             }
         return true
@@ -395,6 +433,7 @@ internal class FinanceViewModel(
                         current.value.copy(
                             editor = null,
                             selectedIncome = null,
+                            selectedIncomeDetails = null,
                             opening = null,
                             previousEditor = null,
                             previousOpening = null,
@@ -445,10 +484,13 @@ internal class FinanceViewModel(
     }
 
     companion object {
-        fun factory(repository: PurchaseRepository): ViewModelProvider.Factory =
+        fun factory(
+            repository: PurchaseRepository,
+            refreshCategories: (PurchaseCachePosition) -> Unit,
+        ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
-                override fun <T : ViewModel> create(modelClass: Class<T>): T = FinanceViewModel(repository) as T
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = FinanceViewModel(repository, refreshCategories) as T
             }
     }
 }
