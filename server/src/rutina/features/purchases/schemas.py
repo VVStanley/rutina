@@ -5,15 +5,16 @@ from uuid import UUID
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     StringConstraints,
-    field_validator,
 )
 
 from rutina.features.purchases.types import (
     MAX_AMOUNT_KOPECKS,
     PurchaseDraft,
+    PurchasePlansCursor,
     PurchaseStatus,
     PurchaseSyncCursor,
     PurchaseSyncRequest,
@@ -39,25 +40,34 @@ SyncRevision = Annotated[int, Field(strict=True, ge=0, le=MAX_AMOUNT_KOPECKS)]
 MAX_CALENDAR_MONTHS = date.max.year * 12
 
 
-class PurchaseWriteRequest(BaseModel):
+PurchaseAmount = Annotated[int, Field(strict=True, ge=0, le=MAX_AMOUNT_KOPECKS)]
+
+
+def calendar_date(value: object) -> date:
+    if type(value) is date:
+        return value
+    if isinstance(value, str):
+        parsed = date.fromisoformat(value)
+        if value == parsed.isoformat():
+            return parsed
+    raise ValueError("Expected a calendar date in YYYY-MM-DD format")
+
+
+CalendarDate = Annotated[date, BeforeValidator(calendar_date)]
+
+
+class PurchaseFields(BaseModel):
     submission_id: UUID
     name: PurchaseName
-    amount_kopecks: Annotated[int, Field(strict=True, ge=0, le=MAX_AMOUNT_KOPECKS)]
-    purchased_on: date
     category_id: PositiveId
     recipient_id: PositiveId | None = None
     comment: PurchaseComment | None = None
 
-    @field_validator("purchased_on", mode="before")
-    @classmethod
-    def parse_calendar_date(cls, value: object) -> date:
-        if type(value) is date:
-            return value
-        if isinstance(value, str):
-            parsed = date.fromisoformat(value)
-            if value == parsed.isoformat():
-                return parsed
-        raise ValueError("Expected a calendar date in YYYY-MM-DD format")
+
+class PurchaseWriteRequest(PurchaseFields):
+    status: Literal[PurchaseStatus.PURCHASED] = PurchaseStatus.PURCHASED
+    amount_kopecks: PurchaseAmount
+    purchased_on: CalendarDate
 
     def draft(self) -> PurchaseDraft:
         return PurchaseDraft(
@@ -72,6 +82,34 @@ class PurchaseWriteRequest(BaseModel):
 
 class CreatePurchaseRequest(PurchaseWriteRequest):
     category_generation: UUID | None = None
+
+
+class PlanPurchaseRequest(PurchaseFields):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal[PurchaseStatus.PLANNED]
+    amount_kopecks: PurchaseAmount | None = None
+    due_on: CalendarDate | None = None
+
+    def draft(self) -> PurchaseDraft:
+        return PurchaseDraft(
+            self.name,
+            self.amount_kopecks,
+            None,
+            self.category_id,
+            self.recipient_id,
+            self.comment or None,
+            self.due_on,
+        )
+
+
+class CreatePlanRequest(PlanPurchaseRequest):
+    category_generation: UUID | None = None
+
+
+class EditPlanRequest(PlanPurchaseRequest):
+    expected_version: PositiveId
+    expected_generation: UUID
 
 
 class PurchaseOptionResponse(BaseModel):
@@ -90,6 +128,19 @@ class DeletePurchaseRequest(BaseModel):
     submission_id: UUID
     expected_version: PositiveId
     expected_generation: UUID | None = None
+
+
+class ChangePurchaseStatusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    submission_id: UUID
+    expected_version: PositiveId
+    expected_generation: UUID
+
+
+class ConfirmPurchaseRequest(ChangePurchaseStatusRequest):
+    amount_kopecks: PurchaseAmount
+    purchased_on: CalendarDate
 
 
 class PurchaseFormResponse(BaseModel):
@@ -111,8 +162,9 @@ class PurchaseResponse(BaseModel):
     id: int
     name: str
     status: PurchaseStatus
-    amount_kopecks: int
-    purchased_on: date
+    amount_kopecks: int | None
+    purchased_on: date | None
+    due_on: date | None = Field(default=None, exclude_if=lambda value: value is None)
     category: PurchaseOptionResponse
     recipient: PurchaseOptionResponse | None
     comment: str | None
@@ -134,23 +186,42 @@ class PurchaseSyncCursorInput(BaseModel):
         )
 
 
+class PurchasePlansCursorInput(BaseModel):
+    home_id: PositiveId
+    generation: UUID
+    revision: SyncRevision
+
+    def cursor(self) -> PurchasePlansCursor:
+        return PurchasePlansCursor(self.home_id, self.generation, self.revision)
+
+
 class PurchaseSyncInput(BaseModel):
     cursors: list[PurchaseSyncCursorInput] = Field(
         default_factory=list, max_length=MAX_CALENDAR_MONTHS
     )
     retained_months: list[MonthValue] = Field(default_factory=list, max_length=MAX_CALENDAR_MONTHS)
     requested_month: MonthValue | None = None
+    include_plans: bool = False
+    plans_cursor: PurchasePlansCursorInput | None = None
 
     def request(self) -> PurchaseSyncRequest:
         return PurchaseSyncRequest(
             [cursor.cursor() for cursor in self.cursors],
             [date.fromisoformat(f"{month}-01") for month in self.retained_months],
             date.fromisoformat(f"{self.requested_month}-01") if self.requested_month else None,
+            self.include_plans,
+            self.plans_cursor.cursor() if self.plans_cursor else None,
         )
 
 
 class PurchaseSyncMonthResponse(BaseModel):
     month: MonthValue
+    full: bool
+    purchases: list[PurchaseResponse]
+    removed_ids: list[int]
+
+
+class PurchaseSyncPlansResponse(BaseModel):
     full: bool
     purchases: list[PurchaseResponse]
     removed_ids: list[int]
@@ -163,6 +234,9 @@ class PurchaseSyncResponse(BaseModel):
     refreshed_at: datetime
     current_month: MonthValue
     months: list[PurchaseSyncMonthResponse]
+    plans: PurchaseSyncPlansResponse | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @classmethod
     def from_result(cls, result: PurchaseSyncResult) -> "PurchaseSyncResponse":
@@ -172,6 +246,17 @@ class PurchaseSyncResponse(BaseModel):
             revision=result.revision,
             refreshed_at=result.refreshed_at,
             current_month=result.current_month.isoformat()[:7],
+            plans=(
+                PurchaseSyncPlansResponse(
+                    full=result.plans.full,
+                    purchases=[
+                        PurchaseResponse.model_validate(item) for item in result.plans.purchases
+                    ],
+                    removed_ids=result.plans.removed_ids,
+                )
+                if result.plans is not None
+                else None
+            ),
             months=[
                 PurchaseSyncMonthResponse(
                     month=period.month.isoformat()[:7],
@@ -195,6 +280,10 @@ class PurchaseDetailsResponse(BaseModel):
 
 class EditPurchaseResponse(BaseModel):
     details: PurchaseDetailsResponse | None
+
+
+class ChangePurchaseStatusResponse(EditPurchaseResponse):
+    already_purchased: bool
 
 
 class DeletePurchaseResponse(BaseModel):

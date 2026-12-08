@@ -14,11 +14,14 @@ from rutina.db.queries.purchases import (
     list_purchases,
     lock_purchase_sync_state,
     lock_submission,
+    mark_purchase_plan_change,
     mark_purchase_sync_change,
+    planned_purchases,
     purchase_month_snapshots,
     reference_options,
     remove_expired_submissions,
     removed_month_purchase_ids,
+    removed_plan_ids,
 )
 from rutina.db.session import connect
 from rutina.features.auth.service import require_session
@@ -42,15 +45,17 @@ from rutina.features.purchases.models import (
 )
 from rutina.features.purchases.types import (
     PurchaseDetails,
-    PurchasedItem,
     PurchaseDraft,
     PurchaseForm,
+    PurchaseItem,
     PurchaseOption,
     PurchaseStatus,
     PurchaseSyncCursor,
     PurchaseSyncMonth,
+    PurchaseSyncPlans,
     PurchaseSyncRequest,
     PurchaseSyncResult,
+    PurchaseTransition,
 )
 
 SUBMISSION_LIFETIME = timedelta(hours=24)
@@ -95,12 +100,12 @@ async def sync_months(
         for purchase, category, recipient, month in await purchase_month_snapshots(
             session, state.home_id, snapshots
         ):
-            results[month].purchases.append(purchased_item(purchase, category, recipient))
+            results[month].purchases.append(purchase_item(purchase, category, recipient))
     if after_revisions:
         for purchase, category, recipient, month in await changed_month_purchases(
             session, state.home_id, after_revisions
         ):
-            results[month].purchases.append(purchased_item(purchase, category, recipient))
+            results[month].purchases.append(purchase_item(purchase, category, recipient))
         for month, purchase_id in await removed_month_purchase_ids(
             session, state.home_id, after_revisions
         ):
@@ -115,23 +120,31 @@ async def record_purchase_change(
     *,
     before: date | None = None,
     after: date | None = None,
+    was_planned: bool = False,
+    is_planned: bool = False,
 ) -> None:
     state.revision += 1
     if before is not None and before != after:
         await mark_purchase_sync_change(session, state, before, purchase_id, removed=True)
     if after is not None:
         await mark_purchase_sync_change(session, state, after, purchase_id, removed=False)
+    if was_planned or is_planned:
+        await mark_purchase_plan_change(session, state, purchase_id, removed=not is_planned)
 
 
-def purchased_item(
+def purchase_month(purchase: Purchase) -> date | None:
+    return purchase.purchased_on.replace(day=1) if purchase.purchased_on else None
+
+
+def purchase_item(
     purchase: Purchase, category_name: str, recipient_name: str | None
-) -> PurchasedItem:
+) -> PurchaseItem:
     recipient = (
         PurchaseOption(purchase.recipient_id, recipient_name)
         if purchase.recipient_id is not None and recipient_name is not None
         else None
     )
-    return PurchasedItem(
+    return PurchaseItem(
         purchase.id,
         purchase.name,
         purchase.status,
@@ -140,6 +153,7 @@ def purchased_item(
         PurchaseOption(purchase.category_id, category_name),
         recipient,
         purchase.comment,
+        purchase.due_on,
     )
 
 
@@ -157,10 +171,10 @@ class PurchaseService:
             raise HomeNotConfiguredError
         return account, home.accounting_starts_on, ZoneInfo(home.time_zone)
 
-    async def list(self, token: str | None) -> list[PurchasedItem]:
+    async def list(self, token: str | None) -> list[PurchaseItem]:
         async with connect(self._sessions) as session:
             account, _, _ = await self._access(session, token)
-            return [purchased_item(*row) for row in await list_purchases(session, account.home_id)]
+            return [purchase_item(*row) for row in await list_purchases(session, account.home_id)]
 
     async def sync(self, token: str | None, request: PurchaseSyncRequest) -> PurchaseSyncResult:
         async with connect(self._sessions) as session, session.begin():
@@ -175,18 +189,50 @@ class PurchaseService:
             if request.requested_month is not None and request.requested_month < earliest:
                 months.add(request.requested_month)
             results = await sync_months(session, state, months, request.cursors)
+            plans = None
+            if request.include_plans:
+                cursor = request.plans_cursor
+                after = (
+                    cursor.revision
+                    if cursor is not None
+                    and cursor.home_id == state.home_id
+                    and cursor.generation == state.generation
+                    and cursor.revision <= state.revision
+                    else None
+                )
+                if after == state.revision:
+                    plans = PurchaseSyncPlans(False, [], [])
+                else:
+                    plans = PurchaseSyncPlans(
+                        after is None,
+                        [
+                            purchase_item(*row)
+                            for row in await planned_purchases(session, account.home_id, after)
+                        ],
+                        await removed_plan_ids(session, account.home_id, after)
+                        if after is not None
+                        else [],
+                    )
             return PurchaseSyncResult(
-                account.home_id, state.generation, state.revision, refreshed_at, current, results
+                account.home_id,
+                state.generation,
+                state.revision,
+                refreshed_at,
+                current,
+                results,
+                plans,
             )
 
-    async def details(self, token: str | None, purchase_id: int) -> PurchaseDetails:
+    async def details(
+        self, token: str | None, purchase_id: int, *, include_plans: bool = False
+    ) -> PurchaseDetails:
         async with connect(self._sessions) as session, session.begin():
             account, _, _ = await self._access(session, token)
             state = await lock_purchase_sync_state(session, account.home_id)
             row = await get_purchase(session, account.home_id, purchase_id)
-            if row is None:
+            if row is None or (row[0].status == PurchaseStatus.PLANNED and not include_plans):
                 raise PurchaseNotFoundError
-            return self._details(account, purchased_item(*row), row[0].version, state.generation)
+            return self._details(account, purchase_item(*row), row[0].version, state.generation)
 
     async def form(self, token: str | None) -> PurchaseForm:
         async with connect(self._sessions) as session:
@@ -221,7 +267,8 @@ class PurchaseService:
         draft: PurchaseDraft,
         *,
         category_generation: UUID | None = None,
-    ) -> PurchasedItem:
+        include_plans: bool = False,
+    ) -> PurchaseItem:
         async with connect(self._sessions) as session, session.begin():
             account, starts_on, time_zone = await self._access(session, token, lock_home=True)
             submission = await self._submission(session, account, submission_id)
@@ -236,11 +283,17 @@ class PurchaseService:
                 if submission.fingerprint != fingerprint:
                     raise ResultUnavailableError
                 row = await get_purchase(session, account.home_id, submission.purchase_id)
-                if row is None:
+                if row is None or (
+                    not include_plans
+                    and draft.status == PurchaseStatus.PURCHASED
+                    and row[0].status == PurchaseStatus.PLANNED
+                ):
                     raise ResultUnavailableError
-                return purchased_item(*row)
+                return purchase_item(*row)
 
-            if not starts_on <= draft.purchased_on <= now.astimezone(time_zone).date():
+            if draft.purchased_on is not None and not (
+                starts_on <= draft.purchased_on <= now.astimezone(time_zone).date()
+            ):
                 raise DateOutOfRangeError
             category, recipient = await self._references(session, account.home_id, draft)
             state = await lock_purchase_sync_state(session, account.home_id, write=True)
@@ -250,9 +303,10 @@ class PurchaseService:
             purchase = Purchase(
                 home_id=account.home_id,
                 name=draft.name,
-                status=PurchaseStatus.PURCHASED,
+                status=draft.status,
                 amount_kopecks=draft.amount_kopecks,
                 purchased_on=draft.purchased_on,
+                due_on=draft.due_on,
                 category_id=category.id,
                 recipient_id=draft.recipient_id,
                 comment=draft.comment,
@@ -262,9 +316,13 @@ class PurchaseService:
             submission.purchase_id = purchase.id
             submission.fingerprint = fingerprint
             await record_purchase_change(
-                session, state, purchase.id, after=purchase.purchased_on.replace(day=1)
+                session,
+                state,
+                purchase.id,
+                after=purchase_month(purchase),
+                is_planned=draft.status == PurchaseStatus.PLANNED,
             )
-            return purchased_item(purchase, category.name, recipient.name if recipient else None)
+            return purchase_item(purchase, category.name, recipient.name if recipient else None)
 
     async def edit(
         self,
@@ -275,6 +333,7 @@ class PurchaseService:
         draft: PurchaseDraft,
         *,
         expected_generation: UUID | None = None,
+        include_plans: bool = False,
     ) -> PurchaseDetails | None:
         command = f"edit:{purchase_id}:{expected_version}:"
         if expected_generation is not None:
@@ -290,24 +349,33 @@ class PurchaseService:
                 raise PurchaseVersionConflictError
             if applied:
                 return (
-                    self._details(account, purchased_item(*row), row[0].version, state.generation)
+                    self._details(account, purchase_item(*row), row[0].version, state.generation)
                     if row
+                    and (
+                        include_plans
+                        or draft.status == PurchaseStatus.PLANNED
+                        or row[0].status == PurchaseStatus.PURCHASED
+                    )
                     else None
                 )
 
             if row is None:
                 raise PurchaseNotFoundError
             purchase = row[0]
-            if purchase.version != expected_version:
+            if purchase.version != expected_version or purchase.status != draft.status:
                 raise PurchaseVersionConflictError
-            if not starts_on <= draft.purchased_on <= self._clock().astimezone(time_zone).date():
+            if draft.purchased_on is not None and not (
+                starts_on <= draft.purchased_on <= self._clock().astimezone(time_zone).date()
+            ):
                 raise DateOutOfRangeError
             category, recipient = await self._references(session, account.home_id, draft)
 
-            original_month = purchase.purchased_on.replace(day=1)
+            original_month = purchase_month(purchase)
             purchase.name = draft.name
             purchase.amount_kopecks = draft.amount_kopecks
             purchase.purchased_on = draft.purchased_on
+            if draft.status == PurchaseStatus.PLANNED:
+                purchase.due_on = draft.due_on
             purchase.category_id = category.id
             purchase.recipient_id = draft.recipient_id
             purchase.comment = draft.comment
@@ -319,9 +387,10 @@ class PurchaseService:
                 state,
                 purchase_id,
                 before=original_month,
-                after=purchase.purchased_on.replace(day=1),
+                after=purchase_month(purchase),
+                is_planned=draft.status == PurchaseStatus.PLANNED,
             )
-            item = purchased_item(purchase, category.name, recipient.name if recipient else None)
+            item = purchase_item(purchase, category.name, recipient.name if recipient else None)
             return self._details(account, item, purchase.version, state.generation)
 
     async def delete(
@@ -332,6 +401,7 @@ class PurchaseService:
         expected_version: int,
         *,
         expected_generation: UUID | None = None,
+        include_plans: bool = False,
     ) -> None:
         command = f"delete:{purchase_id}:{expected_version}"
         if expected_generation is not None:
@@ -356,6 +426,8 @@ class PurchaseService:
             if row is None:
                 raise PurchaseNotFoundError
             purchase = row[0]
+            if purchase.status == PurchaseStatus.PLANNED and not include_plans:
+                raise PurchaseNotFoundError
             if purchase.version != expected_version:
                 raise PurchaseVersionConflictError
 
@@ -363,7 +435,85 @@ class PurchaseService:
             submission.mutation_target_id = purchase_id
             submission.fingerprint = fingerprint
             await record_purchase_change(
-                session, state, purchase_id, before=purchase.purchased_on.replace(day=1)
+                session,
+                state,
+                purchase_id,
+                before=purchase_month(purchase),
+                was_planned=purchase.status == PurchaseStatus.PLANNED,
+            )
+
+    async def transition(
+        self,
+        token: str | None,
+        purchase_id: int,
+        submission_id: UUID,
+        expected_version: int,
+        expected_generation: UUID,
+        *,
+        confirmation: tuple[int, date] | None,
+    ) -> PurchaseTransition:
+        fingerprint = sha256(
+            f"transition:{purchase_id}:{expected_version}:{expected_generation}:{confirmation}".encode()
+        ).digest()
+        async with connect(self._sessions) as session, session.begin():
+            account, starts_on, time_zone = await self._access(session, token, lock_home=True)
+            submission = await self._submission(session, account, submission_id)
+            applied = self._was_applied(submission, purchase_id, fingerprint)
+            row = await get_purchase(session, account.home_id, purchase_id, lock=not applied)
+            state = await lock_purchase_sync_state(session, account.home_id, write=True)
+            if expected_generation != state.generation:
+                raise PurchaseVersionConflictError
+            if row is None:
+                if applied:
+                    return PurchaseTransition(None)
+                raise PurchaseNotFoundError
+            purchase = row[0]
+            if applied:
+                return PurchaseTransition(
+                    self._details(account, purchase_item(*row), purchase.version, state.generation)
+                )
+            if (
+                confirmation is not None
+                and purchase.status == PurchaseStatus.PURCHASED
+                and (purchase.amount_kopecks, purchase.purchased_on) == confirmation
+            ):
+                submission.mutation_target_id = purchase_id
+                submission.fingerprint = fingerprint
+                return PurchaseTransition(
+                    self._details(account, purchase_item(*row), purchase.version, state.generation),
+                    already_purchased=True,
+                )
+            if purchase.version != expected_version:
+                raise PurchaseVersionConflictError
+            was_planned = purchase.status == PurchaseStatus.PLANNED
+            if was_planned != (confirmation is not None):
+                raise PurchaseVersionConflictError
+
+            original_month = purchase_month(purchase)
+            if confirmation is None:
+                purchase.status = PurchaseStatus.PLANNED
+                purchase.purchased_on = None
+            else:
+                amount, actual_on = confirmation
+                if not starts_on <= actual_on <= self._clock().astimezone(time_zone).date():
+                    raise DateOutOfRangeError
+                purchase.status = PurchaseStatus.PURCHASED
+                purchase.purchased_on = actual_on
+                purchase.amount_kopecks = amount
+            purchase.version += 1
+            submission.mutation_target_id = purchase_id
+            submission.fingerprint = fingerprint
+            await record_purchase_change(
+                session,
+                state,
+                purchase_id,
+                before=original_month,
+                after=purchase_month(purchase),
+                was_planned=was_planned,
+                is_planned=not was_planned,
+            )
+            return PurchaseTransition(
+                self._details(account, purchase_item(*row), purchase.version, state.generation)
             )
 
     async def _submission(
@@ -400,7 +550,7 @@ class PurchaseService:
 
     @staticmethod
     def _details(
-        account: SessionContext, purchase: PurchasedItem, version: int, generation: UUID
+        account: SessionContext, purchase: PurchaseItem, version: int, generation: UUID
     ) -> PurchaseDetails:
         return PurchaseDetails(
             purchase, version, account.role == AccountRole.ADMINISTRATOR, generation

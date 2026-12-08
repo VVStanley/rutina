@@ -6,6 +6,7 @@ import app.rutina.feature.auth.data.AuthApiClient
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Test
 import java.io.DataInputStream
 import java.io.InputStream
@@ -31,7 +32,8 @@ class PurchaseApiTest {
                 server.reply(
                     200,
                     """{"home_id":5,"generation":"$generation","revision":9,"refreshed_at":"$stamp",
-                    "current_month":"$month","months":[{"month":"$month","full":false,"purchases":[$PURCHASE_JSON],"removed_ids":[2]}]}""",
+                    "current_month":"$month","months":[{"month":"$month","full":false,"purchases":[$PURCHASE_JSON],"removed_ids":[2]}],
+                    "plans":{"full":true,"purchases":[],"removed_ids":[]}}""",
                 )
                 val exchange = PurchaseSyncRequest(listOf(PurchaseSyncCursor(5, month, generation, 8)), emptyList(), null)
                 val result =
@@ -42,11 +44,14 @@ class PurchaseApiTest {
                         9,
                         stamp,
                         listOf(PurchaseSyncMonth(month, false, listOf(PURCHASE), listOf(2))),
+                        PurchaseSyncPlans(true, emptyList(), emptyList()),
                     )
                 assertEquals(PurchaseResult.Success(result), client.sync(exchange))
                 val request = server.request()
                 assertEquals("POST /purchases/sync", request.operation)
-                val cursor = JSONObject(request.body).getJSONArray("cursors").getJSONObject(0)
+                val payload = JSONObject(request.body)
+                assertEquals(true, payload.getBoolean("include_plans"))
+                val cursor = payload.getJSONArray("cursors").getJSONObject(0)
                 assertEquals(month.toString(), cursor.getString("month"))
                 assertEquals(8, cursor.getInt("revision"))
 
@@ -74,7 +79,7 @@ class PurchaseApiTest {
                 assertEquals(PurchaseResult.Success(PURCHASE), client.create(SUBMISSION_ID, DRAFT))
 
                 val request = server.request()
-                assertEquals("POST /purchases", request.operation)
+                assertEquals("POST /purchases?include_plans=true", request.operation)
                 assertEquals("Bearer $TOKEN", request.authorization)
                 assertEquals("application/json", request.contentType)
                 val body = JSONObject(request.body)
@@ -101,6 +106,30 @@ class PurchaseApiTest {
         }
 
     @Test
+    fun sendsThePlanWithAnExplicitUnknownPriceAndParsesItsDeadline() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val client = server.client()
+                val payload =
+                    JSONObject(PURCHASE_JSON)
+                        .put("status", "planned")
+                        .put("amount_kopecks", JSONObject.NULL)
+                        .put("purchased_on", JSONObject.NULL)
+                        .put("due_on", DATE.toString())
+                server.reply(200, payload.toString())
+
+                val plan = DRAFT.copy(amountKopecks = null, purchasedOn = null, dueOn = DATE)
+                val expected = PURCHASE.copy(amountKopecks = null, purchasedOn = null, dueOn = DATE)
+                assertEquals(PurchaseResult.Success(expected), client.create(SUBMISSION_ID, plan))
+                val request = JSONObject(server.request().body)
+                assertEquals("planned", request.getString("status"))
+                assertEquals(JSONObject.NULL, request.get("amount_kopecks"))
+                assertEquals(DATE.toString(), request.getString("due_on"))
+                assertFalse(request.has("purchased_on"))
+            }
+        }
+
+    @Test
     fun failedConnectionBeforeSendingIsUnavailable() =
         runBlocking {
             val port =
@@ -121,7 +150,7 @@ class PurchaseApiTest {
                 server.dropResponse()
                 assertEquals(PurchaseResult.Unknown, server.client().create(SUBMISSION_ID, DRAFT))
                 val request = server.request()
-                assertEquals("POST /purchases", request.operation)
+                assertEquals("POST /purchases?include_plans=true", request.operation)
                 assertEquals(SUBMISSION_ID.toString(), JSONObject(request.body).get("submission_id"))
             }
         }
@@ -139,12 +168,12 @@ class PurchaseApiTest {
 
                 server.reply(200, detailsBody)
                 assertEquals(PurchaseResult.Success(details), client.details(PURCHASE.id))
-                assertEquals("GET /purchases/${PURCHASE.id}", server.request().operation)
+                assertEquals("GET /purchases/${PURCHASE.id}?include_plans=true", server.request().operation)
 
                 server.dropResponse()
                 assertEquals(PurchaseResult.Unknown, client.edit(PURCHASE.id, 1, SUBMISSION_ID, DRAFT, details.generation))
                 val original = server.request()
-                assertEquals("POST /purchases/${PURCHASE.id}/edit", original.operation)
+                assertEquals("POST /purchases/${PURCHASE.id}/edit?include_plans=true", original.operation)
                 val body = JSONObject(original.body)
                 assertEquals(1L, body.getLong("expected_version"))
                 assertEquals(details.generation.toString(), body.getString("expected_generation"))
@@ -180,7 +209,7 @@ class PurchaseApiTest {
                 server.reply(403, """{"code":"purchase_delete_forbidden"}""")
                 assertEquals(PurchaseResult.Rejected(ErrorCode.PURCHASE_DELETE_FORBIDDEN), client.delete(PURCHASE.id, 2, SUBMISSION_ID))
                 val original = server.request()
-                assertEquals("POST /purchases/${PURCHASE.id}/delete", original.operation)
+                assertEquals("POST /purchases/${PURCHASE.id}/delete?include_plans=true", original.operation)
                 val body = JSONObject(original.body)
                 assertEquals(2L, body.getLong("expected_version"))
                 assertEquals(SUBMISSION_ID.toString(), body.getString("submission_id"))
@@ -272,7 +301,7 @@ class PurchaseApiTest {
                             client.delete(PURCHASE.id, 1, SUBMISSION_ID)
                         }
                     assertEquals(PurchaseResult.Unknown, response)
-                    assertEquals("POST /purchases/${PURCHASE.id}/$operation", server.request().operation)
+                    assertEquals("POST /purchases/${PURCHASE.id}/$operation?include_plans=true", server.request().operation)
                     val sessionCheck = server.request()
                     assertEquals("GET /auth/session", sessionCheck.operation)
                     assertEquals("Bearer $TOKEN", sessionCheck.authorization)
@@ -291,7 +320,7 @@ class PurchaseApiTest {
                 server.reply(401, """{"code":"unknown_code"}""")
 
                 assertEquals(PurchaseResult.Unknown, client.delete(PURCHASE.id, 1, SUBMISSION_ID))
-                assertEquals("POST /purchases/${PURCHASE.id}/delete", server.request().operation)
+                assertEquals("POST /purchases/${PURCHASE.id}/delete?include_plans=true", server.request().operation)
                 assertEquals("GET /auth/session", server.request().operation)
                 assertEquals(emptyList<Pair<String, ErrorCode>>(), rejections)
             }

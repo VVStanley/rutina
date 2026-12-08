@@ -11,16 +11,28 @@ internal data class PurchaseSyncCursor(
     val revision: Long,
 )
 
+internal data class PurchasePlansCursor(
+    val homeId: Long,
+    val generation: UUID,
+    val revision: Long,
+)
+
 internal data class PurchaseSyncRequest(
     val cursors: List<PurchaseSyncCursor>,
     val retainedMonths: List<YearMonth>,
     val requestedMonth: YearMonth?,
+    val plansCursor: PurchasePlansCursor? = null,
 ) {
     fun accepts(
         response: PurchaseSyncResponse,
         homeId: Long,
     ): Boolean {
         if (response.homeId != homeId) return false
+        if (response.plans?.full == false &&
+            (plansCursor?.generation != response.generation || plansCursor.revision > response.revision)
+        ) {
+            return false
+        }
         val current = response.currentMonth
         val expected =
             recentPurchaseMonths(current) + retainedMonths.filter { it <= current } +
@@ -42,6 +54,12 @@ internal data class PurchaseSyncMonth(
     val removedIds: List<Long>,
 )
 
+internal data class PurchaseSyncPlans(
+    val full: Boolean,
+    val purchases: List<Purchase>,
+    val removedIds: List<Long>,
+)
+
 internal data class PurchaseSyncResponse(
     val homeId: Long,
     val currentMonth: YearMonth,
@@ -49,6 +67,7 @@ internal data class PurchaseSyncResponse(
     val revision: Long,
     val refreshedAt: Instant,
     val months: List<PurchaseSyncMonth>,
+    val plans: PurchaseSyncPlans? = null,
 )
 
 internal data class PurchasePeriod(
@@ -62,6 +81,7 @@ internal data class PurchaseCachePosition(
     val generation: UUID? = null,
     val revision: Long? = null,
     val periods: List<PurchasePeriod> = emptyList(),
+    val plansRefreshedAt: Instant? = null,
 ) {
     fun request(
         owner: PurchaseOwner,
@@ -84,6 +104,12 @@ internal data class PurchaseCachePosition(
                 },
             retainedMonths = retained.map(PurchasePeriod::month),
             requestedMonth = requestedMonth,
+            plansCursor =
+                if (allowDelta && generation != null && revision != null && plansRefreshedAt != null) {
+                    PurchasePlansCursor(owner.homeId, generation, revision)
+                } else {
+                    null
+                },
         )
     }
 }

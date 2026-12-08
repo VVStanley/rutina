@@ -64,14 +64,24 @@ internal data class CachedPurchase(
     @ColumnInfo(name = "home_id") val homeId: Long,
     @ColumnInfo(name = "purchase_id") val purchaseId: Long,
     val name: String,
-    @ColumnInfo(name = "amount_kopecks") val amountKopecks: Long,
-    @ColumnInfo(name = "purchased_on_epoch_day") val purchasedOnEpochDay: Long,
+    @ColumnInfo(name = "amount_kopecks") val amountKopecks: Long?,
+    @ColumnInfo(name = "purchased_on_epoch_day") val purchasedOnEpochDay: Long?,
     @Embedded(prefix = "category_") val category: PurchaseOption,
     @Embedded(prefix = "recipient_") val recipient: PurchaseOption?,
     val comment: String?,
+    @ColumnInfo(name = "due_on_epoch_day") val dueOnEpochDay: Long? = null,
 ) {
     fun toPurchase(): Purchase =
-        Purchase(purchaseId, name, amountKopecks, LocalDate.ofEpochDay(purchasedOnEpochDay), category, recipient, comment)
+        Purchase(
+            purchaseId,
+            name,
+            amountKopecks,
+            purchasedOnEpochDay?.let(LocalDate::ofEpochDay),
+            category,
+            recipient,
+            comment,
+            dueOnEpochDay?.let(LocalDate::ofEpochDay),
+        )
 }
 
 @Entity(tableName = "purchase_cache_updates", primaryKeys = ["account_id", "home_id"])
@@ -88,6 +98,7 @@ internal data class PurchaseSyncPositionRow(
     @ColumnInfo(name = "current_month") val currentMonth: String,
     val generation: String,
     val revision: Long,
+    @ColumnInfo(name = "plans_refreshed_at_epoch_ms") val plansRefreshedAtEpochMs: Long? = null,
 )
 
 @Entity(tableName = "purchase_sync_periods", primaryKeys = ["account_id", "home_id", "month"])
@@ -208,6 +219,25 @@ internal interface PurchaseCacheQueries {
         ids: List<Long>,
     )
 
+    @Query(
+        "DELETE FROM cached_purchases WHERE account_id = :accountId AND home_id = :homeId " +
+            "AND purchased_on_epoch_day IS NULL",
+    )
+    suspend fun clearPlans(
+        accountId: Long,
+        homeId: Long,
+    )
+
+    @Query(
+        "DELETE FROM cached_purchases WHERE account_id = :accountId AND home_id = :homeId " +
+            "AND purchased_on_epoch_day IS NULL AND purchase_id IN (:ids)",
+    )
+    suspend fun removePlans(
+        accountId: Long,
+        homeId: Long,
+        ids: List<Long>,
+    )
+
     @Upsert
     suspend fun recordPosition(position: PurchaseSyncPositionRow)
 
@@ -244,6 +274,7 @@ internal class RoomPurchaseCache(
             UUID.fromString(position.generation),
             position.revision,
             queries.periods(owner.accountId, owner.homeId).map(PurchasePeriodRow::period),
+            position.plansRefreshedAtEpochMs?.let(Instant::ofEpochMilli),
         )
     }
 
@@ -274,7 +305,13 @@ internal class RoomPurchaseCache(
                     queries.removeFromPeriod(owner.accountId, owner.homeId, month.start(), month.plusMonths(1).start(), ids)
                 }
             }
-            queries.upsert(response.months.flatMap { period -> period.purchases.map { it.cachedFor(owner) } })
+            val plans = response.plans
+            if (plans == null || plans.full) queries.clearPlans(owner.accountId, owner.homeId)
+            for (ids in plans?.removedIds.orEmpty().chunked(DELETE_BATCH_SIZE)) {
+                queries.removePlans(owner.accountId, owner.homeId, ids)
+            }
+            val purchases = response.months.flatMap(PurchaseSyncMonth::purchases) + plans?.purchases.orEmpty()
+            queries.upsert(purchases.map { it.cachedFor(owner) })
             val recent = recentPurchaseMonths(response.currentMonth)
             queries.recordPeriods(
                 response.months.map { period ->
@@ -296,6 +333,7 @@ internal class RoomPurchaseCache(
                     response.currentMonth.toString(),
                     response.generation.toString(),
                     response.revision,
+                    response.refreshedAt.toEpochMilli().takeIf { plans != null },
                 ),
             )
         }
@@ -319,8 +357,10 @@ internal class RoomPurchaseCache(
     ) = access {
         database.withTransaction {
             val position = readPosition(owner)
-            val month = YearMonth.from(purchase.purchasedOn)
-            if (position.currentMonth == null || month > position.currentMonth || position.periods.any { it.month == month }) {
+            val month = purchase.purchasedOn?.let(YearMonth::from)
+            if (month == null || position.currentMonth == null || month > position.currentMonth ||
+                position.periods.any { it.month == month }
+            ) {
                 queries.upsert(listOf(purchase.cachedFor(owner)))
             } else {
                 queries.remove(owner.accountId, owner.homeId, purchase.id)
@@ -355,4 +395,15 @@ private const val DELETE_BATCH_SIZE = 500
 private fun YearMonth.start(): Long = atDay(1).toEpochDay()
 
 private fun Purchase.cachedFor(owner: PurchaseOwner): CachedPurchase =
-    CachedPurchase(owner.accountId, owner.homeId, id, name, amountKopecks, purchasedOn.toEpochDay(), category, recipient, comment)
+    CachedPurchase(
+        owner.accountId,
+        owner.homeId,
+        id,
+        name,
+        amountKopecks,
+        purchasedOn?.toEpochDay(),
+        category,
+        recipient,
+        comment,
+        dueOn?.toEpochDay(),
+    )

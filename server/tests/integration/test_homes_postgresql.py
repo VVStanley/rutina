@@ -25,7 +25,7 @@ from rutina.features.purchases import service as purchase_service
 from rutina.features.purchases.errors import RecipientUnavailableError
 from rutina.features.purchases.models import Category, Purchase
 from rutina.features.purchases.service import PurchaseService
-from rutina.features.purchases.types import PurchasedItem, PurchaseDraft
+from rutina.features.purchases.types import PurchaseDraft, PurchaseItem
 from rutina.main import create_app
 
 pytestmark = pytest.mark.integration
@@ -276,7 +276,7 @@ def test_purchase_and_card_deletion_serialize(
                 await release.wait()
                 return home
 
-            async def apply(save_purchase: bool) -> PurchasedItem | None:
+            async def apply(save_purchase: bool) -> PurchaseItem | None:
                 if save_purchase:
                     return await purchases.create(token, submission, draft)
                 await homes.remove_card(token, card.id)
@@ -313,7 +313,7 @@ def test_purchase_and_card_deletion_serialize(
                     )
                 )
             if purchase_first:
-                assert isinstance(result, PurchasedItem) and result.recipient is not None
+                assert isinstance(result, PurchaseItem) and result.recipient is not None
                 assert result.recipient.id == card.id
                 assert isinstance(refusal, FamilyCardInUseError)
                 assert saved_card is not None and saved_purchase is not None

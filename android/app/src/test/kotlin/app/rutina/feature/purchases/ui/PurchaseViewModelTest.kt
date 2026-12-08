@@ -72,9 +72,30 @@ class PurchaseViewModelTest {
     }
 
     @Test
+    fun newPurchaseDefaultsToPlanAndKeepsUnknownPrice() =
+        runTest(dispatcher) {
+            viewModel.openForm()
+            runCurrent()
+            assertTrue(currentForm().draft.planned)
+            viewModel.edit { it.copy(name = "Plan", categoryId = CATEGORY.id) }
+            val plan = ITEM.copy(name = "Plan", amountKopecks = null, purchasedOn = null)
+            remote.createResults.add(PurchaseResult.Success(plan))
+
+            viewModel.save()
+            runCurrent()
+
+            val submitted = remote.creates.single().second
+            assertNull(submitted.amountKopecks)
+            assertNull(submitted.purchasedOn)
+            assertTrue(viewModel.state.value.showingPlans)
+            assertEquals(listOf(plan), viewModel.state.value.displayedPurchases)
+        }
+
+    @Test
     fun lostConfirmationChecksTheSameSubmissionAndIgnoresRepeatedTaps() =
         runTest(dispatcher) {
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             remote.createResults.add(PurchaseResult.Unknown)
@@ -106,6 +127,7 @@ class PurchaseViewModelTest {
     fun unavailableResultKeepsDraftAndRequiresAnExplicitNewAction() =
         runTest(dispatcher) {
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             remote.createResults.add(PurchaseResult.Unknown)
@@ -142,6 +164,7 @@ class PurchaseViewModelTest {
             assertEquals(1, remote.listCalls)
 
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             remote.createResults.add(PurchaseResult.Success(ITEM))
@@ -176,6 +199,7 @@ class PurchaseViewModelTest {
             assertTrue(replacing.isCompleted)
 
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             remote.createResults.add(PurchaseResult.Success(ITEM))
@@ -220,6 +244,7 @@ class PurchaseViewModelTest {
     fun categoryIsReloadedWithoutDiscardingOtherFieldsAndRevokedAccessClearsState() =
         runTest(dispatcher) {
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             remote.options = OPTIONS.copy(categories = listOf(PurchaseOption(3, "New category")))
@@ -247,6 +272,7 @@ class PurchaseViewModelTest {
     fun catalogRefreshClearsRemovedOrReusedCategoryWithoutReloadingForm() =
         runTest(dispatcher) {
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             val root = CategoryEntry(CATEGORY.id, null, CATEGORY.name, 1)
@@ -285,6 +311,7 @@ class PurchaseViewModelTest {
             var categoryRefreshes = 0
             viewModel = PurchaseViewModel(newRepository(), sessionAccess) { categoryRefreshes++ }
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             val formCalls = remote.formCalls
@@ -303,6 +330,7 @@ class PurchaseViewModelTest {
     fun openingDatePickerAfterMidnightUsesFreshHouseDateAndKeepsDraft() =
         runTest(dispatcher) {
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             val draft = currentForm().draft
@@ -333,6 +361,7 @@ class PurchaseViewModelTest {
     fun failedDateRefreshKeepsDraftAndPickerWaitsForFreshOptions() =
         runTest(dispatcher) {
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             val draft = currentForm().draft
@@ -359,6 +388,7 @@ class PurchaseViewModelTest {
         runTest(dispatcher) {
             remote.options = OPTIONS.copy(recipients = listOf(RECIPIENT))
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             viewModel.selectRecipient(RECIPIENT.id)
@@ -411,6 +441,7 @@ class PurchaseViewModelTest {
     fun failureBeforeSendingKeepsDraftAndRestartOnlyRefreshesTheList() =
         runTest(dispatcher) {
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             remote.createResults.add(PurchaseResult.Unavailable)
@@ -480,6 +511,7 @@ class PurchaseViewModelTest {
                 PurchaseResult.Rejected(ErrorCode.AUTH_INVALID_SESSION)
             }
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             assertEquals(PurchaseState(), viewModel.state.value)
 
@@ -1109,7 +1141,7 @@ class PurchaseViewModelTest {
             val removed = ITEM.copy(id = ITEM.id + 1)
             val archiveMonth = YearMonth.from(TODAY).minusMonths(3)
             val archive = ITEM.copy(id = ITEM.id + 2, purchasedOn = archiveMonth.atDay(1))
-            val changed = ITEM.copy(amountKopecks = ITEM.amountKopecks + 10)
+            val changed = ITEM.copy(amountKopecks = checkNotNull(ITEM.amountKopecks) + 10)
             remote.listResult = { PurchaseResult.Success(listOf(ITEM, removed, archive)) }
             viewModel.openList()
             runCurrent()
@@ -1145,6 +1177,7 @@ class PurchaseViewModelTest {
             val december = LocalDate.of(2026, 12, 1)
             remote.options = OPTIONS.copy(today = december)
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             val saved = ITEM.copy(purchasedOn = december)
@@ -1170,6 +1203,7 @@ class PurchaseViewModelTest {
             viewModel.openList()
             runCurrent()
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             remote.createResults.add(PurchaseResult.Unknown)
@@ -1191,6 +1225,7 @@ class PurchaseViewModelTest {
             val repository = newRepository(permissions)
             viewModel = PurchaseViewModel(repository, sessionAccess)
             viewModel.openForm()
+            viewModel.selectPlanned(false)
             runCurrent()
             fillDraft()
             val draft = currentForm().draft
@@ -1324,7 +1359,12 @@ class PurchaseViewModelTest {
                             0,
                             stamp,
                             months.map { month ->
-                                PurchaseSyncMonth(month, true, result.value.filter { YearMonth.from(it.purchasedOn) == month }, emptyList())
+                                PurchaseSyncMonth(
+                                    month,
+                                    true,
+                                    result.value.filter { it.purchasedOn?.let(YearMonth::from) == month },
+                                    emptyList(),
+                                )
                             },
                         ),
                     )

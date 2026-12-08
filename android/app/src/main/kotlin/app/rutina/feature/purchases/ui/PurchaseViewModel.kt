@@ -9,6 +9,7 @@ import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.PurchaseHomeAccess
 import app.rutina.feature.auth.data.SessionAccess
 import app.rutina.feature.purchases.data.CategoryCatalog
+import app.rutina.feature.purchases.data.ConfirmPurchase
 import app.rutina.feature.purchases.data.ConfirmedPurchase
 import app.rutina.feature.purchases.data.NewPurchase
 import app.rutina.feature.purchases.data.Purchase
@@ -41,6 +42,8 @@ internal data class Draft(
     val recipientId: Long? = null,
     val comment: String = "",
     val categoryGeneration: UUID? = null,
+    val planned: Boolean = false,
+    val dueOn: LocalDate? = null,
 )
 
 internal data class PendingPurchase(
@@ -71,6 +74,11 @@ internal sealed interface Deletion {
     ) : Deletion
 }
 
+internal enum class PurchaseTransition {
+    CONFIRM,
+    UNCONFIRM,
+}
+
 internal enum class PurchaseMessage {
     OPTIONS_FAILED,
     CONNECTION_FAILED,
@@ -93,6 +101,7 @@ internal enum class PurchaseMessage {
     DELETE_CHANGED,
     DELETE_FORBIDDEN,
     EDIT_SAVED_THEN_REMOVED,
+    ALREADY_PURCHASED,
 }
 
 internal sealed interface PurchasePage {
@@ -122,6 +131,7 @@ internal sealed interface PurchasePage {
         val conflict: EditConflict? = null,
         val earlierDraft: DraftReference? = null,
         val lastRejectedDraft: DraftReference? = null,
+        val transition: PurchaseTransition? = null,
     ) : PurchasePage {
         val uncertain: Boolean get() = pending != null || message == PurchaseMessage.RESULT_UNAVAILABLE
         val editable: Boolean get() = !submitting && !uncertain && conflict == null && message != PurchaseMessage.EDIT_REMOVED
@@ -143,30 +153,36 @@ internal data class PurchaseState(
     val periodStamps: Map<YearMonth, Instant> = emptyMap(),
     val syncGeneration: UUID? = null,
     val syncRevision: Long? = null,
+    val plansRefreshedAt: Instant? = null,
+    val showingPlans: Boolean = false,
 ) {
-    val listStamp: Instant? get() = selectedMonth?.let(periodStamps::get) ?: refreshedAt.takeIf { selectedMonth == null }
+    val listStamp: Instant? get() =
+        if (showingPlans) plansRefreshedAt else selectedMonth?.let(periodStamps::get) ?: refreshedAt.takeIf { selectedMonth == null }
 
     val displayedPurchases: List<Purchase> get() {
         val selected = selectedMonth
         val recent = currentMonth?.let(::recentPurchaseMonths)
         return when {
+            showingPlans -> {
+                purchases.filter(Purchase::planned).sortedWith(compareBy(nullsLast()) { it.dueOn })
+            }
+
             selected != null && listStamp == null -> {
                 emptyList()
             }
 
             selected != null -> {
-                purchases.filter { YearMonth.from(it.purchasedOn) == selected }
+                purchases.filter { it.purchasedOn?.let(YearMonth::from) == selected }
             }
 
             currentMonth != null -> {
-                purchases.filter {
-                    YearMonth.from(it.purchasedOn) in recent.orEmpty() ||
-                        YearMonth.from(it.purchasedOn) > currentMonth
+                purchases.filter { purchase ->
+                    purchase.purchasedOn?.let(YearMonth::from)?.let { it in recent.orEmpty() || it > currentMonth } == true
                 }
             }
 
             else -> {
-                purchases
+                purchases.filterNot(Purchase::planned)
             }
         }
     }
@@ -247,7 +263,8 @@ internal class PurchaseViewModel(
         val generationChanged = previous.syncGeneration != null && previous.syncGeneration != next.syncGeneration
         val samePosition =
             previous.refreshedAt == next.refreshedAt && previous.periodStamps == next.periodStamps &&
-                previous.syncGeneration == next.syncGeneration && previous.syncRevision == next.syncRevision
+                previous.syncGeneration == next.syncGeneration && previous.syncRevision == next.syncRevision &&
+                previous.plansRefreshedAt == next.plansRefreshedAt
         // A failed Room write leaves the confirmed result in memory until the next applied exchange.
         if (!fromNetwork && previous.cacheWriteFailed && samePosition) return
         if (generationChanged) blockHome()
@@ -260,6 +277,10 @@ internal class PurchaseViewModel(
             )
         }
         if (previous.homeNotConfigured || generationChanged) resumeAfterHomeRefresh()
+    }
+
+    fun showPlans(show: Boolean) {
+        mutableState.update { it.copy(showingPlans = show, notice = null) }
     }
 
     fun selectMonth(month: YearMonth?) {
@@ -381,6 +402,35 @@ internal class PurchaseViewModel(
         refreshOptions()
     }
 
+    fun openTransition() {
+        if (!hasAccess() || mutableState.value.suspendedForm != null) return
+        val page = detail() ?: return
+        val details = page.details ?: return
+        if (page.deletion != null || details.generation == null) return
+        val transition = if (details.purchase.planned) PurchaseTransition.CONFIRM else PurchaseTransition.UNCONFIRM
+        mutableState.update {
+            it.copy(
+                page =
+                    PurchasePage.Form(
+                        draft = details.purchase.toDraft().copy(planned = false),
+                        baseline = details,
+                        transition = transition,
+                    ),
+            )
+        }
+        refreshOptions()
+    }
+
+    fun selectPlanned(planned: Boolean) {
+        updateForm {
+            if (!it.editable || it.baseline != null) return@updateForm it
+            it.copy(
+                draft = it.draft.copy(planned = planned, date = it.draft.date ?: it.options?.today),
+                message = null,
+            )
+        }
+    }
+
     fun askDelete() {
         if (!hasAccess()) return
         updateDetail {
@@ -485,7 +535,7 @@ internal class PurchaseViewModel(
         val state = mutableState.value
         val page = state.page
         if (state.homeNotConfigured || page is PurchasePage.Form || state.suspendedForm != null) return
-        mutableState.update { it.copy(page = PurchasePage.Form(returnsHome = page == PurchasePage.Home)) }
+        mutableState.update { it.copy(page = PurchasePage.Form(returnsHome = page == PurchasePage.Home, draft = Draft(planned = true))) }
         refreshOptions()
     }
 
@@ -554,11 +604,14 @@ internal class PurchaseViewModel(
         val latest = current.conflict?.latest ?: return
         val rejectedDraft = DraftReference(current.draft, current.options)
         val firstDraft = current.earlierDraft ?: rejectedDraft
+        val transition = current.transition?.takeIf { latest.purchase.planned == (it == PurchaseTransition.CONFIRM) }
+        val draft = latest.purchase.toDraft()
         updateForm {
             it.copy(
                 baseline = latest,
                 conflict = null,
-                draft = latest.purchase.toDraft(),
+                draft = if (transition == null) draft else draft.copy(planned = false),
+                transition = transition,
                 earlierDraft = firstDraft,
                 lastRejectedDraft = rejectedDraft.takeUnless { it == firstDraft },
                 message = null,
@@ -634,7 +687,12 @@ internal class PurchaseViewModel(
             } else {
                 it.copy(
                     datePickerOpen = false,
-                    draft = it.draft.copy(date = date ?: it.draft.date),
+                    draft =
+                        when {
+                            date == null -> it.draft
+                            it.draft.planned -> it.draft.copy(dueOn = date)
+                            else -> it.draft.copy(date = date)
+                        },
                 )
             }
         }
@@ -670,7 +728,7 @@ internal class PurchaseViewModel(
                                 val draft = form.draft
                                 val recipientMissing =
                                     draft.recipientId?.let { id -> options.recipients.none { it.id == id } } == true
-                                val datesAvailable = options.accountingStartsOn <= options.today
+                                val datesAvailable = draft.planned || options.accountingStartsOn <= options.today
                                 val message =
                                     form.message?.takeUnless {
                                         it == PurchaseMessage.OPTIONS_FAILED || it == PurchaseMessage.HOME_NOT_CONFIGURED
@@ -683,7 +741,7 @@ internal class PurchaseViewModel(
                                         recipientNeedsChoice = form.recipientNeedsChoice || recipientMissing,
                                         draft =
                                             draft.copy(
-                                                date = draft.date ?: options.today,
+                                                date = draft.date ?: options.today.takeUnless { draft.planned },
                                                 categoryId =
                                                     draft.categoryId?.takeIf { id ->
                                                         categoryCatalog != null || draft.categoryGeneration != null ||
@@ -725,23 +783,34 @@ internal class PurchaseViewModel(
             return
         }
         val options = current.options ?: return
-        if (!current.editable || current.loadingOptions || current.datePickerOpen || current.recipientNeedsChoice) {
+        if (!current.editable || current.loadingOptions || current.datePickerOpen ||
+            (current.recipientNeedsChoice && current.transition == null)
+        ) {
             return
         }
         val draft = current.draft
         val amount = parseKopecks(draft.amount)
         val date = draft.date
-        val category = draft.categoryId
+        val category =
+            if (current.transition == null) {
+                draft.categoryId
+            } else {
+                current.baseline
+                    ?.purchase
+                    ?.category
+                    ?.id
+            }
+        val unconfirming = current.transition == PurchaseTransition.UNCONFIRM
         when {
             draft.name.isBlank() -> {
                 show(PurchaseMessage.NAME_REQUIRED)
             }
 
-            amount == null -> {
+            !unconfirming && amount == null && (!draft.planned || draft.amount.isNotBlank()) -> {
                 show(PurchaseMessage.AMOUNT_INVALID)
             }
 
-            date == null || date !in options.accountingStartsOn..options.today -> {
+            !unconfirming && !draft.planned && (date == null || date !in options.accountingStartsOn..options.today) -> {
                 show(PurchaseMessage.DATE_INVALID)
             }
 
@@ -754,11 +823,12 @@ internal class PurchaseViewModel(
                     NewPurchase(
                         draft.name.trim(),
                         amount,
-                        date,
+                        date.takeUnless { draft.planned },
                         category,
                         draft.recipientId,
                         draft.comment.trim(),
                         categoryGeneration = draft.categoryGeneration,
+                        dueOn = draft.dueOn.takeIf { draft.planned },
                     )
                 val home = repository.homeAccess.value
                 updateForm { it.copy(submitting = true, message = null) }
@@ -798,14 +868,25 @@ internal class PurchaseViewModel(
         checking: Boolean,
         home: PurchaseHomeAccess,
     ) {
-        val baseline = form()?.baseline
+        val current = form() ?: return
+        val baseline = current.baseline
+        val transition = current.transition
         val onAdmitted: () -> Unit = { updateForm { it.copy(pending = pending) } }
         val onResult: (PurchaseOperationResult<ConfirmedPurchase>) -> Unit = { (result, cacheWriteFailed) ->
             ensureActiveSession()
             recordCacheWriteFailure(cacheWriteFailed)
             handleSubmitResult(result, baseline, pending, checking)
         }
-        if (baseline == null) {
+        if (baseline != null && transition != null) {
+            val generation = checkNotNull(baseline.generation)
+            val confirmation =
+                if (transition == PurchaseTransition.CONFIRM) {
+                    ConfirmPurchase(checkNotNull(pending.purchase.amountKopecks), checkNotNull(pending.purchase.purchasedOn))
+                } else {
+                    null
+                }
+            repository.transition(baseline.purchase.id, baseline.version, pending.id, generation, confirmation, home, onAdmitted, onResult)
+        } else if (baseline == null) {
             repository.create(pending.id, pending.purchase, home, onAdmitted, onResult)
         } else {
             repository.edit(
@@ -829,7 +910,12 @@ internal class PurchaseViewModel(
     ) {
         when (result) {
             is PurchaseResult.Success -> {
-                val notice = PurchaseMessage.EDIT_SAVED_THEN_REMOVED.takeIf { result.value.purchase == null }
+                val notice =
+                    when {
+                        result.value.purchase == null -> PurchaseMessage.EDIT_SAVED_THEN_REMOVED
+                        result.value.alreadyPurchased -> PurchaseMessage.ALREADY_PURCHASED
+                        else -> null
+                    }
                 onSaved(result.value, notice)
             }
 
@@ -894,12 +980,22 @@ internal class PurchaseViewModel(
         confirmed: ConfirmedPurchase,
         notice: PurchaseMessage? = null,
     ) {
-        val month = confirmed.purchase?.let { YearMonth.from(it.purchasedOn) }
+        val month = confirmed.purchase?.purchasedOn?.let(YearMonth::from)
+        val transition = form()?.transition
+        val details = confirmed.details.takeIf { transition != null }
         val current = mutableState.value.currentMonth
         val needsRefresh = month != null && current != null && month > current
         mutableState.update {
             it.copy(
-                page = PurchasePage.List,
+                page =
+                    if (details !=
+                        null
+                    ) {
+                        PurchasePage.Detail(details.purchase.id, details = details, message = notice)
+                    } else {
+                        PurchasePage.List
+                    },
+                showingPlans = confirmed.purchase?.planned ?: it.showingPlans,
                 selectedMonth = if (needsRefresh) null else it.selectedMonth,
                 purchases = it.purchases.withPurchase(confirmed.purchaseId, confirmed.purchase),
                 notice = notice,
@@ -985,6 +1081,7 @@ private fun PurchaseState.withSnapshot(snapshot: PurchaseSnapshot): PurchaseStat
         periodStamps = snapshot.position.periods.associate { it.month to it.refreshedAt },
         syncGeneration = snapshot.position.generation,
         syncRevision = snapshot.position.revision,
+        plansRefreshedAt = snapshot.position.plansRefreshedAt,
     )
 
 private fun PurchasePage.Form.requiringCurrentPurchase(): PurchasePage.Form =
@@ -1035,8 +1132,10 @@ private fun PurchasePage.afterListRefresh(purchases: List<Purchase>): PurchasePa
 private fun Purchase.toDraft(): Draft =
     Draft(
         name = name,
-        amount = BigDecimal.valueOf(amountKopecks, 2).toPlainString(),
+        amount = amountKopecks?.let { BigDecimal.valueOf(it, 2).toPlainString() }.orEmpty(),
         date = purchasedOn,
+        planned = planned,
+        dueOn = dueOn,
         categoryId = category.id,
         recipientId = recipient?.id,
         comment = comment.orEmpty(),

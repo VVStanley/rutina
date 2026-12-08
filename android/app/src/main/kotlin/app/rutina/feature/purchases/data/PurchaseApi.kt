@@ -24,12 +24,15 @@ internal data class PurchaseOption(
 internal data class Purchase(
     val id: Long,
     val name: String,
-    val amountKopecks: Long,
-    val purchasedOn: LocalDate,
+    val amountKopecks: Long?,
+    val purchasedOn: LocalDate?,
     val category: PurchaseOption,
     val recipient: PurchaseOption?,
     val comment: String?,
-)
+    val dueOn: LocalDate? = null,
+) {
+    val planned: Boolean get() = purchasedOn == null
+}
 
 internal data class PurchaseDetails(
     val purchase: Purchase,
@@ -40,6 +43,7 @@ internal data class PurchaseDetails(
 
 internal data class EditedPurchase(
     val details: PurchaseDetails?,
+    val alreadyPurchased: Boolean = false,
 )
 
 internal data class PurchaseOptions(
@@ -51,12 +55,18 @@ internal data class PurchaseOptions(
 
 internal data class NewPurchase(
     val name: String,
-    val amountKopecks: Long,
-    val purchasedOn: LocalDate,
+    val amountKopecks: Long?,
+    val purchasedOn: LocalDate?,
     val categoryId: Long,
     val recipientId: Long?,
     val comment: String,
     val categoryGeneration: UUID? = null,
+    val dueOn: LocalDate? = null,
+)
+
+internal data class ConfirmPurchase(
+    val amountKopecks: Long,
+    val purchasedOn: LocalDate,
 )
 
 internal sealed interface PurchaseResult<out T> {
@@ -94,6 +104,14 @@ internal interface PurchaseRemote {
         purchase: NewPurchase,
         expectedGeneration: UUID? = null,
     ): PurchaseResult<EditedPurchase>
+
+    suspend fun transition(
+        purchaseId: Long,
+        expectedVersion: Long,
+        id: UUID,
+        generation: UUID,
+        confirmation: ConfirmPurchase?,
+    ): PurchaseResult<EditedPurchase> = PurchaseResult.Unavailable
 
     suspend fun delete(
         purchaseId: Long,
@@ -142,13 +160,13 @@ internal class PurchaseApi(
         purchase: NewPurchase,
     ): PurchaseResult<Purchase> =
         request(
-            path = "/purchases",
+            path = "/purchases?include_plans=true",
             body = purchase.body(id).put("category_generation", purchase.categoryGeneration?.toString()),
             parse = ::parsePurchase,
         )
 
     override suspend fun details(purchaseId: Long): PurchaseResult<PurchaseDetails> =
-        request("/purchases/$purchaseId") { parseDetails(it, purchaseId) }
+        request("/purchases/$purchaseId?include_plans=true") { parseDetails(it, purchaseId) }
 
     override suspend fun edit(
         purchaseId: Long,
@@ -158,7 +176,7 @@ internal class PurchaseApi(
         expectedGeneration: UUID?,
     ): PurchaseResult<EditedPurchase> =
         request(
-            "/purchases/$purchaseId/edit",
+            "/purchases/$purchaseId/edit?include_plans=true",
             purchase.body(id).put("expected_version", expectedVersion).put("expected_generation", expectedGeneration?.toString()),
         ) { response ->
             when (val details = response.opt("details")) {
@@ -168,6 +186,34 @@ internal class PurchaseApi(
             }
         }
 
+    override suspend fun transition(
+        purchaseId: Long,
+        expectedVersion: Long,
+        id: UUID,
+        generation: UUID,
+        confirmation: ConfirmPurchase?,
+    ): PurchaseResult<EditedPurchase> {
+        val action = if (confirmation == null) "unconfirm" else "confirm"
+        val body =
+            JSONObject()
+                .put("submission_id", id.toString())
+                .put("expected_version", expectedVersion)
+                .put("expected_generation", generation.toString())
+        if (confirmation != null) {
+            body
+                .put("amount_kopecks", confirmation.amountKopecks)
+                .put("purchased_on", confirmation.purchasedOn.toString())
+        }
+        return request("/purchases/$purchaseId/$action", body) { response ->
+            val alreadyPurchased = response.opt("already_purchased") as? Boolean ?: return@request null
+            when (val details = response.opt("details")) {
+                JSONObject.NULL -> EditedPurchase(null, alreadyPurchased)
+                is JSONObject -> parseDetails(details, purchaseId)?.let { EditedPurchase(it, alreadyPurchased) }
+                else -> null
+            }
+        }
+    }
+
     override suspend fun delete(
         purchaseId: Long,
         expectedVersion: Long,
@@ -175,7 +221,7 @@ internal class PurchaseApi(
         expectedGeneration: UUID?,
     ): PurchaseResult<Unit> =
         request(
-            "/purchases/$purchaseId/delete",
+            "/purchases/$purchaseId/delete?include_plans=true",
             JSONObject()
                 .put(
                     "submission_id",
@@ -258,6 +304,16 @@ private fun PurchaseSyncRequest.body(): JSONObject {
         .put("cursors", JSONArray(encodedCursors))
         .put("retained_months", JSONArray(retainedMonths.map(YearMonth::toString)))
         .put("requested_month", requestedMonth?.toString() ?: JSONObject.NULL)
+        .put("include_plans", true)
+        .put(
+            "plans_cursor",
+            plansCursor?.let { cursor ->
+                JSONObject()
+                    .put("home_id", cursor.homeId)
+                    .put("generation", cursor.generation.toString())
+                    .put("revision", cursor.revision)
+            },
+        )
 }
 
 private fun parseSync(body: JSONObject): PurchaseSyncResponse? {
@@ -273,11 +329,21 @@ private fun parseSync(body: JSONObject): PurchaseSyncResponse? {
             return null
         }
     val months = body.optJSONArray("months")?.readObjects(::parseSyncMonth) ?: return null
-    return PurchaseSyncResponse(homeId, currentMonth, generation, revision, refreshedAt, months)
+    val plans = body.optJSONObject("plans")?.let(::parseSyncBucket) ?: return null
+    if (plans.purchases.any { !it.planned }) return null
+    val ids = months.flatMap { it.purchases }.map(Purchase::id) + plans.purchases.map(Purchase::id)
+    if (ids.toSet().size != ids.size) return null
+    return PurchaseSyncResponse(homeId, currentMonth, generation, revision, refreshedAt, months, plans)
 }
 
 private fun parseSyncMonth(body: JSONObject): PurchaseSyncMonth? {
     val month = body.readMonth("month") ?: return null
+    val bucket = parseSyncBucket(body) ?: return null
+    if (bucket.purchases.any { it.purchasedOn?.let(YearMonth::from) != month }) return null
+    return PurchaseSyncMonth(month, bucket.full, bucket.purchases, bucket.removedIds)
+}
+
+private fun parseSyncBucket(body: JSONObject): PurchaseSyncPlans? {
     val full = body.opt("full") as? Boolean ?: return null
     val purchases = body.optJSONArray("purchases")?.readObjects(::parsePurchase) ?: return null
     val removed = body.optJSONArray("removed_ids") ?: return null
@@ -290,9 +356,9 @@ private fun parseSyncMonth(body: JSONObject): PurchaseSyncMonth? {
             }.takeIf { it > 0 } ?: return null
         }
     val purchaseIds = purchases.map(Purchase::id).toSet()
-    if (purchases.any { YearMonth.from(it.purchasedOn) != month } || purchaseIds.size != purchases.size) return null
+    if (purchaseIds.size != purchases.size) return null
     if ((full && removedIds.isNotEmpty()) || removedIds.any { it in purchaseIds }) return null
-    return PurchaseSyncMonth(month, full, purchases, removedIds)
+    return PurchaseSyncPlans(full, purchases, removedIds)
 }
 
 private fun JSONObject.readMonth(field: String): YearMonth? {
@@ -315,9 +381,15 @@ private fun NewPurchase.body(id: UUID): JSONObject =
     JSONObject()
         .put("submission_id", id.toString())
         .put("name", name)
-        .put("amount_kopecks", amountKopecks)
-        .put("purchased_on", purchasedOn.toString())
-        .put("category_id", categoryId)
+        .put("amount_kopecks", amountKopecks ?: JSONObject.NULL)
+        .apply {
+            if (purchasedOn == null) {
+                put("status", PurchaseStatus.PLANNED.wireName)
+                put("due_on", dueOn?.toString() ?: JSONObject.NULL)
+            } else {
+                put("purchased_on", purchasedOn.toString())
+            }
+        }.put("category_id", categoryId)
         .put("recipient_id", recipientId ?: JSONObject.NULL)
         .put("comment", comment)
 
@@ -387,9 +459,22 @@ private fun parseDetails(
 private fun parsePurchase(body: JSONObject): Purchase? {
     val id = body.readId("id") ?: return null
     val name = body.opt("name") as? String ?: return null
-    if (body.opt("status") != PurchaseStatus.PURCHASED.wireName) return null
-    val amount = body.readInteger("amount_kopecks")?.takeIf { it >= 0 } ?: return null
-    val date = body.readDate("purchased_on") ?: return null
+    val status = PurchaseStatus.entries.find { it.wireName == body.opt("status") } ?: return null
+    val amount =
+        if (body.opt("amount_kopecks") == JSONObject.NULL) {
+            null
+        } else {
+            body.readInteger("amount_kopecks")?.takeIf { it >= 0 } ?: return null
+        }
+    val date =
+        if (body.opt("purchased_on") == JSONObject.NULL) {
+            null
+        } else {
+            body.readDate("purchased_on") ?: return null
+        }
+    if (status == PurchaseStatus.PLANNED && date != null) return null
+    if (status == PurchaseStatus.PURCHASED && (date == null || amount == null)) return null
+    val due = if (body.isNull("due_on")) null else body.readDate("due_on") ?: return null
     val category = body.optJSONObject("category")?.let(::parseOption) ?: return null
     val recipient =
         if (body.opt("recipient") == JSONObject.NULL) {
@@ -403,7 +488,7 @@ private fun parsePurchase(body: JSONObject): Purchase? {
         } else {
             body.opt("comment") as? String ?: return null
         }
-    return Purchase(id, name, amount, date, category, recipient, comment)
+    return Purchase(id, name, amount, date, category, recipient, comment, due)
 }
 
 private fun JSONObject.readDate(field: String): LocalDate? {

@@ -65,9 +65,9 @@ class PurchaseBackgroundQaTest {
     }
 
     private fun fixtureAmount(snapshot: PurchaseSnapshot): Long =
-        checkNotNull(snapshot.purchases.singleOrNull { it.name == "QA 2.2 — Фон" }) {
+        checkNotNull(snapshot.purchases.singleOrNull { it.name == "QA 2.2 — Фон" }?.amountKopecks) {
             "Load the QA background fixture on the phone first"
-        }.amountKopecks
+        }
 
     private suspend fun runWorker(manager: WorkManager) {
         val work =

@@ -83,6 +83,11 @@ class Purchase(Base):
         ),
         CheckConstraint("amount_kopecks >= 0", name="ck_purchases_amount_kopecks"),
         CheckConstraint("version > 0", name="ck_purchases_version_positive"),
+        CheckConstraint(
+            "(status = 'planned' AND purchased_on IS NULL) OR "
+            "(status = 'purchased' AND purchased_on IS NOT NULL AND amount_kopecks IS NOT NULL)",
+            name="ck_purchases_state_fields",
+        ),
         Index("ix_purchases_home_date_id", "home_id", "purchased_on", "id"),
         Index("ix_purchases_home_category", "home_id", "category_id"),
     )
@@ -101,8 +106,9 @@ class Purchase(Base):
             name="ck_purchases_status",
         )
     )
-    amount_kopecks: Mapped[int] = mapped_column(BigInteger)
-    purchased_on: Mapped[date] = mapped_column(Date)
+    amount_kopecks: Mapped[int | None] = mapped_column(BigInteger)
+    purchased_on: Mapped[date | None] = mapped_column(Date)
+    due_on: Mapped[date | None] = mapped_column(Date)
     category_id: Mapped[int] = mapped_column(BigInteger)
     recipient_id: Mapped[int | None] = mapped_column(BigInteger)
     comment: Mapped[str | None] = mapped_column(Text)
@@ -172,6 +178,23 @@ class PurchaseSyncChange(Base):
     )
     month: Mapped[date] = mapped_column(Date)
     # A removal must remain available after the purchase itself has been deleted.
+    purchase_id: Mapped[int] = mapped_column(BigInteger)
+    revision: Mapped[int] = mapped_column(BigInteger)
+    removed: Mapped[bool] = mapped_column(Boolean)
+
+
+class PurchasePlanSyncChange(Base):
+    __tablename__ = "purchase_plan_sync_changes"
+    __table_args__ = (
+        PrimaryKeyConstraint("home_id", "purchase_id", name="pk_purchase_plan_sync_changes"),
+        CheckConstraint("revision > 0", name="ck_purchase_plan_sync_changes_revision"),
+        Index("ix_purchase_plan_sync_changes_home_revision", "home_id", "revision"),
+    )
+
+    home_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("purchase_sync_state.home_id", name="fk_purchase_plan_sync_changes_home_id"),
+    )
     purchase_id: Mapped[int] = mapped_column(BigInteger)
     revision: Mapped[int] = mapped_column(BigInteger)
     removed: Mapped[bool] = mapped_column(Boolean)

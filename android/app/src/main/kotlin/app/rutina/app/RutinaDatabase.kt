@@ -22,7 +22,7 @@ import app.rutina.feature.purchases.data.PurchaseSyncPositionRow
         CachedPurchase::class, PurchaseCacheUpdate::class, PurchaseSyncPositionRow::class, PurchasePeriodRow::class,
         CachedFamilyCard::class, CachedCategory::class, CategorySyncPosition::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = true,
 )
 internal abstract class RutinaDatabase : RoomDatabase() {
@@ -39,10 +39,31 @@ internal abstract class RutinaDatabase : RoomDatabase() {
         ): RutinaDatabase =
             Room
                 .databaseBuilder(context, RutinaDatabase::class.java, name)
-                .addMigrations(PURCHASE_SYNC_MIGRATION, FAMILY_CACHE_MIGRATION, CATEGORY_CACHE_MIGRATION)
+                .addMigrations(PURCHASE_SYNC_MIGRATION, FAMILY_CACHE_MIGRATION, CATEGORY_CACHE_MIGRATION, PLANNED_PURCHASE_CACHE_MIGRATION)
                 .build()
     }
 }
+
+private val PLANNED_PURCHASE_CACHE_MIGRATION =
+    object : Migration(4, 5) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                "CREATE TABLE cached_purchases_v5 (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, " +
+                    "purchase_id INTEGER NOT NULL, name TEXT NOT NULL, amount_kopecks INTEGER, purchased_on_epoch_day INTEGER, " +
+                    "category_id INTEGER NOT NULL, category_name TEXT NOT NULL, recipient_id INTEGER, recipient_name TEXT, " +
+                    "comment TEXT, due_on_epoch_day INTEGER, PRIMARY KEY(account_id, home_id, purchase_id))",
+            )
+            db.execSQL(
+                "INSERT INTO cached_purchases_v5 (account_id, home_id, purchase_id, name, amount_kopecks, purchased_on_epoch_day, " +
+                    "category_id, category_name, recipient_id, recipient_name, comment) " +
+                    "SELECT account_id, home_id, purchase_id, name, amount_kopecks, purchased_on_epoch_day, category_id, " +
+                    "category_name, recipient_id, recipient_name, comment FROM cached_purchases",
+            )
+            db.execSQL("DROP TABLE cached_purchases")
+            db.execSQL("ALTER TABLE cached_purchases_v5 RENAME TO cached_purchases")
+            db.execSQL("ALTER TABLE purchase_sync_position ADD COLUMN plans_refreshed_at_epoch_ms INTEGER")
+        }
+    }
 
 private val CATEGORY_CACHE_MIGRATION =
     object : Migration(3, 4) {

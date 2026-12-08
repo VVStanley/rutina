@@ -9,27 +9,36 @@ MAX_AMOUNT_KOPECKS = (1 << 63) - 1
 
 
 class PurchaseStatus(StrEnum):
+    PLANNED = "planned"
     PURCHASED = "purchased"
 
 
 @dataclass(frozen=True, slots=True)
 class PurchaseDraft:
     name: str
-    amount_kopecks: int
-    purchased_on: date
+    amount_kopecks: int | None
+    purchased_on: date | None
     category_id: int
     recipient_id: int | None
     comment: str | None
 
+    due_on: date | None = None
+
+    @property
+    def status(self) -> PurchaseStatus:
+        return PurchaseStatus.PLANNED if self.purchased_on is None else PurchaseStatus.PURCHASED
+
     def fingerprint(self) -> bytes:
-        data = (
+        data: tuple[str | int | None, ...] = (
             self.name,
             self.amount_kopecks,
-            self.purchased_on.isoformat(),
+            self.purchased_on.isoformat() if self.purchased_on is not None else None,
             self.category_id,
             self.recipient_id,
             self.comment,
         )
+        if self.status == PurchaseStatus.PLANNED:
+            data += (self.status.value, self.due_on.isoformat() if self.due_on else None)
         return sha256(dumps(data, ensure_ascii=False).encode()).digest()
 
 
@@ -48,23 +57,37 @@ class PurchaseForm:
 
 
 @dataclass(frozen=True, slots=True)
-class PurchasedItem:
+class PurchaseItem:
     id: int
     name: str
     status: PurchaseStatus
-    amount_kopecks: int
-    purchased_on: date
+    amount_kopecks: int | None
+    purchased_on: date | None
     category: PurchaseOption
     recipient: PurchaseOption | None
     comment: str | None
+    due_on: date | None
 
 
 @dataclass(frozen=True, slots=True)
 class PurchaseDetails:
-    purchase: PurchasedItem
+    purchase: PurchaseItem
     version: int
     can_delete: bool
     generation: UUID
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseTransition:
+    details: PurchaseDetails | None
+    already_purchased: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PurchasePlansCursor:
+    home_id: int
+    generation: UUID
+    revision: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,13 +103,22 @@ class PurchaseSyncRequest:
     cursors: list[PurchaseSyncCursor]
     retained_months: list[date]
     requested_month: date | None
+    include_plans: bool = False
+    plans_cursor: PurchasePlansCursor | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class PurchaseSyncMonth:
     month: date
     full: bool
-    purchases: list[PurchasedItem]
+    purchases: list[PurchaseItem]
+    removed_ids: list[int]
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseSyncPlans:
+    full: bool
+    purchases: list[PurchaseItem]
     removed_ids: list[int]
 
 
@@ -98,3 +130,4 @@ class PurchaseSyncResult:
     refreshed_at: datetime
     current_month: date
     months: list[PurchaseSyncMonth]
+    plans: PurchaseSyncPlans | None = None

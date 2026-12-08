@@ -146,4 +146,17 @@
     <string name="category_unknown">Не удалось получить подтверждение. Изменение могло сохраниться.</string>
     <string name="category_result_unavailable">Проверить результат уже нельзя. Обновите список категорий.</string>
     <string name="category_forbidden">Удалять категории может только администратор дома.</string>
+    <string name="purchase_planned_list">Запланированные</string>
+    <string name="purchase_planned">Запланирована</string>
+    <string name="purchase_planned_empty">Запланированных покупок пока нет.</string>
+    <string name="purchase_price">Цена</string>
+    <string name="purchase_price_unknown">Цена неизвестна</string>
+    <string name="purchase_due">Купить не позднее</string>
+    <string name="purchase_clear_due">Убрать срок</string>
+    <string name="purchase_confirm_title">Подтверждение покупки</string>
+    <string name="purchase_confirm">Подтвердить покупку</string>
+    <string name="purchase_mark_bought">Куплено</string>
+    <string name="purchase_unconfirm">Снять отметку «Куплена»</string>
+    <string name="purchase_unconfirm_description">Покупка вернётся в запланированные. Цена останется ориентиром.</string>
+    <string name="purchase_already_bought">Покупка уже отмечена купленной.</string>
 </resources>

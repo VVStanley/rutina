@@ -146,4 +146,17 @@
     <string name="category_unknown">No confirmation was received. Your change may have been saved.</string>
     <string name="category_result_unavailable">The result can no longer be verified. Refresh the category list.</string>
     <string name="category_forbidden">Only the home administrator can delete categories.</string>
+    <string name="purchase_planned_list">Planned</string>
+    <string name="purchase_planned">Planned</string>
+    <string name="purchase_planned_empty">No planned purchases yet.</string>
+    <string name="purchase_price">Price</string>
+    <string name="purchase_price_unknown">Price unknown</string>
+    <string name="purchase_due">Buy by</string>
+    <string name="purchase_clear_due">Clear deadline</string>
+    <string name="purchase_confirm_title">Confirm purchase</string>
+    <string name="purchase_confirm">Confirm purchase</string>
+    <string name="purchase_mark_bought">Mark as bought</string>
+    <string name="purchase_unconfirm">Unmark as bought</string>
+    <string name="purchase_unconfirm_description">The purchase will return to the planned list. Its price will remain as an estimate.</string>
+    <string name="purchase_already_bought">The purchase is already marked as bought.</string>
 </resources>

@@ -18,10 +18,13 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -91,10 +94,26 @@ internal fun PurchaseScreen(
                 text =
                     stringResource(
                         when (page) {
-                            PurchasePage.Home -> R.string.purchase_home
-                            PurchasePage.List -> R.string.purchase_list
-                            is PurchasePage.Form -> if (page.baseline == null) R.string.purchase_new else R.string.purchase_edit_title
-                            is PurchasePage.Detail -> R.string.purchase_detail
+                            PurchasePage.Home -> {
+                                R.string.purchase_home
+                            }
+
+                            PurchasePage.List -> {
+                                R.string.purchase_list
+                            }
+
+                            is PurchasePage.Form -> {
+                                when {
+                                    page.transition == PurchaseTransition.CONFIRM -> R.string.purchase_confirm_title
+                                    page.transition == PurchaseTransition.UNCONFIRM -> R.string.purchase_unconfirm
+                                    page.baseline == null -> R.string.purchase_new
+                                    else -> R.string.purchase_edit_title
+                                }
+                            }
+
+                            is PurchasePage.Detail -> {
+                                R.string.purchase_detail
+                            }
                         },
                     ),
                 modifier = Modifier.semantics { heading() },
@@ -172,6 +191,7 @@ private fun PurchaseHome(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PurchaseList(
     state: PurchaseState,
@@ -183,7 +203,7 @@ private fun PurchaseList(
     val locale = LocalConfiguration.current.locales[0]
     val purchases = state.displayedPurchases
     val stamp = state.listStamp
-    if (choosingMonth) {
+    if (choosingMonth && !state.showingPlans) {
         val latest = state.currentMonth ?: YearMonth.now()
         PurchaseMonthDialog(state.selectedMonth ?: latest, latest, onDismiss = { choosingMonth = false }) { month ->
             choosingMonth = false
@@ -195,12 +215,26 @@ private fun PurchaseList(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = { choosingMonth = true }) {
-                    Text(state.selectedMonth?.formatMonth() ?: stringResource(R.string.purchase_choose_month))
-                }
-                if (state.selectedMonth != null) {
-                    TextButton(onClick = { viewModel.selectMonth(null) }) { Text(stringResource(R.string.purchase_recent_months)) }
+            PrimaryTabRow(selectedTabIndex = if (state.showingPlans) 0 else 1) {
+                Tab(
+                    selected = state.showingPlans,
+                    onClick = { viewModel.showPlans(true) },
+                    text = { Text(stringResource(R.string.purchase_planned_list)) },
+                )
+                Tab(
+                    selected = !state.showingPlans,
+                    onClick = { viewModel.showPlans(false) },
+                    text = { Text(stringResource(R.string.purchase_bought_list)) },
+                )
+            }
+            if (!state.showingPlans) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(onClick = { choosingMonth = true }) {
+                        Text(state.selectedMonth?.formatMonth() ?: stringResource(R.string.purchase_choose_month))
+                    }
+                    if (state.selectedMonth != null) {
+                        TextButton(onClick = { viewModel.selectMonth(null) }) { Text(stringResource(R.string.purchase_recent_months)) }
+                    }
                 }
             }
             Row(
@@ -234,18 +268,14 @@ private fun PurchaseList(
                 )
             }
             state.notice?.let { StatusText(it.resource()) }
-            Text(
-                stringResource(R.string.purchase_bought_list),
-                modifier = Modifier.semantics { heading() },
-                style = MaterialTheme.typography.titleMedium,
-            )
             if (purchases.isEmpty()) {
                 Text(
                     stringResource(
                         when {
                             state.refreshing && stamp == null -> R.string.purchase_loading
-                            stamp == null && state.selectedMonth != null -> R.string.purchase_month_not_loaded
+                            stamp == null && !state.showingPlans && state.selectedMonth != null -> R.string.purchase_month_not_loaded
                             stamp == null -> R.string.purchase_list_unknown
+                            state.showingPlans -> R.string.purchase_planned_empty
                             else -> R.string.purchase_list_empty
                         },
                     ),
@@ -260,9 +290,19 @@ private fun PurchaseList(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(purchase.name, style = MaterialTheme.typography.titleMedium)
-                    Text(formatDate(purchase.purchasedOn), style = MaterialTheme.typography.bodySmall)
+                    val date = purchase.purchasedOn ?: purchase.dueOn
+                    date?.let {
+                        Text(
+                            if (purchase.planned) {
+                                stringResource(R.string.purchase_field_value, stringResource(R.string.purchase_due), formatDate(it))
+                            } else {
+                                formatDate(it)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                 }
-                Text(formatRubles(purchase.amountKopecks))
+                Text(purchase.amountKopecks?.let { formatRubles(it) } ?: stringResource(R.string.purchase_price_unknown))
             }
             HorizontalDivider()
         }
@@ -324,6 +364,7 @@ private fun PurchaseMonthDialog(
 @Composable
 private fun YearMonth.formatMonth(): String = format(DateTimeFormatter.ofPattern("LLLL yyyy", LocalConfiguration.current.locales[0]))
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PurchaseForm(
     form: PurchasePage.Form,
@@ -344,58 +385,91 @@ private fun PurchaseForm(
         modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        DraftField(draft.name, { value -> viewModel.edit { it.copy(name = value) } }, R.string.purchase_name, editable)
-        DraftField(
-            draft.amount,
-            { value -> viewModel.edit { it.copy(amount = value) } },
-            R.string.purchase_amount,
-            editable,
-            KeyboardOptions(keyboardType = KeyboardType.Decimal),
-        )
-        PurchaseDate(
-            selected = draft.date,
-            enabled = editable && options != null && !form.loadingOptions,
-            onOpen = viewModel::openDatePicker,
-        )
-        if (form.datePickerOpen && options != null) {
-            PurchaseDateDialog(options, draft.date, viewModel::finishDateSelection)
+        if (form.transition == null) {
+            if (form.baseline == null) {
+                PrimaryTabRow(selectedTabIndex = if (draft.planned) 0 else 1) {
+                    Tab(
+                        selected = draft.planned,
+                        enabled = editable,
+                        onClick = { viewModel.selectPlanned(true) },
+                        text = { Text(stringResource(R.string.purchase_planned)) },
+                    )
+                    Tab(
+                        selected = !draft.planned,
+                        enabled = editable,
+                        onClick = { viewModel.selectPlanned(false) },
+                        text = { Text(stringResource(R.string.purchase_bought)) },
+                    )
+                }
+            }
+            DraftField(draft.name, { value -> viewModel.edit { it.copy(name = value) } }, R.string.purchase_name, editable)
         }
-        if (options != null) {
-            if (catalog != null) {
+        if (form.transition == PurchaseTransition.UNCONFIRM) {
+            Text(draft.name, style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.purchase_unconfirm_description))
+        } else {
+            if (form.transition == PurchaseTransition.CONFIRM) Text(draft.name, style = MaterialTheme.typography.titleMedium)
+            DraftField(
+                draft.amount,
+                { value -> viewModel.edit { it.copy(amount = value) } },
+                if (draft.planned) R.string.purchase_price else R.string.purchase_amount,
+                editable,
+                KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            )
+            val selected = if (draft.planned) draft.dueOn else draft.date
+            PurchaseDate(
+                selected = selected,
+                enabled = editable && options != null && !form.loadingOptions,
+                label = if (draft.planned) R.string.purchase_due else R.string.purchase_date,
+                onOpen = viewModel::openDatePicker,
+            )
+            if (draft.planned && draft.dueOn != null && editable) {
+                TextButton(onClick = { viewModel.edit { it.copy(dueOn = null) } }) {
+                    Text(stringResource(R.string.purchase_clear_due))
+                }
+            }
+            if (form.datePickerOpen && options != null) {
+                PurchaseDateDialog(options, selected, draft.planned, viewModel::finishDateSelection)
+            }
+        }
+        if (form.transition == null) {
+            if (options != null) {
+                if (catalog != null) {
+                    OptionPicker(
+                        label = R.string.purchase_category,
+                        placeholder = R.string.purchase_choose_category,
+                        options = catalog.entries.map { PurchaseOption(it.id, catalog.path(it.id) ?: it.name) },
+                        selectedId = draft.categoryId,
+                        enabled = editable && !form.loadingOptions,
+                    ) { id -> if (id != null) viewModel.selectCategory(id, catalog) }
+                } else if (refreshCategories != null) {
+                    TextButton(onClick = refreshCategories, enabled = editable) { Text(stringResource(R.string.category_not_loaded)) }
+                }
+            }
+            if (form.baseline == null && createCategory != null) {
+                OutlinedButton(onClick = createCategory, enabled = editable, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.purchase_create_category))
+                }
+            }
+            if (options != null) {
                 OptionPicker(
-                    label = R.string.purchase_category,
-                    placeholder = R.string.purchase_choose_category,
-                    options = catalog.entries.map { PurchaseOption(it.id, catalog.path(it.id) ?: it.name) },
-                    selectedId = draft.categoryId,
+                    label = R.string.purchase_recipient,
+                    placeholder = if (form.recipientNeedsChoice) R.string.purchase_choose_recipient else R.string.purchase_family,
+                    options = options.recipients,
+                    selectedId = draft.recipientId,
                     enabled = editable && !form.loadingOptions,
-                ) { id -> if (id != null) viewModel.selectCategory(id, catalog) }
-            } else if (refreshCategories != null) {
-                TextButton(onClick = refreshCategories, enabled = editable) { Text(stringResource(R.string.category_not_loaded)) }
+                    emptyOption = R.string.purchase_family,
+                    onSelect = viewModel::selectRecipient,
+                )
             }
-        }
-        if (form.baseline == null && createCategory != null) {
-            OutlinedButton(onClick = createCategory, enabled = editable, modifier = Modifier.fillMaxWidth()) {
-                Text(stringResource(R.string.purchase_create_category))
-            }
-        }
-        if (options != null) {
-            OptionPicker(
-                label = R.string.purchase_recipient,
-                placeholder = if (form.recipientNeedsChoice) R.string.purchase_choose_recipient else R.string.purchase_family,
-                options = options.recipients,
-                selectedId = draft.recipientId,
-                enabled = editable && !form.loadingOptions,
-                emptyOption = R.string.purchase_family,
-                onSelect = viewModel::selectRecipient,
+            DraftField(
+                draft.comment,
+                { value -> viewModel.edit { it.copy(comment = value) } },
+                R.string.purchase_optional_comment,
+                editable,
+                singleLine = false,
             )
         }
-        DraftField(
-            draft.comment,
-            { value -> viewModel.edit { it.copy(comment = value) } },
-            R.string.purchase_optional_comment,
-            editable,
-            singleLine = false,
-        )
         form.message?.let { StatusText(it.resource()) }
         if (form.loadingOptions || form.submitting) StatusText(R.string.purchase_loading)
         EarlierDrafts(form)
@@ -432,10 +506,20 @@ private fun PurchaseForm(
             else -> {
                 Button(
                     onClick = viewModel::save,
-                    enabled = editable && options != null && !form.loadingOptions && !form.recipientNeedsChoice,
+                    enabled =
+                        editable && options != null && !form.loadingOptions &&
+                            (!form.recipientNeedsChoice || form.transition != null),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(stringResource(R.string.purchase_save))
+                    Text(
+                        stringResource(
+                            when (form.transition) {
+                                PurchaseTransition.CONFIRM -> R.string.purchase_confirm
+                                PurchaseTransition.UNCONFIRM -> R.string.purchase_unconfirm
+                                null -> R.string.purchase_save
+                            },
+                        ),
+                    )
                 }
             }
         }
@@ -466,16 +550,17 @@ private fun DraftField(
 private fun PurchaseDate(
     selected: LocalDate?,
     enabled: Boolean,
+    label: Int,
     onOpen: () -> Unit,
 ) {
-    val label = stringResource(R.string.purchase_date)
+    val title = stringResource(label)
     OutlinedButton(
         onClick = onOpen,
         modifier = Modifier.fillMaxWidth(),
         enabled = enabled,
     ) {
         val value = selected?.let { formatDate(it) }
-        Text(if (value == null) label else stringResource(R.string.purchase_field_value, label, value))
+        Text(if (value == null) title else stringResource(R.string.purchase_field_value, title, value))
     }
 }
 
@@ -483,11 +568,13 @@ private fun PurchaseDate(
 private fun PurchaseDateDialog(
     options: PurchaseOptions,
     selected: LocalDate?,
+    planned: Boolean,
     onFinish: (LocalDate?) -> Unit,
 ) {
     val context = LocalContext.current
-    DisposableEffect(context, options, selected) {
-        val date = (selected ?: options.today).coerceIn(options.accountingStartsOn, options.today)
+    DisposableEffect(context, options, selected, planned) {
+        val initial = selected ?: options.today
+        val date = if (planned) initial else initial.coerceIn(options.accountingStartsOn, options.today)
         val zone = ZoneId.systemDefault()
         val picker =
             DatePickerDialog(
@@ -497,16 +584,18 @@ private fun PurchaseDateDialog(
                 date.monthValue - 1,
                 date.dayOfMonth,
             )
-        picker.datePicker.minDate =
-            options.accountingStartsOn
-                .atStartOfDay(zone)
-                .toInstant()
-                .toEpochMilli()
-        picker.datePicker.maxDate =
-            options.today
-                .atStartOfDay(zone)
-                .toInstant()
-                .toEpochMilli()
+        if (!planned) {
+            picker.datePicker.minDate =
+                options.accountingStartsOn
+                    .atStartOfDay(zone)
+                    .toInstant()
+                    .toEpochMilli()
+            picker.datePicker.maxDate =
+                options.today
+                    .atStartOfDay(zone)
+                    .toInstant()
+                    .toEpochMilli()
+        }
         picker.setOnDismissListener { onFinish(null) }
         picker.show()
         onDispose {
@@ -618,7 +707,12 @@ private fun PurchaseDetailActions(
     when {
         details != null -> {
             if (canEdit) {
-                Button(onClick = viewModel::openEdit, modifier = Modifier.fillMaxWidth()) {
+                if (details.generation != null) {
+                    Button(onClick = viewModel::openTransition, modifier = Modifier.fillMaxWidth()) {
+                        Text(stringResource(if (details.purchase.planned) R.string.purchase_mark_bought else R.string.purchase_unconfirm))
+                    }
+                }
+                OutlinedButton(onClick = viewModel::openEdit, modifier = Modifier.fillMaxWidth()) {
                     Text(stringResource(R.string.purchase_edit))
                 }
             }
@@ -700,9 +794,13 @@ private fun PurchaseFacts(
     categoryPath: String? = null,
 ) {
     Text(purchase.name, style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
-    Text(stringResource(R.string.purchase_bought))
-    Fact(R.string.purchase_actual_amount, formatRubles(purchase.amountKopecks))
-    Fact(R.string.purchase_date, formatDate(purchase.purchasedOn))
+    Text(stringResource(if (purchase.planned) R.string.purchase_planned else R.string.purchase_bought))
+    Fact(
+        if (purchase.planned) R.string.purchase_price else R.string.purchase_actual_amount,
+        purchase.amountKopecks?.let { formatRubles(it) } ?: stringResource(R.string.purchase_price_unknown),
+    )
+    purchase.purchasedOn?.let { Fact(R.string.purchase_date, formatDate(it)) }
+    purchase.dueOn?.takeIf { purchase.planned }?.let { Fact(R.string.purchase_due, formatDate(it)) }
     Fact(R.string.purchase_category, categoryPath ?: purchase.category.name)
     Fact(R.string.purchase_recipient, purchase.recipient?.name ?: stringResource(R.string.purchase_family))
     purchase.comment?.let { Fact(R.string.purchase_comment, it) }
@@ -718,8 +816,15 @@ private fun DraftFacts(
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(stringResource(title), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
         Fact(R.string.purchase_name, draft.name)
-        Fact(R.string.purchase_amount, draft.amount)
-        draft.date?.let { Fact(R.string.purchase_date, formatDate(it)) }
+        Fact(
+            if (draft.planned) R.string.purchase_price else R.string.purchase_amount,
+            draft.amount.ifBlank { stringResource(R.string.purchase_price_unknown) },
+        )
+        if (draft.planned) {
+            draft.dueOn?.let { Fact(R.string.purchase_due, formatDate(it)) }
+        } else {
+            draft.date?.let { Fact(R.string.purchase_date, formatDate(it)) }
+        }
         options?.categories?.find { it.id == draft.categoryId }?.let { Fact(R.string.purchase_category, it.name) }
         val recipient = options?.recipients?.find { it.id == draft.recipientId }
         Fact(R.string.purchase_recipient, recipient?.name ?: stringResource(R.string.purchase_family))
@@ -785,5 +890,6 @@ private fun PurchaseMessage.resource(): Int =
         PurchaseMessage.PURCHASE_REMOVED -> R.string.purchase_removed
         PurchaseMessage.DELETE_CHANGED -> R.string.purchase_delete_changed
         PurchaseMessage.DELETE_FORBIDDEN -> R.string.purchase_delete_forbidden
+        PurchaseMessage.ALREADY_PURCHASED -> R.string.purchase_already_bought
         PurchaseMessage.EDIT_SAVED_THEN_REMOVED -> R.string.purchase_edit_saved_then_removed
     }

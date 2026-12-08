@@ -157,6 +157,42 @@ class RoomPurchaseCacheTest {
         }
 
     @Test
+    fun plansKeepOlderDeadlinesAndTransitionAcrossBuckets() =
+        runBlocking(Dispatchers.IO) {
+            val plan = ITEM.copy(amountKopecks = null, purchasedOn = null, dueOn = CURRENT.minusYears(2).atDay(1))
+            cache.apply(
+                OWNER,
+                snapshot(emptyList()).copy(plans = PurchaseSyncPlans(true, listOf(plan), emptyList())),
+                null,
+                STAMP,
+            )
+            assertEquals(listOf(plan), cache.read(OWNER).purchases)
+
+            val bought = ITEM.copy(dueOn = plan.dueOn)
+            val purchased =
+                snapshot(listOf(bought)).copy(
+                    revision = 1,
+                    plans = PurchaseSyncPlans(false, emptyList(), listOf(plan.id)),
+                )
+            repeat(2) { cache.apply(OWNER, purchased, null, STAMP) }
+            assertEquals(listOf(bought), cache.read(OWNER).purchases)
+
+            val restoredPlan = plan.copy(amountKopecks = bought.amountKopecks)
+            cache.apply(
+                OWNER,
+                snapshot(emptyList()).copy(
+                    revision = 2,
+                    plans = PurchaseSyncPlans(false, listOf(restoredPlan), emptyList()),
+                ),
+                null,
+                STAMP,
+            )
+            val stored = cache.read(OWNER)
+            assertEquals(listOf(restoredPlan), stored.purchases)
+            assertEquals(STAMP, stored.position.plansRefreshedAt)
+        }
+
+    @Test
     fun migrationPreservesDownloadedRowsAndLegacyTimestamp() =
         runBlocking(Dispatchers.IO) {
             database.close()
@@ -173,7 +209,7 @@ class RoomPurchaseCacheTest {
                 )
                 legacy.execSQL(
                     "INSERT INTO cached_purchases VALUES (1,1,3,?,12540,?,?,2,?,NULL,NULL)",
-                    arrayOf<Any?>(ITEM.name, ITEM.purchasedOn.toEpochDay(), ITEM.comment, ITEM.category.name),
+                    arrayOf<Any?>(ITEM.name, checkNotNull(ITEM.purchasedOn).toEpochDay(), ITEM.comment, ITEM.category.name),
                 )
                 legacy.execSQL("INSERT INTO purchase_cache_updates VALUES (1,1,?)", arrayOf(STAMP.toEpochMilli()))
                 legacy.version = 1
@@ -196,7 +232,7 @@ class RoomPurchaseCacheTest {
             0,
             stamp,
             (recentPurchaseMonths(CURRENT) + listOfNotNull(extra)).map { month ->
-                PurchaseSyncMonth(month, true, items.filter { YearMonth.from(it.purchasedOn) == month }, emptyList())
+                PurchaseSyncMonth(month, true, items.filter { it.purchasedOn?.let(YearMonth::from) == month }, emptyList())
             },
         )
 

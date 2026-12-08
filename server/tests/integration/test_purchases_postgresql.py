@@ -1550,3 +1550,130 @@ def test_category_rename_serializes_with_purchase_write_and_exchange(
             await engine.dispose()
 
     run(race())
+
+
+def test_planned_purchase_transitions_keep_identity_and_sync_both_sets(
+    purchase_api: PurchaseTestApi,
+) -> None:
+    api = purchase_api
+    admin, member, other = (
+        api.login(account) for account in (DEMO_ADMIN, DEMO_MEMBER, DEMO_OTHER_ADMIN)
+    )
+
+    def sync(previous: PurchaseSyncResponse | None = None) -> PurchaseSyncResponse:
+        cursor = (
+            {
+                "home_id": previous.home_id,
+                "generation": str(previous.generation),
+                "revision": previous.revision,
+            }
+            if previous is not None
+            else None
+        )
+        response = api.client.post(
+            "/purchases/sync",
+            headers=headers(member),
+            json={
+                "include_plans": True,
+                "plans_cursor": cursor,
+                "cursors": [cursor | {"month": row.month} for row in previous.months]
+                if previous is not None and cursor is not None
+                else [],
+            },
+        )
+        assert response.status_code == 200, response.json()
+        return PurchaseSyncResponse.model_validate(response.json())
+
+    empty = sync()
+    assert empty.plans is not None and empty.plans.full and empty.plans.purchases == []
+    form = api.form(admin)
+    payload = {
+        "submission_id": str(api.issue(admin)),
+        "status": "planned",
+        "name": "План покупки для проверки",
+        "amount_kopecks": None,
+        "due_on": "2024-06-01",
+        "category_id": form.categories[0].id,
+        "recipient_id": form.recipients[0].id,
+        "comment": "Сохранить после подтверждения",
+    }
+    assert (
+        api.client.post(
+            "/purchases", headers=headers(admin), json=payload | {"amount_kopecks": -1}
+        ).status_code
+        == 422
+    )
+    response = api.client.post("/purchases", headers=headers(admin), json=payload)
+    assert response.status_code == 200, response.json()
+    plan = PurchaseResponse.model_validate(response.json())
+    assert plan.status == PurchaseStatus.PLANNED and plan.amount_kopecks is None
+    endpoint = f"/purchases/{plan.id}"
+    assert api.client.get(endpoint, headers=headers(admin)).status_code == 404
+    assert (
+        api.client.get(f"{endpoint}?include_plans=true", headers=headers(other)).status_code == 404
+    )
+    created = sync(empty)
+    assert created.plans is not None and created.plans.purchases == [plan]
+
+    member_detail = api.client.get(f"{endpoint}?include_plans=true", headers=headers(member))
+    details = PurchaseDetailsResponse.model_validate(member_detail.json())
+    reference: dict[str, str | int] = {
+        "expected_version": details.version,
+        "expected_generation": str(details.generation),
+    }
+    edit = api.client.post(
+        f"{endpoint}/edit?include_plans=true",
+        headers=headers(member),
+        json=payload | reference | {"submission_id": str(api.issue(member)), "amount_kopecks": 0},
+    )
+    assert edit.status_code == 200, edit.json()
+    edited = PurchaseDetailsResponse.model_validate(edit.json()["details"])
+    assert edited.purchase.status == PurchaseStatus.PLANNED and edited.purchase.amount_kopecks == 0
+    changed = sync(created)
+    assert changed.plans is not None and changed.plans.purchases == [edited.purchase]
+
+    command = reference | {
+        "expected_version": edited.version,
+        "submission_id": str(api.issue(member)),
+        "amount_kopecks": 4321,
+        "purchased_on": HOME_TODAY.isoformat(),
+    }
+    confirmed = api.client.post(f"{endpoint}/confirm", headers=headers(member), json=command)
+    assert confirmed.status_code == 200, confirmed.json()
+    bought = PurchaseDetailsResponse.model_validate(confirmed.json()["details"])
+    assert bought.purchase.id == plan.id and bought.purchase.amount_kopecks == 4321
+    same = api.client.post(
+        f"{endpoint}/confirm",
+        headers=headers(admin),
+        json=command | {"submission_id": str(api.issue(admin))},
+    )
+    assert same.status_code == 200 and same.json()["already_purchased"]
+    conflict = api.client.post(
+        f"{endpoint}/confirm",
+        headers=headers(admin),
+        json=command | {"submission_id": str(api.issue(admin)), "amount_kopecks": 4322},
+    )
+    assert conflict.status_code == 409
+    moved = sync(changed)
+    assert moved.revision == changed.revision + 1
+    assert moved.plans is not None and moved.plans.removed_ids == [plan.id]
+    assert synced_month(moved, "2026-11").purchases == [bought.purchase]
+    assert sum(item.amount_kopecks or 0 for item in api.items(member) if item.id == plan.id) == 4321
+
+    remove_mark = reference | {
+        "expected_version": bought.version,
+        "submission_id": str(api.issue(admin)),
+    }
+    for _ in range(2):
+        response = api.client.post(
+            f"{endpoint}/unconfirm", headers=headers(admin), json=remove_mark
+        )
+        assert response.status_code == 200, response.json()
+        restored = PurchaseDetailsResponse.model_validate(response.json()["details"])
+        assert restored.purchase == plan.model_copy(update={"amount_kopecks": 4321})
+    delta = sync(moved)
+    assert delta.revision == moved.revision + 1
+    assert delta.plans is not None and delta.plans.purchases == [restored.purchase]
+    assert synced_month(delta, "2026-11").removed_ids == [plan.id]
+    assert synced_month(api.sync(member, moved), "2026-11").removed_ids == [plan.id]
+    assert all(item.id != plan.id for item in api.items(member))

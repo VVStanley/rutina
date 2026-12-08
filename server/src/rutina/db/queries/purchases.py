@@ -11,11 +11,12 @@ from rutina.features.homes.models import FamilyCard
 from rutina.features.purchases.models import (
     Category,
     Purchase,
+    PurchasePlanSyncChange,
     PurchaseSubmission,
     PurchaseSyncChange,
     PurchaseSyncState,
 )
-from rutina.features.purchases.types import PurchaseOption
+from rutina.features.purchases.types import PurchaseOption, PurchaseStatus
 
 
 async def reference_options(
@@ -62,7 +63,11 @@ def _select_purchases(home_id: int) -> Select[tuple[Purchase, str, str]]:
 async def list_purchases(
     session: AsyncSession, home_id: int
 ) -> Sequence[tuple[Purchase, str, str | None]]:
-    query = _select_purchases(home_id).order_by(Purchase.purchased_on.desc(), Purchase.id.desc())
+    query = (
+        _select_purchases(home_id)
+        .where(Purchase.status == PurchaseStatus.PURCHASED)
+        .order_by(Purchase.purchased_on.desc(), Purchase.id.desc())
+    )
     return (await session.execute(query)).tuples().all()
 
 
@@ -184,22 +189,95 @@ async def mark_purchase_sync_change(
 async def mark_purchase_category_renamed(
     session: AsyncSession, state: PurchaseSyncState, category_id: int
 ) -> None:
-    rows = select(
+    monthly = select(
         Purchase.home_id,
         cast(func.date_trunc("month", cast(Purchase.purchased_on, DateTime)), Date),
         Purchase.id,
         literal(state.revision),
         literal(False),
-    ).where(Purchase.home_id == state.home_id, Purchase.category_id == category_id)
-    statement = insert(PurchaseSyncChange).from_select(
-        ["home_id", "month", "purchase_id", "revision", "removed"], rows
+    ).where(
+        Purchase.home_id == state.home_id,
+        Purchase.category_id == category_id,
+        Purchase.status == PurchaseStatus.PURCHASED,
+    )
+    month_insert = insert(PurchaseSyncChange).from_select(
+        ["home_id", "month", "purchase_id", "revision", "removed"], monthly
+    )
+    await session.execute(
+        month_insert.on_conflict_do_update(
+            constraint="pk_purchase_sync_changes",
+            set_={
+                "revision": month_insert.excluded.revision,
+                "removed": month_insert.excluded.removed,
+            },
+        )
+    )
+    planned = select(Purchase.home_id, Purchase.id, literal(state.revision), literal(False)).where(
+        Purchase.home_id == state.home_id,
+        Purchase.category_id == category_id,
+        Purchase.status == PurchaseStatus.PLANNED,
+    )
+    plan_insert = insert(PurchasePlanSyncChange).from_select(
+        ["home_id", "purchase_id", "revision", "removed"], planned
+    )
+    await session.execute(
+        plan_insert.on_conflict_do_update(
+            constraint="pk_purchase_plan_sync_changes",
+            set_={
+                "revision": plan_insert.excluded.revision,
+                "removed": plan_insert.excluded.removed,
+            },
+        )
+    )
+
+
+async def mark_purchase_plan_change(
+    session: AsyncSession,
+    state: PurchaseSyncState,
+    purchase_id: int,
+    *,
+    removed: bool,
+) -> None:
+    statement = insert(PurchasePlanSyncChange).values(
+        home_id=state.home_id, purchase_id=purchase_id, revision=state.revision, removed=removed
     )
     await session.execute(
         statement.on_conflict_do_update(
-            constraint="pk_purchase_sync_changes",
+            constraint="pk_purchase_plan_sync_changes",
             set_={"revision": statement.excluded.revision, "removed": statement.excluded.removed},
         )
     )
+
+
+async def planned_purchases(
+    session: AsyncSession, home_id: int, after_revision: int | None
+) -> Sequence[tuple[Purchase, str, str | None]]:
+    query = _select_purchases(home_id).where(Purchase.status == PurchaseStatus.PLANNED)
+    if after_revision is not None:
+        query = query.join(
+            PurchasePlanSyncChange,
+            and_(
+                PurchasePlanSyncChange.home_id == Purchase.home_id,
+                PurchasePlanSyncChange.purchase_id == Purchase.id,
+            ),
+        ).where(
+            PurchasePlanSyncChange.revision > after_revision,
+            PurchasePlanSyncChange.removed.is_(False),
+        )
+    return (await session.execute(query.order_by(Purchase.id))).tuples().all()
+
+
+async def removed_plan_ids(session: AsyncSession, home_id: int, after_revision: int) -> list[int]:
+    query = (
+        select(PurchasePlanSyncChange.purchase_id)
+        .where(
+            PurchasePlanSyncChange.home_id == home_id,
+            PurchasePlanSyncChange.revision > after_revision,
+            PurchasePlanSyncChange.removed.is_(True),
+        )
+        .order_by(PurchasePlanSyncChange.purchase_id)
+    )
+    return list(await session.scalars(query))
 
 
 async def get_purchase(

@@ -5,9 +5,14 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from rutina.errors import ErrorResponse
 from rutina.features.purchases.schemas import (
+    ChangePurchaseStatusRequest,
+    ChangePurchaseStatusResponse,
+    ConfirmPurchaseRequest,
+    CreatePlanRequest,
     CreatePurchaseRequest,
     DeletePurchaseRequest,
     DeletePurchaseResponse,
+    EditPlanRequest,
     EditPurchaseRequest,
     EditPurchaseResponse,
     PurchaseDetailsResponse,
@@ -101,13 +106,17 @@ def build_purchase_router(service: PurchaseService) -> APIRouter:
         },
     )
     async def create_purchase(
-        credentials: Credentials, response: Response, body: CreatePurchaseRequest
+        credentials: Credentials,
+        response: Response,
+        body: CreatePlanRequest | CreatePurchaseRequest,
+        include_plans: bool = False,
     ) -> PurchaseResponse:
         item = await service.create(
             token_from(credentials, response),
             body.submission_id,
             body.draft(),
             category_generation=body.category_generation,
+            include_plans=include_plans,
         )
         return PurchaseResponse.model_validate(item)
 
@@ -116,9 +125,14 @@ def build_purchase_router(service: PurchaseService) -> APIRouter:
         responses={404: {"model": ErrorResponse, "description": "Purchase unavailable"}},
     )
     async def purchase_details(
-        purchase_id: PurchaseId, credentials: Credentials, response: Response
+        purchase_id: PurchaseId,
+        credentials: Credentials,
+        response: Response,
+        include_plans: bool = False,
     ) -> PurchaseDetailsResponse:
-        details = await service.details(token_from(credentials, response), purchase_id)
+        details = await service.details(
+            token_from(credentials, response), purchase_id, include_plans=include_plans
+        )
         return PurchaseDetailsResponse.model_validate(details)
 
     @router.post(
@@ -133,7 +147,8 @@ def build_purchase_router(service: PurchaseService) -> APIRouter:
         purchase_id: PurchaseId,
         credentials: Credentials,
         response: Response,
-        body: EditPurchaseRequest,
+        body: EditPlanRequest | EditPurchaseRequest,
+        include_plans: bool = False,
     ) -> EditPurchaseResponse:
         details = await service.edit(
             token_from(credentials, response),
@@ -142,6 +157,7 @@ def build_purchase_router(service: PurchaseService) -> APIRouter:
             body.expected_version,
             body.draft(),
             expected_generation=body.expected_generation,
+            include_plans=include_plans,
         )
         return EditPurchaseResponse(
             details=PurchaseDetailsResponse.model_validate(details) if details is not None else None
@@ -160,6 +176,7 @@ def build_purchase_router(service: PurchaseService) -> APIRouter:
         credentials: Credentials,
         response: Response,
         body: DeletePurchaseRequest,
+        include_plans: bool = False,
     ) -> DeletePurchaseResponse:
         await service.delete(
             token_from(credentials, response),
@@ -167,7 +184,42 @@ def build_purchase_router(service: PurchaseService) -> APIRouter:
             body.submission_id,
             body.expected_version,
             expected_generation=body.expected_generation,
+            include_plans=include_plans,
         )
         return DeletePurchaseResponse()
+
+    @router.post("/{purchase_id}/confirm")
+    async def confirm_purchase(
+        purchase_id: PurchaseId,
+        credentials: Credentials,
+        response: Response,
+        body: ConfirmPurchaseRequest,
+    ) -> ChangePurchaseStatusResponse:
+        result = await service.transition(
+            token_from(credentials, response),
+            purchase_id,
+            body.submission_id,
+            body.expected_version,
+            body.expected_generation,
+            confirmation=(body.amount_kopecks, body.purchased_on),
+        )
+        return ChangePurchaseStatusResponse.model_validate(result, from_attributes=True)
+
+    @router.post("/{purchase_id}/unconfirm")
+    async def unconfirm_purchase(
+        purchase_id: PurchaseId,
+        credentials: Credentials,
+        response: Response,
+        body: ChangePurchaseStatusRequest,
+    ) -> ChangePurchaseStatusResponse:
+        result = await service.transition(
+            token_from(credentials, response),
+            purchase_id,
+            body.submission_id,
+            body.expected_version,
+            body.expected_generation,
+            confirmation=None,
+        )
+        return ChangePurchaseStatusResponse.model_validate(result, from_attributes=True)
 
     return router

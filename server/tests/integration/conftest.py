@@ -26,6 +26,7 @@ PURCHASE_TABLES = {
     "purchases",
     "purchase_submissions",
     "purchase_sync_changes",
+    "purchase_plan_sync_changes",
     "purchase_sync_state",
 }
 MIGRATION_CLOCK = datetime(2026, 11, 29, tzinfo=UTC)

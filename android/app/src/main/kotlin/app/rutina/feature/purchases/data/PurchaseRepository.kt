@@ -16,6 +16,8 @@ import java.util.UUID
 internal data class ConfirmedPurchase(
     val purchaseId: Long,
     val purchase: Purchase?,
+    val alreadyPurchased: Boolean = false,
+    val details: PurchaseDetails? = null,
 )
 
 internal data class PurchaseOperationResult<out T>(
@@ -216,6 +218,22 @@ internal class PurchaseRepository(
     ) = mutate(expectedHome, onAdmitted, onResult) { access, home ->
         val result = remote.edit(purchaseId, expectedVersion, id, purchase, expectedGeneration)
         finishMutation(access, home, result, missingId = purchaseId) { ConfirmedPurchase(purchaseId, it.details?.purchase) }
+    }
+
+    suspend fun transition(
+        purchaseId: Long,
+        expectedVersion: Long,
+        id: UUID,
+        generation: UUID,
+        confirmation: ConfirmPurchase?,
+        expectedHome: PurchaseHomeAccess,
+        onAdmitted: () -> Unit,
+        onResult: (PurchaseOperationResult<ConfirmedPurchase>) -> Unit,
+    ) = mutate(expectedHome, onAdmitted, onResult) { access, home ->
+        val result = remote.transition(purchaseId, expectedVersion, id, generation, confirmation)
+        finishMutation(access, home, result, missingId = purchaseId) {
+            ConfirmedPurchase(purchaseId, it.details?.purchase, it.alreadyPurchased, it.details)
+        }
     }
 
     suspend fun delete(
