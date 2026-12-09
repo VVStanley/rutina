@@ -2372,7 +2372,11 @@ def test_finance_exact_totals_deltas_and_replay_after_access_revocation(
 
 
 def _sync_with_refunds(
-    api: PurchaseTestApi, token: str, cursor: PurchaseSyncResponse | None = None
+    api: PurchaseTestApi,
+    token: str,
+    cursor: PurchaseSyncResponse | None = None,
+    *,
+    requested_range: tuple[str, str] | None = None,
 ) -> PurchaseSyncResponse:
     positions = (
         [
@@ -2390,10 +2394,94 @@ def _sync_with_refunds(
     response = api.client.post(
         "/purchases/sync",
         headers=headers(token),
-        json={"cursors": positions, "income_cursors": positions, "refund_cursors": positions},
+        json={
+            "cursors": positions,
+            "income_cursors": positions,
+            "refund_cursors": positions,
+            "requested_range": dict(zip(("first", "last"), requested_range, strict=True))
+            if requested_range is not None
+            else None,
+        },
     )
     assert response.status_code == 200, response.json()
     return PurchaseSyncResponse.model_validate(response.json())
+
+
+def test_report_range_exchanges_purchases_and_refunds_with_independent_dates(
+    purchase_api: PurchaseTestApi,
+) -> None:
+    api = purchase_api
+    admin = api.login(DEMO_ADMIN)
+    member = api.login(DEMO_MEMBER)
+    outsider = api.login(DEMO_OTHER_ADMIN)
+    before = _sync_with_refunds(api, admin)
+    category_id = api.form(admin).categories[0].id
+    purchase = api.save(
+        admin,
+        CreatePurchaseRequest(
+            submission_id=api.issue(admin),
+            name="Покупка отчёта",
+            amount_kopecks=10_000,
+            purchased_on=date(2026, 1, 20),
+            category_id=category_id,
+        ),
+    )
+    response = api.client.post(
+        f"/finance/purchases/{purchase.id}/refunds",
+        headers=headers(admin),
+        json={
+            "amount_kopecks": 10_000,
+            "received_on": "2026-02-05",
+            "generation": str(before.generation),
+            "version": 1,
+            "submission_id": str(api.issue(admin)),
+        },
+    )
+    assert response.status_code == 201, response.json()
+    refund_id = response.json()["id"]
+
+    requested = ("2026-01", "2026-12")
+    report = _sync_with_refunds(api, member, requested_range=requested)
+    assert report.time_zone == "Asia/Irkutsk"
+    months = {month.month: month for month in report.months}
+    assert months.keys() == {f"2026-{month:02d}" for month in range(1, 12)}
+    assert [item.id for item in months["2026-01"].purchases] == [purchase.id]
+    assert months["2026-03"].full and not months["2026-03"].purchases
+    assert report.finances is not None and report.finances.refund_months is not None
+    refund_months = {month.month: month for month in report.finances.refund_months}
+    assert refund_months.keys() == months.keys()
+    (refund,) = refund_months["2026-02"].refunds
+    assert (refund.id, refund.purchase_id, refund.category_id) == (
+        refund_id,
+        purchase.id,
+        category_id,
+    )
+    assert not refund_months["2026-01"].refunds
+
+    repeat = _sync_with_refunds(api, member, report, requested_range=requested)
+    assert repeat.revision == report.revision
+    assert all(
+        not month.full and not month.purchases and not month.removed_ids for month in repeat.months
+    )
+    assert repeat.finances is not None and repeat.finances.refund_months is not None
+    assert all(
+        not month.full and not month.refunds and not month.removed_ids
+        for month in repeat.finances.refund_months
+    )
+    outside = _sync_with_refunds(api, outsider, report, requested_range=requested)
+    assert outside.home_id != report.home_id
+    assert all(item.id != purchase.id for month in outside.months for item in month.purchases)
+    assert outside.finances is not None and outside.finances.refund_months is not None
+    assert all(
+        item.id != refund_id for month in outside.finances.refund_months for item in month.refunds
+    )
+    invalid = api.client.post(
+        "/purchases/sync",
+        headers=headers(member),
+        json={"requested_range": {"first": "2026-02", "last": "2026-01"}},
+    )
+    assert invalid.status_code == 422
+    assert "2026-01" not in {month.month for month in _sync_with_refunds(api, member).months}
 
 
 def test_refund_bounds_rights_finances_and_sync(

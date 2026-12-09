@@ -24,6 +24,7 @@ import app.rutina.feature.purchases.data.PurchaseCache
 import app.rutina.feature.purchases.data.PurchaseCacheException
 import app.rutina.feature.purchases.data.PurchaseCachePosition
 import app.rutina.feature.purchases.data.PurchaseDetails
+import app.rutina.feature.purchases.data.PurchaseMonthRange
 import app.rutina.feature.purchases.data.PurchaseOption
 import app.rutina.feature.purchases.data.PurchaseOptions
 import app.rutina.feature.purchases.data.PurchaseOwner
@@ -1713,6 +1714,7 @@ class PurchaseViewModelTest {
             response: PurchaseSyncResponse,
             viewedMonth: YearMonth?,
             now: Instant,
+            viewedRange: PurchaseMonthRange?,
         ) {
             beforeReplace()
             val position =

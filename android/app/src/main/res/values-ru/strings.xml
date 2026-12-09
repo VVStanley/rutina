@@ -230,4 +230,27 @@
     <string name="refund_operation">Возврат: %1$s</string>
     <string name="refund_create_replacement">Создать новую запись</string>
     <string name="refund_removed">Возврат удалён. Сохранить в нём изменения нельзя.</string>
+    <string name="report_open">Посмотреть отчёт</string>
+    <string name="report_title">Отчёт о расходах</string>
+    <string name="report_period">Период</string>
+    <string name="report_month">Месяц</string>
+    <string name="report_year">Год</string>
+    <string name="report_range">Выбрать даты</string>
+    <string name="report_first_date">С</string>
+    <string name="report_last_date">По</string>
+    <string name="report_category">Категория</string>
+    <string name="report_subcategory">Подкатегория</string>
+    <string name="report_recipient">Получатель</string>
+    <string name="report_all_categories">Все категории</string>
+    <string name="report_all_subcategories">Все подкатегории</string>
+    <string name="report_all_recipients">Все получатели</string>
+    <string name="report_family">Семья</string>
+    <string name="report_invalid_period">Укажите год или диапазон, в котором конец не раньше начала.</string>
+    <string name="report_need_connection">Для отчёта за этот период нужна связь. На телефоне есть не все данные.</string>
+    <string name="report_refresh">Обновить отчёт</string>
+    <string name="report_total">Расходы с учётом возвратов</string>
+    <string name="report_refunded">Учтены возвраты за период · %1$s</string>
+    <string name="report_empty">За этот период по выбранным фильтрам покупок и возвратов нет.</string>
+    <string name="report_breakdown">По категориям</string>
+    <string name="report_group">%1$s · %2$s</string>
 </resources>

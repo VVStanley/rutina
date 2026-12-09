@@ -230,4 +230,27 @@
     <string name="refund_operation">Refund: %1$s</string>
     <string name="refund_create_replacement">Create a new entry</string>
     <string name="refund_removed">The refund was deleted. Your changes cannot be saved to it.</string>
+    <string name="report_open">View report</string>
+    <string name="report_title">Spending report</string>
+    <string name="report_period">Period</string>
+    <string name="report_month">Month</string>
+    <string name="report_year">Year</string>
+    <string name="report_range">Choose dates</string>
+    <string name="report_first_date">From</string>
+    <string name="report_last_date">To</string>
+    <string name="report_category">Category</string>
+    <string name="report_subcategory">Subcategory</string>
+    <string name="report_recipient">Recipient</string>
+    <string name="report_all_categories">All categories</string>
+    <string name="report_all_subcategories">All subcategories</string>
+    <string name="report_all_recipients">All recipients</string>
+    <string name="report_family">Family</string>
+    <string name="report_invalid_period">Enter a valid year or a date range with the end on or after the start.</string>
+    <string name="report_need_connection">Connect to load the complete report for this period.</string>
+    <string name="report_refresh">Refresh report</string>
+    <string name="report_total">Spending after refunds</string>
+    <string name="report_refunded">Refunds in this period · %1$s</string>
+    <string name="report_empty">No purchases or refunds match these filters for the selected period.</string>
+    <string name="report_breakdown">By category</string>
+    <string name="report_group">%1$s · %2$s</string>
 </resources>

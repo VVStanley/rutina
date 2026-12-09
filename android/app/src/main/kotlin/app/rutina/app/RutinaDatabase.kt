@@ -27,7 +27,7 @@ import app.rutina.feature.purchases.data.PurchaseSyncPositionRow
         CachedFamilyCard::class, CachedCategory::class, CategorySyncPosition::class,
         FinanceBalanceRow::class, FinanceOperationRow::class, RefundRow::class,
     ],
-    version = 8,
+    version = 10,
     exportSchema = true,
 )
 internal abstract class RutinaDatabase : RoomDatabase() {
@@ -54,9 +54,25 @@ internal abstract class RutinaDatabase : RoomDatabase() {
                     FINANCE_CACHE_MIGRATION,
                     FINANCE_COLUMN_NAMES_MIGRATION,
                     REFUND_CACHE_MIGRATION,
+                    HOME_TIME_ZONE_MIGRATION,
+                    EXPENSE_RECIPIENT_MIGRATION,
                 ).build()
     }
 }
+
+private val EXPENSE_RECIPIENT_MIGRATION =
+    object : Migration(9, 10) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE finance_operations ADD COLUMN recipient_id INTEGER")
+        }
+    }
+
+private val HOME_TIME_ZONE_MIGRATION =
+    object : Migration(8, 9) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE purchase_sync_position ADD COLUMN home_time_zone TEXT")
+        }
+    }
 
 private val REFUND_CACHE_MIGRATION =
     object : Migration(7, 8) {

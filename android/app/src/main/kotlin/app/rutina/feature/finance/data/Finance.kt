@@ -67,6 +67,8 @@ internal data class FinanceExpense(
     val title: String,
     override val date: LocalDate,
     val amount: Long,
+    val categoryId: Long?,
+    val recipientId: Long?,
 ) : FinanceOperation
 
 internal data class FinanceSnapshot(

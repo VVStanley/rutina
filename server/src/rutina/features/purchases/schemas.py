@@ -9,12 +9,14 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    model_validator,
 )
 
 from rutina.features.finance.types import FinanceSync
 from rutina.features.purchases.types import (
     MAX_AMOUNT_KOPECKS,
     PurchaseDraft,
+    PurchaseMonthRange,
     PurchasePlansCursor,
     PurchaseStatus,
     PurchaseSyncCursor,
@@ -197,12 +199,29 @@ class PurchasePlansCursorInput(BaseModel):
         return PurchasePlansCursor(self.home_id, self.generation, self.revision)
 
 
+class PurchaseMonthRangeInput(BaseModel):
+    first: MonthValue
+    last: MonthValue
+
+    @model_validator(mode="after")
+    def ordered(self) -> "PurchaseMonthRangeInput":
+        if self.last < self.first:
+            raise ValueError("last month precedes first month")
+        return self
+
+    def months(self) -> PurchaseMonthRange:
+        return PurchaseMonthRange(
+            date.fromisoformat(f"{self.first}-01"), date.fromisoformat(f"{self.last}-01")
+        )
+
+
 class PurchaseSyncInput(BaseModel):
     cursors: list[PurchaseSyncCursorInput] = Field(
         default_factory=list, max_length=MAX_CALENDAR_MONTHS
     )
     retained_months: list[MonthValue] = Field(default_factory=list, max_length=MAX_CALENDAR_MONTHS)
     requested_month: MonthValue | None = None
+    requested_range: PurchaseMonthRangeInput | None = None
     include_plans: bool = False
     plans_cursor: PurchasePlansCursorInput | None = None
     income_cursors: list[PurchaseSyncCursorInput] | None = Field(
@@ -226,6 +245,7 @@ class PurchaseSyncInput(BaseModel):
             [cursor.cursor() for cursor in self.refund_cursors]
             if self.refund_cursors is not None
             else None,
+            self.requested_range.months() if self.requested_range else None,
         )
 
 
@@ -335,6 +355,7 @@ class PurchaseSyncResponse(BaseModel):
     refreshed_at: datetime
     current_month: MonthValue
     months: list[PurchaseSyncMonthResponse]
+    time_zone: str | None = Field(default=None, exclude_if=lambda value: value is None)
     plans: PurchaseSyncPlansResponse | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -350,6 +371,7 @@ class PurchaseSyncResponse(BaseModel):
             generation=result.generation,
             revision=result.revision,
             refreshed_at=result.refreshed_at,
+            time_zone=result.time_zone,
             finances=FinanceSyncResponse.from_finances(result.finances)
             if result.finances is not None
             else None,

@@ -1,6 +1,7 @@
 package app.rutina.feature.purchases.data
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteException
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -25,6 +26,7 @@ import org.junit.runner.RunWith
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
+import java.time.ZoneId
 import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
@@ -165,6 +167,43 @@ class RoomPurchaseCacheTest {
         }
 
     @Test
+    fun reportViewKeepsSelectedArchiveMonthsAndDoesNotRenewAnotherAccountOrBackgroundExchange() =
+        runBlocking(Dispatchers.IO) {
+            val other = PurchaseOwner(2, OWNER.homeId)
+            val first = CURRENT.minusMonths(5)
+            val last = CURRENT.minusMonths(4)
+            val range = PurchaseMonthRange(first, last)
+            val initial = snapshot(emptyList(), extra = first)
+            val response = initial.copy(months = initial.months + PurchaseSyncMonth(last, true, emptyList(), emptyList()))
+            cache.apply(OWNER, response, null, STAMP, viewedRange = range)
+            cache.apply(other, response, null, STAMP)
+
+            val later = STAMP.plusSeconds(60)
+            cache.apply(OWNER, response.copy(refreshedAt = later), null, later)
+            val original = cache.position(OWNER)
+            assertEquals(listOf(STAMP, STAMP), original.periods.filter { it.month in range }.map { it.lastViewedAt })
+            assertTrue(original.periods.filter { it.month !in range }.all { it.lastViewedAt == null })
+            cache.reportViewed(OWNER, range, UUID.randomUUID(), later)
+            assertEquals(original, cache.position(OWNER))
+            cache.reportViewed(OWNER, range, response.generation, later)
+            assertEquals(
+                listOf(later, later),
+                cache
+                    .position(OWNER)
+                    .periods
+                    .filter { it.month in range }
+                    .map { it.lastViewedAt },
+            )
+            assertTrue(cache.position(other).periods.all { it.lastViewedAt == null })
+
+            val expired = later.plusSeconds(7 * 24 * 60 * 60 + 1L)
+            val position = cache.position(OWNER)
+            assertTrue(position.request(OWNER, true, null, expired).retainedMonths.isEmpty())
+            cache.apply(OWNER, snapshot(emptyList(), expired), null, expired)
+            assertTrue(cache.position(OWNER).periods.none { it.month in range })
+        }
+
+    @Test
     fun plansKeepOlderDeadlinesAndTransitionAcrossBuckets() =
         runBlocking(Dispatchers.IO) {
             val plan = ITEM.copy(amountKopecks = null, purchasedOn = null, dueOn = CURRENT.minusYears(2).atDay(1))
@@ -232,8 +271,11 @@ class RoomPurchaseCacheTest {
             assertEquals(listOf(income), confirmed.incomes)
             assertEquals(false, confirmed.refundsCovered)
             assertEquals(ITEM.amountKopecks, confirmed.expenses.single().amount)
+            assertEquals(ITEM.category.id, confirmed.expenses.single().categoryId)
 
             financeCache.save(OWNER, ITEM.copy(amountKopecks = 400))
+            assertEquals(confirmed, financeCache.read(OWNER).finances)
+            financeCache.remove(OWNER, ITEM.id)
             assertEquals(confirmed, financeCache.read(OWNER).finances)
 
             val weekLater = STAMP.plusSeconds(7 * 24 * 60 * 60)
@@ -330,6 +372,7 @@ class RoomPurchaseCacheTest {
                     .bufferedReader()
                     .use { JSONObject(it.readText()).getJSONObject("database") }
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removeTimeZoneColumn(legacy)
                 legacy.execSQL("DROP TABLE finance_refunds")
                 legacy.execSQL("ALTER TABLE cached_purchases RENAME TO current_purchases")
                 legacy.execSQL("DROP TABLE finance_balance")
@@ -379,6 +422,33 @@ class RoomPurchaseCacheTest {
         }
 
     @Test
+    fun migrationFromEightPreservesTheCursorAndPersistsTheConfirmedTimeZoneAfterExchange() =
+        runBlocking(Dispatchers.IO) {
+            val exchange = snapshot(listOf(ITEM))
+            cache.apply(OWNER, exchange, null, STAMP)
+            val previous = cache.read(OWNER)
+            database.close()
+            context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removeTimeZoneColumn(legacy)
+                legacy.execSQL("DROP TABLE finance_operations")
+                legacy.execSQL(
+                    "CREATE TABLE finance_operations (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, " +
+                        "is_income INTEGER NOT NULL, id INTEGER NOT NULL, month TEXT NOT NULL, operation_epoch_day INTEGER NOT NULL, " +
+                        "amount_kopecks INTEGER NOT NULL, title TEXT, category_id INTEGER, version INTEGER, comment TEXT, " +
+                        "PRIMARY KEY(account_id, home_id, is_income, id))",
+                )
+                legacy.version = 8
+            }
+            openDatabase()
+            assertEquals(previous, cache.read(OWNER))
+            val zone = ZoneId.of("Asia/Irkutsk")
+            cache.apply(OWNER, exchange.copy(homeTimeZone = zone), null, STAMP)
+            database.close()
+            openDatabase()
+            assertEquals(previous.copy(position = previous.position.copy(homeTimeZone = zone)), cache.read(OWNER))
+        }
+
+    @Test
     fun migrationPreservesDownloadedRowsAndLegacyTimestamp() =
         runBlocking(Dispatchers.IO) {
             database.close()
@@ -405,6 +475,18 @@ class RoomPurchaseCacheTest {
             cache.apply(OWNER, snapshot(listOf(ITEM)), null, STAMP)
             assertEquals(listOf(ITEM), cache.read(OWNER).purchases)
         }
+
+    private fun removeTimeZoneColumn(database: SQLiteDatabase) {
+        val columns = "account_id, home_id, current_month, generation, revision, plans_refreshed_at_epoch_ms"
+        database.execSQL("ALTER TABLE purchase_sync_position RENAME TO current_position")
+        database.execSQL(
+            "CREATE TABLE purchase_sync_position (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, " +
+                "current_month TEXT NOT NULL, generation TEXT NOT NULL, revision INTEGER NOT NULL, " +
+                "plans_refreshed_at_epoch_ms INTEGER, PRIMARY KEY(account_id, home_id))",
+        )
+        database.execSQL("INSERT INTO purchase_sync_position ($columns) SELECT $columns FROM current_position")
+        database.execSQL("DROP TABLE current_position")
+    }
 
     private fun snapshot(
         items: List<Purchase>,

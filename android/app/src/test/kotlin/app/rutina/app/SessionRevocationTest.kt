@@ -18,6 +18,7 @@ import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.purchases.data.PurchaseApi
 import app.rutina.feature.purchases.data.PurchaseCache
 import app.rutina.feature.purchases.data.PurchaseCachePosition
+import app.rutina.feature.purchases.data.PurchaseMonthRange
 import app.rutina.feature.purchases.data.PurchaseOption
 import app.rutina.feature.purchases.data.PurchaseOwner
 import app.rutina.feature.purchases.data.PurchaseRemote
@@ -289,6 +290,7 @@ class SessionRevocationTest {
             response: PurchaseSyncResponse,
             viewedMonth: YearMonth?,
             now: Instant,
+            viewedRange: PurchaseMonthRange?,
         ): Unit = onApply()
 
         override suspend fun save(

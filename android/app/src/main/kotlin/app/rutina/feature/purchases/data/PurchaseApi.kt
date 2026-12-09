@@ -20,9 +20,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.time.DateTimeException
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
+import java.time.ZoneId
 import java.time.format.DateTimeParseException
 import java.util.UUID
 
@@ -378,6 +380,7 @@ private fun PurchaseSyncRequest.body(): JSONObject {
         .put("refund_cursors", refundCursors?.let { JSONArray(encode(it)) })
         .put("retained_months", JSONArray(retainedMonths.map(YearMonth::toString)))
         .put("requested_month", requestedMonth?.toString() ?: JSONObject.NULL)
+        .put("requested_range", requestedRange?.let { JSONObject().put("first", it.first.toString()).put("last", it.last.toString()) })
         .put("include_plans", true)
         .put(
             "plans_cursor",
@@ -409,7 +412,18 @@ private fun parseSync(body: JSONObject): PurchaseSyncResponse? {
     if (ids.toSet().size != ids.size) return null
     val finances = if (body.has("finances")) body.optJSONObject("finances")?.let(::parseFinance) ?: return null else null
     if (finances != null && YearMonth.from(finances.balance.today) != currentMonth) return null
-    return PurchaseSyncResponse(homeId, currentMonth, generation, revision, refreshedAt, months, plans, finances)
+    val zone =
+        if (body.has("time_zone")) {
+            val id = body.opt("time_zone") as? String ?: return null
+            try {
+                ZoneId.of(id).takeIf { YearMonth.from(refreshedAt.atZone(it)) == currentMonth } ?: return null
+            } catch (_: DateTimeException) {
+                return null
+            }
+        } else {
+            null
+        }
+    return PurchaseSyncResponse(homeId, currentMonth, generation, revision, refreshedAt, months, plans, finances, zone)
 }
 
 private fun parseFinance(body: JSONObject): FinanceSync? {

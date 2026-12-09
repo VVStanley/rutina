@@ -30,6 +30,8 @@ import app.rutina.R
 import app.rutina.feature.auth.ui.AuthScreen
 import app.rutina.feature.auth.ui.AuthState
 import app.rutina.feature.auth.ui.AuthViewModel
+import app.rutina.feature.finance.ui.ExpenseReportScreen
+import app.rutina.feature.finance.ui.ExpenseReportViewModel
 import app.rutina.feature.finance.ui.FinanceScreen
 import app.rutina.feature.finance.ui.FinanceViewModel
 import app.rutina.feature.finance.ui.RefundScreen
@@ -42,8 +44,10 @@ import app.rutina.feature.purchases.ui.CategoryScreen
 import app.rutina.feature.purchases.ui.CategoryViewModel
 import app.rutina.feature.purchases.ui.PurchaseScreen
 import app.rutina.feature.purchases.ui.PurchaseViewModel
+import java.time.YearMonth
+import java.time.ZoneId
 
-private enum class Section { HOME, PURCHASES, FINANCES }
+private enum class Section { HOME, PURCHASES, FINANCES, REPORT }
 
 class MainActivity : ComponentActivity() {
     private val rutina: RutinaApplication get() = application as RutinaApplication
@@ -54,6 +58,9 @@ class MainActivity : ComponentActivity() {
     }
     private val financeViewModel: FinanceViewModel by viewModels {
         FinanceViewModel.factory(rutina.purchases, categoryViewModel::refreshAfterExchange)
+    }
+    private val reportViewModel: ExpenseReportViewModel by viewModels {
+        ExpenseReportViewModel.factory(rutina.purchases, rutina.categories, rutina.home)
     }
     private val refundViewModel: RefundViewModel by viewModels {
         RefundViewModel.factory(rutina.purchases, categoryViewModel::refreshAfterExchange)
@@ -71,11 +78,21 @@ class MainActivity : ComponentActivity() {
             val home by homeViewModel.state.collectAsStateWithLifecycle()
             val finance by financeViewModel.state.collectAsStateWithLifecycle()
             val refund by refundViewModel.state.collectAsStateWithLifecycle()
+            val report by reportViewModel.state.collectAsStateWithLifecycle()
             var section by rememberSaveable { mutableStateOf(Section.HOME) }
+            var reportOrigin by rememberSaveable { mutableStateOf(Section.HOME) }
+            var reportEntryMonth by rememberSaveable { mutableStateOf<String?>(null) }
             val categories by categoryViewModel.state.collectAsStateWithLifecycle()
             val purchaseAccess by rutina.auth.purchaseHomeAccess.collectAsStateWithLifecycle()
             val sessionAccess by rutina.auth.sessionAccess.collectAsStateWithLifecycle()
             val signedIn = authState == AuthState.SignedIn
+            val timeZone = home.home?.timeZone
+            val homeZone = timeZone?.let(ZoneId::of)
+            val openReport: (YearMonth?) -> Unit = { month ->
+                reportOrigin = section
+                reportEntryMonth = month?.toString()
+                section = Section.REPORT
+            }
             val visibleCategories =
                 signedIn && !purchaseAccess.blocked && sessionAccess.rejection == null &&
                     categories.epoch === purchaseAccess.epoch && categories.session === sessionAccess
@@ -112,6 +129,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
             LaunchedEffect(signedIn, purchaseAccess.epoch, sessionAccess) { refundViewModel.close() }
+            LaunchedEffect(signedIn, purchaseAccess.epoch, sessionAccess) {
+                if (!signedIn || purchaseAccess.blocked || sessionAccess.rejection != null) {
+                    reportViewModel.close()
+                    if (section == Section.REPORT) section = Section.HOME
+                }
+            }
             LaunchedEffect(refund?.saved) {
                 if (refund?.saved == true) {
                     if (section == Section.PURCHASES) {
@@ -155,8 +178,38 @@ class MainActivity : ComponentActivity() {
                         CategoryScreen(categories, home.home?.canManage == true, categoryViewModel)
                     }
 
+                    section == Section.REPORT && !purchaseAccess.blocked && sessionAccess.rejection == null -> {
+                        val activeReport = report
+                        if (activeReport == null) {
+                            LinearProgressIndicator()
+                            LaunchedEffect(Unit) { reportViewModel.open(reportEntryMonth?.let(YearMonth::parse), homeZone) }
+                        } else {
+                            val refresh = { reportViewModel.refresh(homeZone) }
+                            LaunchedEffect(Unit) { refresh() }
+                            LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refresh() }
+                            ExpenseReportScreen(
+                                activeReport,
+                                timeZone,
+                                updateSelection = { reportViewModel.select(it, homeZone) },
+                                updateFilter = { reportViewModel.filter(it, homeZone) },
+                                refresh = refresh,
+                                close = {
+                                    reportViewModel.close()
+                                    section = reportOrigin
+                                },
+                            )
+                        }
+                    }
+
                     section == Section.FINANCES && !purchaseAccess.blocked && sessionAccess.rejection == null -> {
-                        FinanceScreen(finance, financeViewModel, catalog, categoryViewModel::open, refundViewModel::openRefund) {
+                        FinanceScreen(
+                            finance,
+                            financeViewModel,
+                            catalog,
+                            categoryViewModel::open,
+                            refundViewModel::openRefund,
+                            openReport,
+                        ) {
                             section = Section.HOME
                         }
                     }
@@ -176,6 +229,7 @@ class MainActivity : ComponentActivity() {
                             Button(onClick = { section = Section.FINANCES }) {
                                 Text(stringResource(R.string.finance_title))
                             }
+                            Button(onClick = { openReport(null) }) { Text(stringResource(R.string.report_open)) }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 TextButton(onClick = { section = Section.PURCHASES }) {
                                     Text(stringResource(R.string.finance_purchases))

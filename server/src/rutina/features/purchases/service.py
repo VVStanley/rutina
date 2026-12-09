@@ -192,7 +192,7 @@ class PurchaseService:
 
     async def sync(self, token: str | None, request: PurchaseSyncRequest) -> PurchaseSyncResult:
         async with connect(self._sessions) as session, session.begin():
-            account, _, time_zone = await self._access(session, token, lock_home=True)
+            account, starts_on, time_zone = await self._access(session, token, lock_home=True)
             state = await lock_purchase_sync_state(session, account.home_id)
             refreshed_at = self._clock()
             current = refreshed_at.astimezone(time_zone).date().replace(day=1)
@@ -202,6 +202,14 @@ class PurchaseService:
             months.update(month for month in request.retained_months if month < earliest)
             if request.requested_month is not None and request.requested_month < earliest:
                 months.add(request.requested_month)
+            if request.requested_range is not None:
+                first = max(request.requested_range.first, starts_on.replace(day=1))
+                archive_month = min(request.requested_range.last, earliest)
+                while archive_month > first:
+                    months.add(archive_month)
+                    archive_month = previous_month(archive_month)
+                if archive_month == first:
+                    months.add(first)
             cursors = request.cursors
             if request.refund_cursors is not None:
                 refund_months = {cursor.month for cursor in request.refund_cursors}
@@ -262,6 +270,7 @@ class PurchaseService:
                 results,
                 plans,
                 finances,
+                time_zone.key,
             )
 
     async def details(

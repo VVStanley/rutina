@@ -3,6 +3,7 @@ package app.rutina.feature.purchases.data
 import app.rutina.feature.finance.data.FinanceSync
 import java.time.Instant
 import java.time.YearMonth
+import java.time.ZoneId
 import java.util.UUID
 
 internal data class PurchaseSyncCursor(
@@ -18,6 +19,18 @@ internal data class PurchasePlansCursor(
     val revision: Long,
 )
 
+internal data class PurchaseMonthRange(
+    val first: YearMonth,
+    val last: YearMonth,
+) {
+    operator fun contains(month: YearMonth): Boolean = month in first..last
+
+    fun months(
+        accountingStart: YearMonth,
+        current: YearMonth,
+    ): Sequence<YearMonth> = generateSequence(maxOf(first, accountingStart)) { it.plusMonths(1) }.takeWhile { it <= minOf(last, current) }
+}
+
 internal data class PurchaseSyncRequest(
     val cursors: List<PurchaseSyncCursor>,
     val retainedMonths: List<YearMonth>,
@@ -25,6 +38,7 @@ internal data class PurchaseSyncRequest(
     val plansCursor: PurchasePlansCursor? = null,
     val incomeCursors: List<PurchaseSyncCursor>? = null,
     val refundCursors: List<PurchaseSyncCursor>? = null,
+    val requestedRange: PurchaseMonthRange? = null,
 ) {
     fun accepts(
         response: PurchaseSyncResponse,
@@ -37,11 +51,19 @@ internal data class PurchaseSyncRequest(
             return false
         }
         val current = response.currentMonth
+        val finance = response.finances
+        val rangeMonths =
+            if (requestedRange == null) {
+                emptyList()
+            } else {
+                val balance = finance?.balance ?: return false
+                if (finance.refundMonths == null || YearMonth.from(balance.today) != current) return false
+                requestedRange.months(YearMonth.from(balance.startsOn), current).toList()
+            }
         val expected =
             recentPurchaseMonths(current) + retainedMonths.filter { it <= current } +
-                listOfNotNull(requestedMonth?.takeIf { it <= current })
+                listOfNotNull(requestedMonth?.takeIf { it <= current }) + rangeMonths
         val known = cursors.associateBy(PurchaseSyncCursor::month)
-        val finance = response.finances
         if (incomeCursors != null) {
             if (finance == null || finance.months.map { it.month }.toSet() != expected ||
                 finance.months.size != expected.size
@@ -100,6 +122,7 @@ internal data class PurchaseSyncResponse(
     val months: List<PurchaseSyncMonth>,
     val plans: PurchaseSyncPlans? = null,
     val finances: FinanceSync? = null,
+    val homeTimeZone: ZoneId? = null,
 )
 
 internal data class PurchasePeriod(
@@ -117,22 +140,29 @@ internal data class PurchaseCachePosition(
     val financeEnabled: Boolean = false,
     val financeCovered: Boolean = false,
     val refundsCovered: Boolean = false,
+    val homeTimeZone: ZoneId? = null,
+    val monthsWithoutExpenseCategories: Set<YearMonth> = emptySet(),
 ) {
     fun request(
         owner: PurchaseOwner,
         allowDelta: Boolean,
         requestedMonth: YearMonth?,
         now: Instant,
+        requestedRange: PurchaseMonthRange? = null,
     ): PurchaseSyncRequest {
         val recent = currentMonth?.let(::recentPurchaseMonths).orEmpty()
         val retained =
             periods.filter { period ->
                 period.month == requestedMonth || period.lastViewedAt?.isAfter(now.minusSeconds(ARCHIVE_LIFETIME_SECONDS)) == true
             }
-        val covered = periods.filter { it.month in recent } + retained
+        val covered = periods.filter { it.month in recent || requestedRange?.contains(it.month) == true } + retained
         val cursors =
             if (allowDelta && generation != null && revision != null && (!financeEnabled || financeCovered)) {
-                covered.distinctBy(PurchasePeriod::month).map { PurchaseSyncCursor(owner.homeId, it.month, generation, revision) }
+                covered
+                    .distinctBy(PurchasePeriod::month)
+                    .filterNot {
+                        requestedRange?.contains(it.month) == true && it.month in monthsWithoutExpenseCategories
+                    }.map { PurchaseSyncCursor(owner.homeId, it.month, generation, revision) }
             } else {
                 emptyList()
             }
@@ -142,6 +172,7 @@ internal data class PurchaseCachePosition(
             refundCursors = (if (refundsCovered) cursors else emptyList()).takeIf { financeEnabled },
             retainedMonths = retained.map(PurchasePeriod::month),
             requestedMonth = requestedMonth,
+            requestedRange = requestedRange,
             plansCursor =
                 if (allowDelta && generation != null && revision != null && plansRefreshedAt != null) {
                     PurchasePlansCursor(owner.homeId, generation, revision)

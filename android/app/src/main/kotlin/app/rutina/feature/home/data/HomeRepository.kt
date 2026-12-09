@@ -5,6 +5,8 @@ import app.rutina.feature.auth.data.LocalSession
 import app.rutina.feature.auth.data.PurchaseAccessEpoch
 import app.rutina.feature.auth.data.PurchaseHomeAccess
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal interface HomeData {
     suspend fun state(): HomeResult<ConfirmedHome>
@@ -18,6 +20,8 @@ internal interface HomeData {
     suspend fun cachedFamily(): List<FamilyCard>
 
     suspend fun refreshFamily(home: ConfirmedHome): HomeResult<List<FamilyCard>>
+
+    suspend fun refreshReportFamily(epoch: PurchaseAccessEpoch): HomeResult<List<FamilyCard>>
 }
 
 internal data class ConfirmedHome(
@@ -34,6 +38,8 @@ internal class HomeRepository(
     private val blockPurchases: (String) -> Unit,
     private val logError: () -> Unit,
 ) : HomeData {
+    private val familyRefresh = Mutex()
+
     override suspend fun state(): HomeResult<ConfirmedHome> = readState(api::state)
 
     override suspend fun setup(amount: Long): HomeResult<ConfirmedHome> = readState { api.setup(it, amount) }
@@ -67,12 +73,22 @@ internal class HomeRepository(
         }
     }
 
-    override suspend fun refreshFamily(home: ConfirmedHome): HomeResult<List<FamilyCard>> {
+    override suspend fun refreshFamily(home: ConfirmedHome): HomeResult<List<FamilyCard>> =
+        familyRefresh.withLock { loadFamily(home.epoch, home.state.accountingStartsOn != null) }
+
+    override suspend fun refreshReportFamily(epoch: PurchaseAccessEpoch): HomeResult<List<FamilyCard>> =
+        familyRefresh.withLock {
+            if (homeAccess.value.blocked) HomeResult.Unavailable else loadFamily(epoch, cacheOffline = true)
+        }
+
+    private suspend fun loadFamily(
+        epoch: PurchaseAccessEpoch,
+        cacheOffline: Boolean,
+    ): HomeResult<List<FamilyCard>> {
         val current = session() ?: return HomeResult.Unavailable
         val accountId = current.accountId ?: return HomeResult.Unavailable
         val homeId = current.homeId ?: return HomeResult.Unavailable
         val token = current.token ?: return HomeResult.Unavailable
-        val epoch = home.epoch
         if (homeAccess.value.epoch !== epoch) return HomeResult.Unavailable
         val result = api.family(token)
         if (session()?.token != token) return HomeResult.Unavailable
@@ -80,7 +96,7 @@ internal class HomeRepository(
             if (homeAccess.value.epoch !== epoch) return HomeResult.Unavailable
             try {
                 cache.replaceCards(accountId, homeId, result.value.map { it.cached(accountId, homeId) })
-                if (home.state.accountingStartsOn != null) allowOfflineFamily(current, epoch)
+                if (cacheOffline) allowOfflineFamily(current, epoch)
             } catch (_: SQLiteException) {
                 logError()
             }

@@ -102,6 +102,12 @@ class PurchaseSyncCursor:
 
 
 @dataclass(frozen=True, slots=True)
+class PurchaseMonthRange:
+    first: date
+    last: date
+
+
+@dataclass(frozen=True, slots=True)
 class PurchaseSyncRequest:
     cursors: list[PurchaseSyncCursor]
     retained_months: list[date]
@@ -110,6 +116,7 @@ class PurchaseSyncRequest:
     plans_cursor: PurchasePlansCursor | None = None
     income_cursors: list[PurchaseSyncCursor] | None = None
     refund_cursors: list[PurchaseSyncCursor] | None = None
+    requested_range: PurchaseMonthRange | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,3 +144,4 @@ class PurchaseSyncResult:
     months: list[PurchaseSyncMonth]
     plans: PurchaseSyncPlans | None = None
     finances: FinanceSync | None = None
+    time_zone: str | None = None

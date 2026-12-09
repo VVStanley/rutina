@@ -16,6 +16,7 @@ import app.rutina.feature.finance.data.read
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
+import java.time.ZoneId
 import java.util.UUID
 
 internal data class PurchaseOwner(
@@ -44,6 +45,7 @@ internal interface PurchaseCache {
         response: PurchaseSyncResponse,
         viewedMonth: YearMonth?,
         now: Instant,
+        viewedRange: PurchaseMonthRange? = null,
     )
 
     suspend fun viewed(
@@ -51,6 +53,17 @@ internal interface PurchaseCache {
         month: YearMonth,
         now: Instant,
     )
+
+    suspend fun reportViewed(
+        owner: PurchaseOwner,
+        range: PurchaseMonthRange,
+        generation: UUID?,
+        now: Instant,
+    ) {
+        val position = position(owner)
+        if (generation == null || position.generation != generation) return
+        position.periods.filter { it.month in range }.forEach { viewed(owner, it.month, now) }
+    }
 
     suspend fun save(
         owner: PurchaseOwner,
@@ -106,6 +119,7 @@ internal data class PurchaseSyncPositionRow(
     val generation: String,
     val revision: Long,
     @ColumnInfo(name = "plans_refreshed_at_epoch_ms") val plansRefreshedAtEpochMs: Long? = null,
+    @ColumnInfo(name = "home_time_zone") val homeTimeZone: String? = null,
 )
 
 @Entity(tableName = "purchase_sync_periods", primaryKeys = ["account_id", "home_id", "month"])
@@ -194,6 +208,18 @@ internal interface PurchaseCacheQueries {
     )
 
     @Query(
+        "UPDATE purchase_sync_periods SET last_viewed_at_epoch_ms = :stamp " +
+            "WHERE account_id = :accountId AND home_id = :homeId AND month BETWEEN :first AND :last",
+    )
+    suspend fun rangeViewed(
+        accountId: Long,
+        homeId: Long,
+        first: String,
+        last: String,
+        stamp: Long,
+    )
+
+    @Query(
         "DELETE FROM cached_purchases WHERE account_id = :accountId AND home_id = :homeId " +
             "AND purchased_on_epoch_day >= :start AND purchased_on_epoch_day < :end",
     )
@@ -273,7 +299,13 @@ internal class RoomPurchaseCache(
             }
         }
 
-    override suspend fun position(owner: PurchaseOwner): PurchaseCachePosition = access { database.withTransaction { readPosition(owner) } }
+    override suspend fun position(owner: PurchaseOwner): PurchaseCachePosition =
+        access {
+            database.withTransaction {
+                val legacyMonths = finance?.monthsWithoutExpenseCategories(owner.accountId, owner.homeId).orEmpty()
+                readPosition(owner).copy(monthsWithoutExpenseCategories = legacyMonths.map(YearMonth::parse).toSet())
+            }
+        }
 
     private suspend fun readPosition(owner: PurchaseOwner): PurchaseCachePosition {
         val position = queries.position(owner.accountId, owner.homeId) ?: return PurchaseCachePosition(financeEnabled = finance != null)
@@ -287,6 +319,7 @@ internal class RoomPurchaseCache(
             financeEnabled = finance != null,
             financeCovered = balance?.generation == position.generation,
             refundsCovered = balance?.refundsCovered == true && balance.generation == position.generation,
+            homeTimeZone = position.homeTimeZone?.let(ZoneId::of),
         )
     }
 
@@ -295,6 +328,7 @@ internal class RoomPurchaseCache(
         response: PurchaseSyncResponse,
         viewedMonth: YearMonth?,
         now: Instant,
+        viewedRange: PurchaseMonthRange?,
     ) = access {
         database.withTransaction {
             val position = readPosition(owner)
@@ -332,7 +366,12 @@ internal class RoomPurchaseCache(
             queries.recordPeriods(
                 response.months.map { period ->
                     val month = period.month
-                    val viewed = if (month == viewedMonth && month !in recent) now else previous[month]?.lastViewedAt
+                    val viewed =
+                        if (month !in recent && (month == viewedMonth || viewedRange?.contains(month) == true)) {
+                            now
+                        } else {
+                            previous[month]?.lastViewedAt
+                        }
                     PurchasePeriodRow(
                         owner.accountId,
                         owner.homeId,
@@ -350,6 +389,7 @@ internal class RoomPurchaseCache(
                     response.generation.toString(),
                     response.revision,
                     response.refreshedAt.toEpochMilli().takeIf { plans != null },
+                    (response.homeTimeZone ?: position.homeTimeZone)?.id,
                 ),
             )
         }
@@ -364,6 +404,23 @@ internal class RoomPurchaseCache(
             val position = readPosition(owner)
             val current = position.currentMonth ?: return@withTransaction
             if (month < current.minusMonths(2)) queries.viewed(owner.accountId, owner.homeId, month.toString(), now.toEpochMilli())
+        }
+    }
+
+    override suspend fun reportViewed(
+        owner: PurchaseOwner,
+        range: PurchaseMonthRange,
+        generation: UUID?,
+        now: Instant,
+    ) = access {
+        database.withTransaction {
+            val position = readPosition(owner)
+            val current = position.currentMonth ?: return@withTransaction
+            if (position.generation != generation) return@withTransaction
+            val last = minOf(range.last, current.minusMonths(3))
+            if (last >= range.first) {
+                queries.rangeViewed(owner.accountId, owner.homeId, range.first.toString(), last.toString(), now.toEpochMilli())
+            }
         }
     }
 

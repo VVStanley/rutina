@@ -55,6 +55,7 @@ internal fun FinanceScreen(
     catalog: CategoryCatalog?,
     openCategories: () -> Unit,
     openRefund: ((Refund, FinanceSnapshot) -> Unit)? = null,
+    openReport: ((YearMonth?) -> Unit)? = null,
     close: () -> Unit,
 ) {
     val back = { if (!viewModel.back()) close() }
@@ -100,7 +101,7 @@ internal fun FinanceScreen(
             }
 
             else -> {
-                item { FinanceOverview(state, viewModel, openCategories) }
+                item { FinanceOverview(state, viewModel, openCategories, openReport) }
                 val finance = state.finance
                 val month = state.month
                 if (finance != null && month != null && state.hasMonthOperations) {
@@ -174,6 +175,7 @@ private fun FinanceOverview(
     state: FinanceUiState,
     viewModel: FinanceViewModel,
     openCategories: () -> Unit,
+    openReport: ((YearMonth?) -> Unit)?,
 ) {
     val balance = state.finance?.balance
     if (balance != null) {
@@ -200,6 +202,9 @@ private fun FinanceOverview(
         }
         Button(onClick = { viewModel.editIncome(null) }, enabled = state.online && !state.busy) {
             Text(stringResource(R.string.finance_add_income))
+        }
+        if (openReport != null) {
+            Button(onClick = { openReport(state.month) }) { Text(stringResource(R.string.report_open)) }
         }
         TextButton(onClick = openCategories, enabled = !state.busy) { Text(stringResource(R.string.finance_categories)) }
     }
@@ -429,7 +434,7 @@ private fun FinanceConfirm(
 }
 
 @Composable
-private fun money(amount: BigInteger): String =
+internal fun money(amount: BigInteger): String =
     NumberFormat
         .getCurrencyInstance(LocalConfiguration.current.locales[0])
         .apply {

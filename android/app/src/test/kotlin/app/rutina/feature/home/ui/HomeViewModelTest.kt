@@ -182,6 +182,8 @@ class HomeViewModelTest {
             familyReads++
             return familyResult
         }
+
+        override suspend fun refreshReportFamily(epoch: PurchaseAccessEpoch): HomeResult<List<FamilyCard>> = familyResult
     }
 
     private companion object {

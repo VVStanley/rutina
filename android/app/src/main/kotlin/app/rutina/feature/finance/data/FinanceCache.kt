@@ -38,6 +38,7 @@ internal data class FinanceOperationRow(
     @ColumnInfo(name = "category_id") val categoryId: Long?,
     val version: Long?,
     val comment: String?,
+    @ColumnInfo(name = "recipient_id") val recipientId: Long? = null,
 )
 
 @Entity(tableName = "finance_refunds", primaryKeys = ["account_id", "home_id", "id"])
@@ -86,6 +87,15 @@ internal interface FinanceCache {
         account: Long,
         home: Long,
     ): List<FinanceOperationRow>
+
+    @Query(
+        "SELECT DISTINCT month FROM finance_operations WHERE account_id = :account AND home_id = :home " +
+            "AND is_income = 0 AND category_id IS NULL",
+    )
+    suspend fun monthsWithoutExpenseCategories(
+        account: Long,
+        home: Long,
+    ): List<String>
 
     @Query("DELETE FROM finance_operations WHERE account_id = :account AND home_id = :home AND month = :month")
     suspend fun clearMonth(
@@ -167,7 +177,7 @@ internal suspend fun FinanceCache.read(owner: PurchaseOwner): FinanceSnapshot? {
             Income(it.id, it.amount, LocalDate.ofEpochDay(it.epochDay), checkNotNull(it.categoryId), it.comment, checkNotNull(it.version))
         },
         rows.filterNot(FinanceOperationRow::income).map {
-            FinanceExpense(it.id, checkNotNull(it.title), LocalDate.ofEpochDay(it.epochDay), it.amount)
+            FinanceExpense(it.id, checkNotNull(it.title), LocalDate.ofEpochDay(it.epochDay), it.amount, it.categoryId, it.recipientId)
         },
         refunds(owner.accountId, owner.homeId).map(RefundRow::refund),
         balance.refundsCovered,
@@ -220,9 +230,10 @@ internal suspend fun FinanceCache.applyExchange(
                         checkNotNull(it.purchasedOn).toEpochDay(),
                         checkNotNull(it.amountKopecks),
                         it.name,
+                        it.category.id,
                         null,
                         null,
-                        null,
+                        it.recipient?.id,
                     )
                 }
             },

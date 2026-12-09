@@ -45,6 +45,7 @@ internal class PurchaseRepository(
         val access: LocalSession,
         val homeEpoch: PurchaseAccessEpoch,
         val month: YearMonth?,
+        val range: PurchaseMonthRange?,
         val result: PurchaseResult<Unit>,
     )
 
@@ -52,6 +53,7 @@ internal class PurchaseRepository(
         loadCached: Boolean,
         onCached: (PurchaseSnapshot) -> Unit,
         requestedMonth: YearMonth? = null,
+        requestedRange: PurchaseMonthRange? = null,
         onResult: (PurchaseOperationResult<PurchaseSnapshot>) -> Unit,
     ) {
         val observed = completedRefresh
@@ -70,11 +72,12 @@ internal class PurchaseRepository(
             }
             val shared =
                 completedRefresh?.takeIf {
-                    it !== observed && it.access.matches(access) && it.homeEpoch === expectedHome.epoch && it.month == requestedMonth
+                    it !== observed && it.access.matches(access) && it.homeEpoch === expectedHome.epoch &&
+                        it.month == requestedMonth && it.range == requestedRange
                 }
             val result =
-                shared?.result ?: synchronize(access, expectedHome, requestedMonth).also {
-                    completedRefresh = CompletedRefresh(access, expectedHome.epoch, requestedMonth, it)
+                shared?.result ?: synchronize(access, expectedHome, requestedMonth, requestedRange).also {
+                    completedRefresh = CompletedRefresh(access, expectedHome.epoch, requestedMonth, requestedRange, it)
                 }
             val snapshot: PurchaseResult<PurchaseSnapshot> =
                 when (result) {
@@ -103,6 +106,32 @@ internal class PurchaseRepository(
         }
     }
 
+    suspend fun reportViewed(
+        range: PurchaseMonthRange,
+        snapshot: PurchaseSnapshot,
+        home: PurchaseHomeAccess,
+    ) {
+        ordered<Unit>(onResult = {}, initiatedHome = home) { access, _ ->
+            if (access.offlineAllowed && !home.blocked) {
+                cacheOperation("report_viewed") {
+                    cache.reportViewed(access.owner(), range, snapshot.position.generation, now())
+                }
+            }
+            PurchaseOperationResult(PurchaseResult.Success(Unit))
+        }
+    }
+
+    suspend fun cachedReportMonth(): YearMonth? {
+        var month: YearMonth? = null
+        ordered<YearMonth>(onResult = { month = (it.result as? PurchaseResult.Success)?.value }) { access, home ->
+            val position =
+                if (access.offlineAllowed && !home.blocked) cacheOperation("position") { cache.position(access.owner()) } else null
+            val current = position?.homeTimeZone?.let { YearMonth.from(now().atZone(it)) } ?: position?.currentMonth
+            PurchaseOperationResult(current?.let { PurchaseResult.Success(it) } ?: PurchaseResult.Unavailable)
+        }
+        return month
+    }
+
     suspend fun retryBackgroundRefresh(retryAfterSync: suspend (PurchaseSnapshot) -> Boolean = { false }): Boolean {
         if (session() == null) return false
         var result: PurchaseResult<PurchaseSnapshot> = PurchaseResult.Unavailable
@@ -118,17 +147,18 @@ internal class PurchaseRepository(
         access: LocalSession,
         expectedHome: PurchaseHomeAccess,
         requestedMonth: YearMonth?,
+        requestedRange: PurchaseMonthRange? = null,
     ): PurchaseResult<Unit> {
         val owner = access.owner()
         val position = cacheOperation("position") { cache.position(owner) } ?: return PurchaseResult.Unavailable
-        val request = position.request(owner, access.offlineAllowed && !expectedHome.blocked, requestedMonth, now())
+        val request = position.request(owner, access.offlineAllowed && !expectedHome.blocked, requestedMonth, now(), requestedRange)
         val result = remote.sync(request)
         if (!isCurrent(access)) return PurchaseResult.Unavailable
         return when (result) {
             is PurchaseResult.Success -> {
                 if (homeAccess.value !== expectedHome) return PurchaseResult.Unavailable
                 if (!request.accepts(result.value, owner.homeId)) return PurchaseResult.Unknown
-                val applied = cacheOperation("apply") { cache.apply(owner, result.value, requestedMonth, now()) } != null
+                val applied = cacheOperation("apply") { cache.apply(owner, result.value, requestedMonth, now(), requestedRange) } != null
                 if (applied && setOfflineAccess(access, true, expectedHome)) PurchaseResult.Success(Unit) else PurchaseResult.Unavailable
             }
 
