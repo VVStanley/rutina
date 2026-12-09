@@ -46,7 +46,7 @@ from rutina.features.homes.models import FamilyCard
 from rutina.features.purchases import categories as category_service
 from rutina.features.purchases import service as purchase_service
 from rutina.features.purchases.categories import CategoryService, ChangeCategory, CreateCategory
-from rutina.features.purchases.category_router import MutationResponse, SyncResponse
+from rutina.features.purchases.category_router import MutationResponse
 from rutina.features.purchases.demo_data import DEMO_ACCOUNTING_START, seed_demo_purchases
 from rutina.features.purchases.errors import (
     CategoryHasChildrenError,
@@ -64,6 +64,7 @@ from rutina.features.purchases.models import (
     PurchaseSyncState,
 )
 from rutina.features.purchases.schemas import (
+    CategorySyncResponse,
     CreatePurchaseRequest,
     EditPurchaseRequest,
     EditPurchaseResponse,
@@ -1318,14 +1319,14 @@ def test_categories_access_retries_and_purchase_sync(
         api.login(account) for account in (DEMO_ADMIN, DEMO_MEMBER, DEMO_OTHER_ADMIN)
     )
 
-    def sync(token: str, previous: SyncResponse | None = None) -> SyncResponse:
+    def sync(token: str, previous: CategorySyncResponse | None = None) -> CategorySyncResponse:
         response = api.client.post(
             "/categories/sync",
             headers=headers(token),
             json={"cursor": previous.cursor.model_dump(mode="json")} if previous else {},
         )
         assert response.status_code == 200, response.json()
-        return SyncResponse.model_validate(response.json())
+        return CategorySyncResponse.model_validate(response.json())
 
     def change(token: str, **fields: str | int | None) -> Response:
         if "submission_id" not in fields:
@@ -2377,6 +2378,7 @@ def _sync_with_refunds(
     cursor: PurchaseSyncResponse | None = None,
     *,
     requested_range: tuple[str, str] | None = None,
+    include_categories: bool = False,
 ) -> PurchaseSyncResponse:
     positions = (
         [
@@ -2391,18 +2393,21 @@ def _sync_with_refunds(
         if cursor is not None
         else []
     )
-    response = api.client.post(
-        "/purchases/sync",
-        headers=headers(token),
-        json={
-            "cursors": positions,
-            "income_cursors": positions,
-            "refund_cursors": positions,
-            "requested_range": dict(zip(("first", "last"), requested_range, strict=True))
-            if requested_range is not None
-            else None,
-        },
-    )
+    payload: dict[str, object] = {
+        "cursors": positions,
+        "income_cursors": positions,
+        "refund_cursors": positions,
+        "requested_range": dict(zip(("first", "last"), requested_range, strict=True))
+        if requested_range is not None
+        else None,
+    }
+    if include_categories:
+        payload["categories"] = {
+            "cursor": cursor.categories.cursor.model_dump(mode="json")
+            if cursor is not None and cursor.categories is not None
+            else None
+        }
+    response = api.client.post("/purchases/sync", headers=headers(token), json=payload)
     assert response.status_code == 200, response.json()
     return PurchaseSyncResponse.model_validate(response.json())
 
@@ -2482,6 +2487,114 @@ def test_report_range_exchanges_purchases_and_refunds_with_independent_dates(
     )
     assert invalid.status_code == 422
     assert "2026-01" not in {month.month for month in _sync_with_refunds(api, member).months}
+
+
+def test_joint_exchange_moves_a_purchase_and_refund_with_category_removal(
+    purchase_api: PurchaseTestApi,
+) -> None:
+    api = purchase_api
+    admin, member, other = (
+        api.login(account) for account in (DEMO_ADMIN, DEMO_MEMBER, DEMO_OTHER_ADMIN)
+    )
+
+    def mutate_category(**fields: str | int) -> Response:
+        return api.client.post(
+            "/categories/mutations",
+            headers=headers(admin),
+            json={"submission_id": str(api.issue(admin)), **fields},
+        )
+
+    created = mutate_category(action="create", name="Старая категория отчёта")
+    assert created.status_code == 200, created.json()
+    old_category = MutationResponse.model_validate(created.json()).id
+    new_category = api.form(admin).categories[0].id
+    assert new_category != old_category
+    purchase = api.save(
+        admin,
+        CreatePurchaseRequest(
+            submission_id=api.issue(admin),
+            name="Расход с изменившейся категорией",
+            amount_kopecks=1_000,
+            purchased_on=HOME_TODAY - timedelta(days=31),
+            category_id=old_category,
+        ),
+    )
+    before_refund = _sync_with_refunds(api, admin)
+    assert before_refund.categories is None
+    created_refund = api.client.post(
+        f"/finance/purchases/{purchase.id}/refunds",
+        headers=headers(admin),
+        json={
+            "submission_id": str(api.issue(admin)),
+            "generation": str(before_refund.generation),
+            "version": 1,
+            "amount_kopecks": 300,
+            "received_on": HOME_TODAY.isoformat(),
+        },
+    )
+    assert created_refund.status_code == 201, created_refund.json()
+    refund_id = created_refund.json()["id"]
+    old = _sync_with_refunds(api, member, include_categories=True)
+    assert old.categories is not None and old.categories.full
+    assert old.categories.cursor.revision == old.revision
+    assert old_category in {row.id for row in old.categories.categories}
+    assert (
+        next(
+            row.category.id
+            for bucket in old.months
+            for row in bucket.purchases
+            if row.id == purchase.id
+        )
+        == old_category
+    )
+
+    assert purchase.purchased_on is not None
+    edit = EditPurchaseRequest(
+        submission_id=api.issue(admin),
+        generation=old.generation,
+        expected_version=2,
+        name=purchase.name,
+        amount_kopecks=1_000,
+        purchased_on=purchase.purchased_on,
+        category_id=new_category,
+    )
+    edited = api.client.post(
+        f"/purchases/{purchase.id}/edit",
+        headers=headers(admin),
+        json=edit.model_dump(mode="json"),
+    )
+    assert edited.status_code == 200, edited.json()
+    deleted = mutate_category(
+        action="delete", id=old_category, version=1, generation=str(old.generation)
+    )
+    assert deleted.status_code == 200, deleted.json()
+
+    delta = _sync_with_refunds(api, member, old, include_categories=True)
+    assert delta.categories is not None and not delta.categories.full
+    assert (
+        delta.categories.cursor.home_id,
+        delta.categories.cursor.generation,
+        delta.categories.cursor.revision,
+    ) == (delta.home_id, delta.generation, delta.revision)
+    assert delta.categories.removed_ids == [old_category]
+    assert [row.category.id for bucket in delta.months for row in bucket.purchases] == [
+        new_category
+    ]
+    assert delta.finances is not None and delta.finances.refund_months is not None
+    assert [
+        (row.id, row.category_id)
+        for bucket in delta.finances.refund_months
+        for row in bucket.refunds
+    ] == [(refund_id, new_category)]
+
+    repeat = _sync_with_refunds(api, member, delta, include_categories=True)
+    assert repeat.categories is not None and not repeat.categories.full
+    assert repeat.categories.cursor == delta.categories.cursor
+    assert not repeat.categories.categories and not repeat.categories.removed_ids
+    outside = _sync_with_refunds(api, other, delta, include_categories=True)
+    assert outside.categories is not None and outside.categories.full
+    assert outside.categories.cursor.home_id == outside.home_id != delta.home_id
+    assert new_category not in {row.id for row in outside.categories.categories}
 
 
 def test_refund_bounds_rights_finances_and_sync(

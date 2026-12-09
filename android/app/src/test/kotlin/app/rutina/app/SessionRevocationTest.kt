@@ -1,5 +1,6 @@
 package app.rutina.app
 
+import androidx.lifecycle.viewModelScope
 import app.rutina.core.network.ApiClient
 import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.AccountRole
@@ -32,9 +33,12 @@ import app.rutina.feature.purchases.data.recentPurchaseMonths
 import app.rutina.feature.purchases.ui.PurchaseState
 import app.rutina.feature.purchases.ui.PurchaseViewModel
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -61,6 +65,7 @@ class SessionRevocationTest {
     @get:Rule
     val folder = TemporaryFolder()
 
+    private val modelScopes = mutableListOf<CoroutineScope>()
     private val key = SecretKeySpec(ByteArray(32) { 5 }, "AES")
     private val file get() = folder.root.toPath().resolve("session")
 
@@ -70,9 +75,14 @@ class SessionRevocationTest {
     }
 
     @After
-    fun tearDown() {
-        Dispatchers.resetMain()
-    }
+    fun tearDown() =
+        runTest {
+            try {
+                modelScopes.forEach { it.coroutineContext.job.cancelAndJoin() }
+            } finally {
+                Dispatchers.resetMain()
+            }
+        }
 
     @Test
     fun closingFormAfterRecognizingExpiredSessionStillRevokesAccess() =
@@ -179,7 +189,7 @@ class SessionRevocationTest {
         val store = sessionStore { if (pauseWrite) barrier.pause() }
         allowOfflineReading(store)
         val auth = authRepository(store)
-        val authUi = AuthViewModel(auth::checkSession, auth::signIn, auth.sessionAccess)
+        val authUi = AuthViewModel(auth::checkSession, auth::signIn, auth.sessionAccess).also { modelScopes += it.viewModelScope }
         authUi.state.first { it == AuthState.SignedIn }
 
         val api =
@@ -194,7 +204,7 @@ class SessionRevocationTest {
         val cache = OfflineCache()
         val purchases =
             PurchaseRepository(remote, cache, auth::purchaseSession, auth::setOfflineAccess, { error(it) }, auth.purchaseHomeAccess)
-        val purchaseUi = PurchaseViewModel(purchases, auth.sessionAccess)
+        val purchaseUi = PurchaseViewModel(purchases, auth.sessionAccess).also { modelScopes += it.viewModelScope }
         purchaseUi.refresh()
         purchaseUi.state.first { it.refreshFailed }
         assertEquals(SNAPSHOT.purchases, purchaseUi.state.value.purchases)

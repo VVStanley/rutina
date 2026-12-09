@@ -177,12 +177,6 @@ internal class PurchaseApi(
             (it.opt("submission_id") as? String)?.let(::parseUuid)
         }
 
-    suspend fun syncCategories(
-        token: String,
-        cursor: CategoryCursor?,
-    ): PurchaseResult<CategorySync> =
-        request("/categories/sync", JSONObject().put("cursor", cursor?.body()), sessionToken = token, parse = ::parseCategorySync)
-
     suspend fun mutateCategory(
         token: String,
         id: UUID,
@@ -381,6 +375,7 @@ private fun PurchaseSyncRequest.body(): JSONObject {
         .put("retained_months", JSONArray(retainedMonths.map(YearMonth::toString)))
         .put("requested_month", requestedMonth?.toString() ?: JSONObject.NULL)
         .put("requested_range", requestedRange?.let { JSONObject().put("first", it.first.toString()).put("last", it.last.toString()) })
+        .put("categories", if (includeCategories) JSONObject().put("cursor", categoryCursor?.body()) else null)
         .put("include_plans", true)
         .put(
             "plans_cursor",
@@ -423,7 +418,8 @@ private fun parseSync(body: JSONObject): PurchaseSyncResponse? {
         } else {
             null
         }
-    return PurchaseSyncResponse(homeId, currentMonth, generation, revision, refreshedAt, months, plans, finances, zone)
+    val categories = if (body.has("categories")) body.optJSONObject("categories")?.let(::parseCategorySync) ?: return null else null
+    return PurchaseSyncResponse(homeId, currentMonth, generation, revision, refreshedAt, months, plans, finances, zone, categories)
 }
 
 private fun parseFinance(body: JSONObject): FinanceSync? {

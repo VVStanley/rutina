@@ -56,6 +56,56 @@ class PurchaseApiTest {
         }
 
     @Test
+    fun jointExchangeSendsCategoryCursorAndRequiresTheMatchingCategoryPortion() =
+        runBlocking {
+            PurchaseServer().use { server ->
+                val generation = UUID(0, 1)
+                val month = YearMonth.from(DATE)
+                val periods =
+                    recentPurchaseMonths(month).joinToString {
+                        """{"month":"$it","full":true,"purchases":[],"removed_ids":[]}"""
+                    }
+                val payload =
+                    JSONObject(
+                        """{"home_id":5,"generation":"$generation","revision":9,"refreshed_at":"2026-11-30T00:00:00Z",
+                           "current_month":"$month","months":[$periods],"plans":{"full":true,"purchases":[],"removed_ids":[]}}""",
+                    )
+                val categories =
+                    JSONObject(
+                        """{"cursor":{"home_id":5,"generation":"$generation","revision":9},"full":false,
+                           "categories":[{"id":2,"parent_id":null,"name":"Category","version":1}],"removed_ids":[3]}""",
+                    )
+                val exchange =
+                    PurchaseSyncRequest(
+                        emptyList(),
+                        emptyList(),
+                        null,
+                        includeCategories = true,
+                        categoryCursor = CategoryCursor(5, generation, 8),
+                    )
+                server.reply(200, payload.toString())
+                val incomplete = (server.client().sync(exchange) as PurchaseResult.Success).value
+                assertFalse(exchange.accepts(incomplete, 5))
+                val sent = JSONObject(server.request().body).getJSONObject("categories").getJSONObject("cursor")
+                assertEquals(8L, sent.getLong("revision"))
+                assertEquals(generation.toString(), sent.getString("generation"))
+
+                payload.put("categories", categories)
+                server.reply(200, payload.toString())
+                val valid = (server.client().sync(exchange) as PurchaseResult.Success).value
+                assertTrue(exchange.accepts(valid, 5))
+                assertFalse(exchange.copy(categoryCursor = null).accepts(valid, 5))
+                assertEquals(listOf(CategoryEntry(2, null, "Category", 1)), valid.categories?.entries)
+                assertEquals(listOf(3L), valid.categories?.removedIds)
+
+                categories.getJSONObject("cursor").put("revision", 10)
+                server.reply(200, payload.toString())
+                val mismatched = (server.client().sync(exchange) as PurchaseResult.Success).value
+                assertFalse(exchange.accepts(mismatched, 5))
+            }
+        }
+
+    @Test
     fun refundCommandRetriesWithTheOriginalUuidAndPayload() =
         runBlocking {
             PurchaseServer().use { server ->

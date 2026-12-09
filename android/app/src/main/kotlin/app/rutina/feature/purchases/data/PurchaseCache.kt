@@ -29,6 +29,7 @@ internal data class PurchaseSnapshot(
     val refreshedAt: Instant?,
     val position: PurchaseCachePosition = PurchaseCachePosition(),
     val finances: FinanceSnapshot? = null,
+    val categories: CategoryCatalog? = null,
 )
 
 internal class PurchaseCacheException(
@@ -282,6 +283,7 @@ internal class RoomPurchaseCache(
     private val database: RoomDatabase,
     private val queries: PurchaseCacheQueries,
     private val finance: FinanceCache? = null,
+    private val categories: CategoryCache? = null,
 ) : PurchaseCache {
     override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot =
         access {
@@ -295,7 +297,13 @@ internal class RoomPurchaseCache(
                     } else {
                         position.periods.filter { it.month in recent }.minOfOrNull(PurchasePeriod::refreshedAt)
                     }
-                PurchaseSnapshot(purchases.map(CachedPurchase::toPurchase), stamp, position, finance?.read(owner))
+                PurchaseSnapshot(
+                    purchases.map(CachedPurchase::toPurchase),
+                    stamp,
+                    position,
+                    finance?.read(owner),
+                    categories?.catalog(owner.accountId, owner.homeId),
+                )
             }
         }
 
@@ -303,7 +311,11 @@ internal class RoomPurchaseCache(
         access {
             database.withTransaction {
                 val legacyMonths = finance?.monthsWithoutExpenseCategories(owner.accountId, owner.homeId).orEmpty()
-                readPosition(owner).copy(monthsWithoutExpenseCategories = legacyMonths.map(YearMonth::parse).toSet())
+                readPosition(owner).copy(
+                    monthsWithoutExpenseCategories = legacyMonths.map(YearMonth::parse).toSet(),
+                    categoriesEnabled = categories != null,
+                    categoryCursor = categories?.position(owner.accountId, owner.homeId)?.cursor(),
+                )
             }
         }
 
@@ -362,6 +374,7 @@ internal class RoomPurchaseCache(
             val purchases = response.months.flatMap(PurchaseSyncMonth::purchases) + plans?.purchases.orEmpty()
             queries.upsert(purchases.map { it.cachedFor(owner) })
             finance?.applyExchange(owner, response, previous.keys - keep)
+            response.categories?.let { categories?.apply(owner.accountId, it) }
             val recent = recentPurchaseMonths(response.currentMonth)
             queries.recordPeriods(
                 response.months.map { period ->

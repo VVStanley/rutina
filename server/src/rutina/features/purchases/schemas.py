@@ -15,6 +15,9 @@ from pydantic import (
 from rutina.features.finance.types import FinanceSync
 from rutina.features.purchases.types import (
     MAX_AMOUNT_KOPECKS,
+    CategoryCursor,
+    CategoryEntry,
+    CategorySync,
     PurchaseDraft,
     PurchaseMonthRange,
     PurchasePlansCursor,
@@ -215,6 +218,39 @@ class PurchaseMonthRangeInput(BaseModel):
         )
 
 
+class CategoryCursorInput(BaseModel):
+    home_id: PositiveId
+    generation: UUID
+    revision: SyncRevision
+
+    def to_cursor(self) -> CategoryCursor:
+        return CategoryCursor(self.home_id, self.generation, self.revision)
+
+
+class CategorySyncInput(BaseModel):
+    cursor: CategoryCursorInput | None = None
+
+
+class CategorySyncResponse(BaseModel):
+    cursor: CategoryCursorInput
+    full: bool
+    categories: list[CategoryEntry]
+    removed_ids: list[int]
+
+    @classmethod
+    def from_sync(cls, sync: CategorySync) -> "CategorySyncResponse":
+        return cls(
+            cursor=CategoryCursorInput(
+                home_id=sync.cursor.home_id,
+                generation=sync.cursor.generation,
+                revision=sync.cursor.revision,
+            ),
+            full=sync.full,
+            categories=sync.categories,
+            removed_ids=sync.removed_ids,
+        )
+
+
 class PurchaseSyncInput(BaseModel):
     cursors: list[PurchaseSyncCursorInput] = Field(
         default_factory=list, max_length=MAX_CALENDAR_MONTHS
@@ -232,7 +268,10 @@ class PurchaseSyncInput(BaseModel):
         default=None, max_length=MAX_CALENDAR_MONTHS
     )
 
+    categories: CategorySyncInput | None = None
+
     def request(self) -> PurchaseSyncRequest:
+        category_cursor = self.categories.cursor if self.categories is not None else None
         return PurchaseSyncRequest(
             [cursor.cursor() for cursor in self.cursors],
             [date.fromisoformat(f"{month}-01") for month in self.retained_months],
@@ -246,6 +285,8 @@ class PurchaseSyncInput(BaseModel):
             if self.refund_cursors is not None
             else None,
             self.requested_range.months() if self.requested_range else None,
+            include_categories=self.categories is not None,
+            category_cursor=category_cursor.to_cursor() if category_cursor else None,
         )
 
 
@@ -364,6 +405,10 @@ class PurchaseSyncResponse(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    categories: CategorySyncResponse | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
     @classmethod
     def from_result(cls, result: PurchaseSyncResult) -> "PurchaseSyncResponse":
         return cls(
@@ -372,6 +417,9 @@ class PurchaseSyncResponse(BaseModel):
             revision=result.revision,
             refreshed_at=result.refreshed_at,
             time_zone=result.time_zone,
+            categories=CategorySyncResponse.from_sync(result.categories)
+            if result.categories is not None
+            else None,
             finances=FinanceSyncResponse.from_finances(result.finances)
             if result.finances is not None
             else None,

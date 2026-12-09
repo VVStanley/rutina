@@ -39,6 +39,8 @@ internal data class PurchaseSyncRequest(
     val incomeCursors: List<PurchaseSyncCursor>? = null,
     val refundCursors: List<PurchaseSyncCursor>? = null,
     val requestedRange: PurchaseMonthRange? = null,
+    val includeCategories: Boolean = false,
+    val categoryCursor: CategoryCursor? = null,
 ) {
     fun accepts(
         response: PurchaseSyncResponse,
@@ -49,6 +51,19 @@ internal data class PurchaseSyncRequest(
             (plansCursor?.generation != response.generation || plansCursor.revision > response.revision)
         ) {
             return false
+        }
+        val categories = response.categories
+        if (includeCategories) {
+            if (categories == null || categories.cursor != CategoryCursor(homeId, response.generation, response.revision)) return false
+            if (!categories.full &&
+                (
+                    categoryCursor == null || categoryCursor.homeId != homeId ||
+                        categoryCursor.generation != response.generation || categoryCursor.revision > response.revision
+                )
+            ) {
+                return false
+            }
+            if (refundCursors != null && response.finances?.refundMonths == null) return false
         }
         val current = response.currentMonth
         val finance = response.finances
@@ -123,6 +138,7 @@ internal data class PurchaseSyncResponse(
     val plans: PurchaseSyncPlans? = null,
     val finances: FinanceSync? = null,
     val homeTimeZone: ZoneId? = null,
+    val categories: CategorySync? = null,
 )
 
 internal data class PurchasePeriod(
@@ -142,6 +158,8 @@ internal data class PurchaseCachePosition(
     val refundsCovered: Boolean = false,
     val homeTimeZone: ZoneId? = null,
     val monthsWithoutExpenseCategories: Set<YearMonth> = emptySet(),
+    val categoriesEnabled: Boolean = false,
+    val categoryCursor: CategoryCursor? = null,
 ) {
     fun request(
         owner: PurchaseOwner,
@@ -149,6 +167,7 @@ internal data class PurchaseCachePosition(
         requestedMonth: YearMonth?,
         now: Instant,
         requestedRange: PurchaseMonthRange? = null,
+        allowCategoryDelta: Boolean = allowDelta,
     ): PurchaseSyncRequest {
         val recent = currentMonth?.let(::recentPurchaseMonths).orEmpty()
         val retained =
@@ -173,6 +192,8 @@ internal data class PurchaseCachePosition(
             retainedMonths = retained.map(PurchasePeriod::month),
             requestedMonth = requestedMonth,
             requestedRange = requestedRange,
+            includeCategories = categoriesEnabled,
+            categoryCursor = categoryCursor.takeIf { allowCategoryDelta },
             plansCursor =
                 if (allowDelta && generation != null && revision != null && plansRefreshedAt != null) {
                     PurchasePlansCursor(owner.homeId, generation, revision)

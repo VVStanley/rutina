@@ -7,34 +7,19 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from rutina.errors import ErrorResponse
 from rutina.features.purchases.categories import (
-    CategoryCursor,
-    CategoryEntry,
     CategoryService,
     ChangeCategory,
     CreateCategory,
+)
+from rutina.features.purchases.schemas import (
+    CategorySyncInput,
+    CategorySyncResponse,
 )
 
 PositiveID = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
 CategoryName = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, pattern=r"^[^\x00]+$")
 ]
-
-
-class CursorBody(BaseModel):
-    home_id: PositiveID
-    generation: UUID
-    revision: int = Field(strict=True, ge=0, le=2**63 - 1)
-
-
-class SyncBody(BaseModel):
-    cursor: CursorBody | None = None
-
-
-class SyncResponse(BaseModel):
-    cursor: CursorBody
-    full: bool
-    categories: list[CategoryEntry]
-    removed_ids: list[int]
 
 
 class CreateBody(BaseModel):
@@ -77,27 +62,18 @@ def build_category_router(service: CategoryService) -> APIRouter:
 
     @router.post("/sync")
     async def sync(
-        body: SyncBody,
+        body: CategorySyncInput,
         response: Response,
         credentials: Annotated[HTTPAuthorizationCredentials | None, Security(bearer)],
-    ) -> SyncResponse:
+    ) -> CategorySyncResponse:
         token = credentials.credentials if credentials is not None else None
         cursor = body.cursor
         current = await service.sync(
             token,
-            CategoryCursor(cursor.home_id, cursor.generation, cursor.revision) if cursor else None,
+            cursor.to_cursor() if cursor else None,
         )
         response.headers["Cache-Control"] = "no-store"
-        return SyncResponse(
-            cursor=CursorBody(
-                home_id=current.cursor.home_id,
-                generation=current.cursor.generation,
-                revision=current.cursor.revision,
-            ),
-            full=current.full,
-            categories=current.categories,
-            removed_ids=current.removed_ids,
-        )
+        return CategorySyncResponse.from_sync(current)
 
     @router.post("/mutations")
     async def mutate(

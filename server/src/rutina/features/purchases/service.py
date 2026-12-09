@@ -30,6 +30,7 @@ from rutina.features.auth.service import require_session
 from rutina.features.auth.types import AccountRole, SessionContext
 from rutina.features.finance.service import RefundAmountError, sync_finances
 from rutina.features.homes.models import FamilyCard
+from rutina.features.purchases.categories import sync_catalog
 from rutina.features.purchases.errors import (
     CategoryUnavailableError,
     DateOutOfRangeError,
@@ -271,6 +272,9 @@ class PurchaseService:
                 plans,
                 finances,
                 time_zone.key,
+                categories=await sync_catalog(session, state, request.category_cursor)
+                if request.include_categories
+                else None,
             )
 
     async def details(

@@ -60,7 +60,7 @@ class MainActivity : ComponentActivity() {
         FinanceViewModel.factory(rutina.purchases, categoryViewModel::refreshAfterExchange)
     }
     private val reportViewModel: ExpenseReportViewModel by viewModels {
-        ExpenseReportViewModel.factory(rutina.purchases, rutina.categories, rutina.home)
+        ExpenseReportViewModel.factory(rutina.purchases, rutina.home)
     }
     private val refundViewModel: RefundViewModel by viewModels {
         RefundViewModel.factory(rutina.purchases, categoryViewModel::refreshAfterExchange)

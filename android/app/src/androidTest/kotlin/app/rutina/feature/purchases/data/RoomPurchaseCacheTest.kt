@@ -6,12 +6,15 @@ import android.database.sqlite.SQLiteException
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.rutina.app.RutinaDatabase
+import app.rutina.feature.finance.data.ExpenseFilter
+import app.rutina.feature.finance.data.ExpensePeriod
 import app.rutina.feature.finance.data.FinanceBalance
 import app.rutina.feature.finance.data.FinanceSync
 import app.rutina.feature.finance.data.Income
 import app.rutina.feature.finance.data.IncomeMonth
 import app.rutina.feature.finance.data.Refund
 import app.rutina.feature.finance.data.RefundMonth
+import app.rutina.feature.finance.data.report
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -115,6 +118,99 @@ class RoomPurchaseCacheTest {
                 assertTrue(error.cause is SQLiteException)
                 assertEquals(before, cache.read(OWNER))
             }
+        }
+
+    @Test
+    fun categoryWriteFailureLeavesThePreviousCompleteReportAfterReopeningRoom() =
+        runBlocking(Dispatchers.IO) {
+            val owner2 = PurchaseOwner(2, OWNER.homeId)
+            var reportCache = RoomPurchaseCache(database, database.purchases(), database.finances(), database.categories())
+            val boughtOn = CURRENT.minusMonths(1).atEndOfMonth()
+            val refundOn = CURRENT.atDay(1)
+            val purchase = ITEM.copy(purchasedOn = boughtOn)
+            val oldCategory = CategoryEntry(purchase.category.id, null, purchase.category.name, 1)
+            val initial = snapshot(listOf(purchase)).copy(revision = 1)
+            val refund = Refund(19, purchase.id, purchase.name, 12_540, boughtOn, oldCategory.id, null, 500, refundOn, 1)
+            val balance = FinanceBalance(20_000, 1, 7_960.toBigInteger(), boughtOn.withDayOfMonth(1), CURRENT.atEndOfMonth(), true)
+            val previous =
+                initial.copy(
+                    finances =
+                        FinanceSync(
+                            balance,
+                            initial.months.map { IncomeMonth(it.month, true, emptyList(), emptyList()) },
+                            initial.months.map { month ->
+                                RefundMonth(month.month, true, listOf(refund).filter { month.month == CURRENT }, emptyList())
+                            },
+                        ),
+                    categories =
+                        CategorySync(
+                            CategoryCursor(OWNER.homeId, initial.generation, 1),
+                            true,
+                            listOf(oldCategory),
+                            emptyList(),
+                        ),
+                )
+            reportCache.apply(OWNER, previous, null, STAMP)
+            reportCache.apply(owner2, previous, null, STAMP)
+            val before = reportCache.read(OWNER)
+            val newCategory = CategoryEntry(42, null, "Новая категория", 1)
+            val moved = purchase.copy(category = PurchaseOption(newCategory.id, newCategory.name))
+            val stamp = STAMP.plusSeconds(1)
+            val newer =
+                snapshot(listOf(moved), stamp).copy(
+                    revision = 2,
+                    finances =
+                        checkNotNull(previous.finances).copy(
+                            refundMonths =
+                                initial.months.map { month ->
+                                    RefundMonth(
+                                        month.month,
+                                        false,
+                                        listOf(refund.copy(categoryId = newCategory.id)).filter { month.month == CURRENT },
+                                        emptyList(),
+                                    )
+                                },
+                        ),
+                    categories =
+                        CategorySync(
+                            CategoryCursor(OWNER.homeId, initial.generation, 2),
+                            false,
+                            listOf(newCategory),
+                            listOf(oldCategory.id),
+                        ),
+                )
+            database.openHelper.writableDatabase.execSQL(
+                """
+                CREATE TRIGGER reject_test_category BEFORE INSERT ON cached_categories
+                WHEN NEW.category_id = 42
+                BEGIN SELECT RAISE(ABORT, 'test failure'); END
+                """.trimIndent(),
+            )
+            try {
+                reportCache.apply(OWNER, newer, null, stamp)
+                fail("Expected the category write to roll back the complete exchange")
+            } catch (error: PurchaseCacheException) {
+                assertTrue(error.cause is SQLiteException)
+            }
+            database.close()
+            openDatabase()
+            reportCache = RoomPurchaseCache(database, database.purchases(), database.finances(), database.categories())
+            val old = reportCache.read(OWNER)
+            assertEquals(before, old)
+            val period = ExpensePeriod(boughtOn, refundOn)
+            val offline = checkNotNull(old.report(period, CURRENT, old.categories))
+            assertEquals(STAMP, offline.refreshedAt)
+            assertEquals(12_040.toBigInteger(), offline.calculate(ExpenseFilter(category = oldCategory.id)).total)
+
+            database.openHelper.writableDatabase.execSQL("DROP TRIGGER reject_test_category")
+            reportCache.apply(OWNER, newer, null, stamp)
+            val updated = reportCache.read(OWNER)
+            val report = checkNotNull(updated.report(period, CURRENT, updated.categories))
+            assertEquals(2L, updated.categories?.cursor?.revision)
+            assertEquals(listOf(newCategory), updated.categories?.entries)
+            assertEquals(stamp, report.refreshedAt)
+            assertEquals(12_040.toBigInteger(), report.calculate(ExpenseFilter(category = newCategory.id)).total)
+            assertEquals(before, reportCache.read(owner2))
         }
 
     @Test

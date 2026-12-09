@@ -139,11 +139,12 @@ internal class AuthRepository(
         expected: LocalSession,
         allowed: Boolean,
         homeAccess: PurchaseHomeAccess,
+        includeCategories: Boolean = false,
     ): Boolean =
         withSessionStorage("set_offline_access", false) {
             synchronized(store) {
                 if (mutablePurchaseHomeAccess.value !== homeAccess) return@synchronized false
-                store.setOfflineAccess(expected, allowed).also { saved ->
+                store.setOfflineAccess(expected, allowed, includeCategories = includeCategories).also { saved ->
                     if (saved && allowed && homeAccess.blocked) updatePurchaseHomeAccess(PurchaseHomeAccess(epoch = homeAccess.epoch))
                 }
             }
@@ -157,17 +158,6 @@ internal class AuthRepository(
             synchronized(store) {
                 if (purchaseHomeAccess.value.epoch !== epoch) return@synchronized false
                 store.setFamilyOfflineAccess(expected, true)
-            }
-        }
-
-    suspend fun allowOfflineCategories(
-        expected: LocalSession,
-        epoch: PurchaseAccessEpoch,
-    ): Boolean =
-        withSessionStorage("allow_offline_categories", false) {
-            synchronized(store) {
-                val access = purchaseHomeAccess.value
-                access.epoch === epoch && !access.blocked && store.allowCategoryOfflineAccess(expected)
             }
         }
 

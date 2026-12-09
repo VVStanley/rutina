@@ -218,23 +218,22 @@ class AuthRepositoryTest {
         }
 
     @Test
-    fun categorySnapshotAllowsOfflineRestartAndIsRevokedWithHomeAccess() =
+    fun jointSnapshotAllowsOfflineRestartAndIsRevokedWithHomeAccess() =
         runTest {
             val store = createStore()
             store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
             store.confirmHome(FIRST_TOKEN, ACCOUNT_ID, HOME_ID)
             val online = repository(store)
             val original = checkNotNull(online.purchaseSession())
-            val epoch = online.purchaseHomeAccess.value.epoch
-            assertTrue(online.allowOfflineCategories(original, epoch))
+            val access = online.purchaseHomeAccess.value
+            assertTrue(online.setOfflineAccess(original, true, access, includeCategories = true))
 
             val restarted = repository(createStore(), check = { AuthApiResult.Unavailable })
             assertEquals(AuthOutcome.SIGNED_IN, restarted.checkSession())
-            assertEquals(original.copy(categoryOfflineAllowed = true), restarted.purchaseSession())
+            assertEquals(original.copy(offlineAllowed = true, categoryOfflineAllowed = true), restarted.purchaseSession())
 
             online.rejectSession(FIRST_TOKEN, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
-            assertFalse(online.allowOfflineCategories(original, epoch))
-            assertFalse(online.allowOfflineCategories(original, online.purchaseHomeAccess.value.epoch))
+            assertFalse(online.setOfflineAccess(original, true, access, includeCategories = true))
             assertEquals(AuthOutcome.SERVER_UNAVAILABLE, restarted.checkSession())
             assertEquals(original.copy(purchasesBlocked = true), restarted.purchaseSession())
         }

@@ -170,6 +170,7 @@ internal class SessionStore(
         expected: LocalSession,
         allowed: Boolean,
         purchasesBlocked: Boolean = false,
+        includeCategories: Boolean = false,
     ): Boolean {
         val current = read()
         if (!current.matchesBinding(expected)) return false
@@ -179,7 +180,7 @@ internal class SessionStore(
                 offlineAllowed = allowed,
                 purchasesBlocked = blocked,
                 familyOfflineAllowed = current.familyOfflineAllowed && allowed,
-                categoryOfflineAllowed = current.categoryOfflineAllowed && allowed,
+                categoryOfflineAllowed = allowed && (includeCategories || current.categoryOfflineAllowed),
             )
         saveAccess(current, updated, denying = !allowed)
         return true
@@ -193,14 +194,6 @@ internal class SessionStore(
         val current = read()
         if (!current.matchesBinding(expected)) return false
         saveAccess(current, current.copy(familyOfflineAllowed = allowed), denying = !allowed)
-        return true
-    }
-
-    @Synchronized
-    fun allowCategoryOfflineAccess(expected: LocalSession): Boolean {
-        val current = read()
-        if (!current.matchesBinding(expected) || current.purchasesBlocked) return false
-        saveAccess(current, current.copy(categoryOfflineAllowed = true), denying = false)
         return true
     }
 

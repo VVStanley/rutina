@@ -5,8 +5,6 @@ import app.rutina.feature.auth.data.LocalSession
 import app.rutina.feature.auth.data.PurchaseAccessEpoch
 import app.rutina.feature.auth.data.PurchaseHomeAccess
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
 internal interface CategoryData {
@@ -28,7 +26,7 @@ internal class CategoryRepository(
     private val cache: CategoryCache,
     private val session: suspend () -> LocalSession?,
     private val homeAccess: StateFlow<PurchaseHomeAccess>,
-    private val allowOffline: suspend (LocalSession, PurchaseAccessEpoch) -> Boolean,
+    private val exchange: suspend () -> PurchaseResult<CategoryCatalog>,
     private val logCacheError: () -> Unit,
 ) : CategoryData {
     override suspend fun cached(): CategoryCatalog? =
@@ -36,36 +34,16 @@ internal class CategoryRepository(
             if (access.session.categoryOfflineAllowed) cache.catalog(access.account, access.home) else null
         }
 
-    private val refreshLock = Mutex()
-
-    override suspend fun refresh(through: PurchaseCachePosition?): PurchaseResult<CategoryCatalog> =
-        refreshLock.withLock {
-            withAccess<PurchaseResult<CategoryCatalog>>(PurchaseResult.Unavailable) { access ->
-                loadCatalog(access, through)
-            }
+    override suspend fun refresh(through: PurchaseCachePosition?): PurchaseResult<CategoryCatalog> {
+        if (through == null) return exchange()
+        val catalog = cached()
+        return if (catalog != null && catalog.cursor.generation == through.generation &&
+            through.revision?.let { catalog.cursor.revision >= it } == true
+        ) {
+            PurchaseResult.Success(catalog)
+        } else {
+            PurchaseResult.Unavailable
         }
-
-    private suspend fun loadCatalog(
-        access: Access,
-        through: PurchaseCachePosition?,
-    ): PurchaseResult<CategoryCatalog> {
-        val cursor = if (access.session.categoryOfflineAllowed) cache.position(access.account, access.home)?.cursor() else null
-        val revision = through?.revision
-        if (revision != null && cursor != null && cursor.generation == through.generation && cursor.revision >= revision) {
-            cache.catalog(access.account, access.home)?.let { return PurchaseResult.Success(it) }
-        }
-        val sync =
-            when (val result = api.syncCategories(access.token, cursor)) {
-                is PurchaseResult.Success -> result.value
-                is PurchaseResult.Rejected -> return result
-                PurchaseResult.Unknown -> return PurchaseResult.Unknown
-                PurchaseResult.Unavailable -> return PurchaseResult.Unavailable
-            }
-        val validDelta = cursor != null && cursor.generation == sync.cursor.generation && cursor.revision <= sync.cursor.revision
-        if (sync.cursor.homeId != access.home || (!sync.full && !validDelta) || !current(access)) return PurchaseResult.Unavailable
-
-        val catalog = cache.apply(access.account, sync)
-        return if (allowOffline(access.session, access.epoch)) PurchaseResult.Success(catalog) else PurchaseResult.Unavailable
     }
 
     override suspend fun issue(epoch: PurchaseAccessEpoch): PurchaseResult<UUID> =

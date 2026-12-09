@@ -247,12 +247,8 @@ class RefundViewModelTest {
         suspend fun backgroundExchange(fresh: PurchaseSnapshot) {
             cache.next = fresh
             remote.response = syncResponse(fresh.position)
-            var exchanged: PurchaseSnapshot? = null
-            repository.retryBackgroundRefresh {
-                exchanged = it
-                false
-            }
-            assertEquals(fresh, exchanged)
+            assertFalse(repository.retryBackgroundRefresh())
+            assertEquals(fresh, cache.value)
             remote.response = null
         }
     }

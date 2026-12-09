@@ -108,6 +108,29 @@ class PurchaseMonthRange:
 
 
 @dataclass(frozen=True, slots=True)
+class CategoryCursor:
+    home_id: int
+    generation: UUID
+    revision: int
+
+
+@dataclass(frozen=True, slots=True)
+class CategoryEntry:
+    id: int
+    parent_id: int | None
+    name: str
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class CategorySync:
+    cursor: CategoryCursor
+    full: bool
+    categories: list[CategoryEntry]
+    removed_ids: list[int]
+
+
+@dataclass(frozen=True, slots=True)
 class PurchaseSyncRequest:
     cursors: list[PurchaseSyncCursor]
     retained_months: list[date]
@@ -117,6 +140,8 @@ class PurchaseSyncRequest:
     income_cursors: list[PurchaseSyncCursor] | None = None
     refund_cursors: list[PurchaseSyncCursor] | None = None
     requested_range: PurchaseMonthRange | None = None
+    include_categories: bool = False
+    category_cursor: CategoryCursor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,3 +170,4 @@ class PurchaseSyncResult:
     plans: PurchaseSyncPlans | None = None
     finances: FinanceSync | None = None
     time_zone: str | None = None
+    categories: CategorySync | None = None

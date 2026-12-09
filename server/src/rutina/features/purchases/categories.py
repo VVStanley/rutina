@@ -36,30 +36,8 @@ from rutina.features.purchases.errors import (
     HomeNotConfiguredError,
     ResultUnavailableError,
 )
-from rutina.features.purchases.models import Category
-
-
-@dataclass(frozen=True, slots=True)
-class CategoryCursor:
-    home_id: int
-    generation: UUID
-    revision: int
-
-
-@dataclass(frozen=True, slots=True)
-class CategoryEntry:
-    id: int
-    parent_id: int | None
-    name: str
-    version: int
-
-
-@dataclass(frozen=True, slots=True)
-class CategorySync:
-    cursor: CategoryCursor
-    full: bool
-    categories: list[CategoryEntry]
-    removed_ids: list[int]
+from rutina.features.purchases.models import Category, PurchaseSyncState
+from rutina.features.purchases.types import CategoryCursor, CategoryEntry, CategorySync
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +67,26 @@ def fingerprint(command: CreateCategory | ChangeCategory) -> bytes:
     return sha256(data.encode()).digest()
 
 
+async def sync_catalog(
+    session: AsyncSession, state: PurchaseSyncState, cursor: CategoryCursor | None
+) -> CategorySync:
+    after = (
+        cursor.revision
+        if cursor is not None
+        and cursor.home_id == state.home_id
+        and cursor.generation == state.generation
+        and cursor.revision <= state.revision
+        else None
+    )
+    rows = await list_categories(session, state.home_id, after)
+    return CategorySync(
+        CategoryCursor(state.home_id, state.generation, state.revision),
+        after is None,
+        [CategoryEntry(row.id, row.parent_id, row.name, row.version) for row in rows],
+        await removed_categories(session, state.home_id, after) if after is not None else [],
+    )
+
+
 class CategoryService:
     def __init__(self, engine: AsyncEngine, clock: Callable[[], datetime]) -> None:
         self._sessions = async_sessionmaker(engine)
@@ -109,23 +107,7 @@ class CategoryService:
         async with connect(self._sessions) as session, session.begin():
             account = await self._access(session, token)
             state = await lock_purchase_sync_state(session, account.home_id)
-            after = (
-                cursor.revision
-                if cursor is not None
-                and cursor.home_id == account.home_id
-                and cursor.generation == state.generation
-                and cursor.revision <= state.revision
-                else None
-            )
-            rows = await list_categories(session, account.home_id, after)
-            return CategorySync(
-                CategoryCursor(account.home_id, state.generation, state.revision),
-                after is None,
-                [CategoryEntry(row.id, row.parent_id, row.name, row.version) for row in rows],
-                await removed_categories(session, account.home_id, after)
-                if after is not None
-                else [],
-            )
+            return await sync_catalog(session, state, cursor)
 
     async def apply(
         self, token: str | None, submission_id: UUID, command: CreateCategory | ChangeCategory

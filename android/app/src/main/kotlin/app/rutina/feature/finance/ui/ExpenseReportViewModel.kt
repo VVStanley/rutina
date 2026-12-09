@@ -14,11 +14,12 @@ import app.rutina.feature.home.data.FamilyCard
 import app.rutina.feature.home.data.HomeData
 import app.rutina.feature.home.data.HomeResult
 import app.rutina.feature.purchases.data.CategoryCatalog
-import app.rutina.feature.purchases.data.CategoryData
 import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.PurchaseResult
 import app.rutina.feature.purchases.data.PurchaseSnapshot
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -57,7 +58,6 @@ internal data class ExpenseReportUiState(
 
 internal class ExpenseReportViewModel(
     private val purchases: PurchaseRepository,
-    private val categories: CategoryData,
     private val home: HomeData,
 ) : ViewModel() {
     private val current = MutableStateFlow<ExpenseReportUiState?>(null)
@@ -118,24 +118,16 @@ internal class ExpenseReportViewModel(
     ) {
         val access = purchases.homeAccess.value
         var cached: PurchaseSnapshot? = null
-        var result: PurchaseResult<PurchaseSnapshot> = PurchaseResult.Unavailable
-        purchases.refresh(loadCached = true, requestedRange = period.months, onCached = { cached = it }) { result = it.result }
-        val fresh = (result as? PurchaseResult.Success)?.value
-        val categoryResult = fresh?.let { categories.refresh(it.position) }
-        val freshCatalog = (categoryResult as? PurchaseResult.Success)?.value
+        val result = exchange(period, onCached = { cached = it })
+        var fresh = (result as? PurchaseResult.Success)?.value
         val canUseCache =
-            when (val failure = categoryResult ?: result) {
-                is PurchaseResult.Rejected -> failure.code == ErrorCode.DATABASE_UNAVAILABLE
+            when (result) {
+                is PurchaseResult.Rejected -> result.code == ErrorCode.DATABASE_UNAVAILABLE
                 PurchaseResult.Unknown, PurchaseResult.Unavailable -> true
                 is PurchaseResult.Success -> false
             }
-        val snapshot =
-            when {
-                freshCatalog != null -> fresh
-                canUseCache -> cached?.takeIf { fresh == null || it.position.generation == fresh.position.generation }
-                else -> null
-            }
-        val catalog = freshCatalog ?: if (canUseCache) categories.cached() else null
+        var snapshot = fresh ?: cached.takeIf { canUseCache }
+        var source = snapshot?.let { buildSource(it, period, homeZone, fresh != null) }
         val familyResult = if (fresh == null) HomeResult.Unavailable else home.refreshReportFamily(access.epoch)
         val cards =
             when (familyResult) {
@@ -143,38 +135,92 @@ internal class ExpenseReportViewModel(
                 is HomeResult.Rejected -> if (familyResult.code == ErrorCode.DATABASE_UNAVAILABLE) home.cachedFamily() else emptyList()
                 HomeResult.Unavailable -> home.cachedFamily()
             }
+        var refreshFailed = fresh == null || familyResult !is HomeResult.Success
+        val recipient = current.value?.filter?.recipient
+        if (familyResult is HomeResult.Success && recipient != null &&
+            cards.none { it.id == recipient } && source?.lines?.any { it.recipientId == recipient } == true &&
+            purchases.homeAccess.value.epoch === access.epoch && !purchases.homeAccess.value.blocked
+        ) {
+            val followUp = exchange(period)
+            val updated = (followUp as? PurchaseResult.Success)?.value
+            if (updated != null) {
+                fresh = updated
+                snapshot = updated
+                source = buildSource(updated, period, homeZone, confirmed = true)
+            } else {
+                refreshFailed = true
+            }
+        }
+        if (snapshot != null && !purchases.canPublishReport(snapshot, access)) {
+            snapshot = null
+            source = null
+            refreshFailed = true
+        }
+        currentCoroutineContext().ensureActive()
         val previous = current.value ?: return
+        if (previous.selection.period() != period) return
         if (purchases.homeAccess.value.epoch !== access.epoch || purchases.homeAccess.value.blocked) {
             current.value = previous.copy(source = null, catalog = null, cards = emptyList(), loading = false)
             return
         }
-        val month =
-            fresh?.position?.currentMonth ?: (homeZone ?: snapshot?.position?.homeTimeZone)?.let(YearMonth::now) ?: YearMonth.now()
-        val source = snapshot?.report(period, month, catalog)
+        val catalog = snapshot?.let { copy -> copy.categories?.takeIf { it.cursor.generation == copy.position.generation } }
+        val freshCatalog = catalog.takeIf { snapshot === fresh }
         val filter = previous.filter
         val checkedFilter =
             filter.copy(
                 category = filter.category.takeUnless { id -> freshCatalog != null && freshCatalog.entries.none { it.id == id } },
                 subcategory = filter.subcategory.takeUnless { id -> freshCatalog != null && freshCatalog.entries.none { it.id == id } },
-                recipient = filter.recipient.takeUnless { id -> familyResult is HomeResult.Success && cards.none { it.id == id } },
+                recipient =
+                    filter.recipient.takeUnless { id ->
+                        familyResult is HomeResult.Success && cards.none { it.id == id } &&
+                            source?.lines?.any { it.recipientId == id } != true
+                    },
             )
+        val retainedCard =
+            previous.cards.find {
+                it.id == checkedFilter.recipient && cards.none { card -> card.id == it.id } &&
+                    source?.lines?.any { line -> line.recipientId == it.id } == true
+            }
         current.value =
             previous.copy(
                 source = source,
                 catalog = catalog,
-                cards = cards,
+                cards = cards + listOfNotNull(retainedCard),
                 filter = checkedFilter,
                 loading = false,
-                refreshFailed = freshCatalog == null || familyResult !is HomeResult.Success,
+                refreshFailed = refreshFailed || retainedCard != null,
             )
         if (snapshot != null && snapshot !== fresh && source != null) purchases.reportViewed(period.months, snapshot, access)
+    }
+
+    private suspend fun exchange(
+        period: ExpensePeriod,
+        onCached: ((PurchaseSnapshot) -> Unit)? = null,
+    ): PurchaseResult<PurchaseSnapshot> {
+        var result: PurchaseResult<PurchaseSnapshot> = PurchaseResult.Unavailable
+        purchases.refresh(loadCached = onCached != null, requestedRange = period.months, onCached = onCached ?: {}) {
+            result = it.result
+        }
+        return result
+    }
+
+    private fun buildSource(
+        snapshot: PurchaseSnapshot,
+        period: ExpensePeriod,
+        homeZone: ZoneId?,
+        confirmed: Boolean,
+    ): ExpenseReportSource? {
+        val month =
+            snapshot.position.currentMonth?.takeIf { confirmed }
+                ?: (homeZone ?: snapshot.position.homeTimeZone)?.let(YearMonth::now)
+                ?: YearMonth.now()
+        return snapshot.report(period, month, snapshot.categories)
     }
 
     companion object {
         fun factory(
             purchases: PurchaseRepository,
-            categories: CategoryData,
             home: HomeData,
-        ): ViewModelProvider.Factory = viewModelFactory { initializer { ExpenseReportViewModel(purchases, categories, home) } }
+        ): ViewModelProvider.Factory = viewModelFactory { initializer { ExpenseReportViewModel(purchases, home) } }
     }
 }

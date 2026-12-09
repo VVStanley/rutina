@@ -65,7 +65,9 @@ internal class PurchaseRepository(
                     val latest = session()
                     if (snapshot?.refreshedAt != null && latest?.matches(access) == true && latest.offlineAllowed) {
                         synchronized(homeAccess) {
-                            if (homeAccess.value === expectedHome) onCached(snapshot)
+                            if (homeAccess.value === expectedHome) {
+                                onCached(if (latest.categoryOfflineAllowed) snapshot else snapshot.copy(categories = null))
+                            }
                         }
                     }
                 }
@@ -121,6 +123,20 @@ internal class PurchaseRepository(
         }
     }
 
+    suspend fun canPublishReport(
+        snapshot: PurchaseSnapshot,
+        access: PurchaseHomeAccess,
+    ): Boolean {
+        var confirmed = false
+        ordered<Unit>(onResult = { confirmed = it.result is PurchaseResult.Success }, initiatedHome = access) { local, home ->
+            val position =
+                if (local.offlineAllowed && !home.blocked) cacheOperation("report_position") { cache.position(local.owner()) } else null
+            val sameGeneration = position?.generation != null && position.generation == snapshot.position.generation
+            PurchaseOperationResult(if (sameGeneration) PurchaseResult.Success(Unit) else PurchaseResult.Unavailable)
+        }
+        return confirmed
+    }
+
     suspend fun cachedReportMonth(): YearMonth? {
         var month: YearMonth? = null
         ordered<YearMonth>(onResult = { month = (it.result as? PurchaseResult.Success)?.value }) { access, home ->
@@ -132,14 +148,40 @@ internal class PurchaseRepository(
         return month
     }
 
-    suspend fun retryBackgroundRefresh(retryAfterSync: suspend (PurchaseSnapshot) -> Boolean = { false }): Boolean {
+    suspend fun refreshCategories(): PurchaseResult<CategoryCatalog> {
+        var result: PurchaseResult<CategoryCatalog> = PurchaseResult.Unavailable
+        refresh(loadCached = false, onCached = {}) {
+            result =
+                when (val outcome = it.result) {
+                    is PurchaseResult.Success -> {
+                        val catalog = outcome.value.categories
+                        if (catalog == null) PurchaseResult.Unavailable else PurchaseResult.Success(catalog)
+                    }
+
+                    is PurchaseResult.Rejected -> {
+                        outcome
+                    }
+
+                    PurchaseResult.Unavailable -> {
+                        PurchaseResult.Unavailable
+                    }
+
+                    PurchaseResult.Unknown -> {
+                        PurchaseResult.Unknown
+                    }
+                }
+        }
+        return result
+    }
+
+    suspend fun retryBackgroundRefresh(): Boolean {
         if (session() == null) return false
         var result: PurchaseResult<PurchaseSnapshot> = PurchaseResult.Unavailable
         refresh(loadCached = false, onCached = {}) { result = it.result }
         return when (val outcome = result) {
             is PurchaseResult.Rejected -> outcome.code == ErrorCode.DATABASE_UNAVAILABLE || outcome.code == ErrorCode.INTERNAL_ERROR
             PurchaseResult.Unavailable, PurchaseResult.Unknown -> session() != null
-            is PurchaseResult.Success -> retryAfterSync(outcome.value)
+            is PurchaseResult.Success -> false
         }
     }
 
@@ -151,13 +193,26 @@ internal class PurchaseRepository(
     ): PurchaseResult<Unit> {
         val owner = access.owner()
         val position = cacheOperation("position") { cache.position(owner) } ?: return PurchaseResult.Unavailable
-        val request = position.request(owner, access.offlineAllowed && !expectedHome.blocked, requestedMonth, now(), requestedRange)
+        val request =
+            position.request(
+                owner,
+                access.offlineAllowed && !expectedHome.blocked,
+                requestedMonth,
+                now(),
+                requestedRange,
+                allowCategoryDelta = access.categoryOfflineAllowed && !expectedHome.blocked,
+            )
         val result = remote.sync(request)
         if (!isCurrent(access)) return PurchaseResult.Unavailable
         return when (result) {
             is PurchaseResult.Success -> {
                 if (homeAccess.value !== expectedHome) return PurchaseResult.Unavailable
                 if (!request.accepts(result.value, owner.homeId)) return PurchaseResult.Unknown
+                if (request.includeCategories && position.generation != null && position.generation != result.value.generation &&
+                    !setOfflineAccess(access, false, expectedHome)
+                ) {
+                    return PurchaseResult.Unavailable
+                }
                 val applied = cacheOperation("apply") { cache.apply(owner, result.value, requestedMonth, now(), requestedRange) } != null
                 if (applied && setOfflineAccess(access, true, expectedHome)) PurchaseResult.Success(Unit) else PurchaseResult.Unavailable
             }

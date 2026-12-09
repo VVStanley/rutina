@@ -92,11 +92,13 @@ internal fun PurchaseSnapshot.report(
     for (expense in finance.expenses) {
         if (expense.date !in period.first..period.last) continue
         val category = categories[expense.categoryId] ?: return null
+        if (category.parentId != null && category.parentId !in categories) return null
         lines += ExpenseLine(category.id, category.parentId, expense.recipientId, expense.amount.toBigInteger(), refund = false)
     }
     for (refund in finance.refunds) {
         if (refund.date !in period.first..period.last) continue
         val category = categories[refund.categoryId] ?: return null
+        if (category.parentId != null && category.parentId !in categories) return null
         lines += ExpenseLine(category.id, category.parentId, refund.recipientId, -refund.amount.toBigInteger(), refund = true)
     }
     return ExpenseReportSource(lines, updated, position.homeTimeZone)

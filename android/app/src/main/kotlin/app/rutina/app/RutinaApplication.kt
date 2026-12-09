@@ -28,7 +28,7 @@ class RutinaApplication : Application() {
             database.categories(),
             auth::purchaseSession,
             auth.purchaseHomeAccess,
-            auth::allowOfflineCategories,
+            purchases::refreshCategories,
             { Log.e("RutinaCategories", "Category cache unavailable") },
         )
     }
@@ -46,9 +46,9 @@ class RutinaApplication : Application() {
     internal val purchases by lazy {
         PurchaseRepository(
             remote = purchaseApi,
-            cache = RoomPurchaseCache(database, database.purchases(), database.finances()),
+            cache = RoomPurchaseCache(database, database.purchases(), database.finances(), database.categories()),
             session = auth::purchaseSession,
-            setOfflineAccess = auth::setOfflineAccess,
+            setOfflineAccess = { session, allowed, access -> auth.setOfflineAccess(session, allowed, access, includeCategories = true) },
             logError = { Log.e("RutinaPurchases", it) },
             homeAccess = auth.purchaseHomeAccess,
         )
