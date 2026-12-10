@@ -100,6 +100,7 @@
     <string name="home_cabinet">Кабинет</string>
     <string name="home_time_zone">Часовой пояс дома: %1$s</string>
     <string name="home_opening_balance">Начальный остаток, ₽</string>
+    <string name="home_change_balance_sign">Сменить знак суммы</string>
     <string name="home_complete_setup">Сохранить начальный остаток</string>
     <string name="home_awaiting_setup">Администратору дома нужно завершить настройку.</string>
     <string name="home_family">Состав семьи</string>
@@ -169,15 +170,12 @@
     <string name="finance_amount">Сумма, ₽</string>
     <string name="finance_received_on">Дата получения</string>
     <string name="finance_categories">Категории</string>
-    <string name="finance_current_balance">Текущий остаток: %1$s</string>
-    <string name="finance_income_total">Доходы за месяц: %1$s</string>
-    <string name="finance_expense_total">Расходы за месяц: %1$s</string>
+    <string name="finance_current_balance">Текущий остаток</string>
+    <string name="finance_income_total">Доходы за месяц</string>
+    <string name="finance_expense_total">Расходы за месяц</string>
     <string name="finance_operations">Операции за месяц</string>
-    <string name="finance_operation">%1$s · %2$s · %3$s</string>
     <string name="finance_no_operations">В этом месяце ещё нет операций.</string>
     <string name="finance_month_unavailable">Для просмотра операций за этот месяц нужна связь с сервером.</string>
-    <string name="finance_previous_month">Пред.</string>
-    <string name="finance_next_month">След.</string>
     <string name="finance_refresh_failed">Не удалось обновить. Для изменений нужна связь с сервером.</string>
     <string name="finance_invalid_income">Укажите сумму больше 0 ₽ с точностью до копейки и выберите категорию.</string>
     <string name="finance_invalid_date">Выберите дату от начала учёта до сегодняшнего дня.</string>
@@ -210,7 +208,7 @@
     <string name="refund_edit">Изменить возврат</string>
     <string name="refund_amount">Сумма возврата, ₽</string>
     <string name="refund_date">Дата получения денег</string>
-    <string name="refund_maximum">Максимальная сумма: %1$s</string>
+    <string name="refund_maximum">Максимальная сумма</string>
     <string name="refund_amount_invalid">Укажите положительную сумму не выше стоимости покупки.</string>
     <string name="refund_date_invalid">Выберите дату от даты покупки до сегодняшнего дня дома.</string>
     <string name="refund_need_connection">Подключитесь к серверу для загрузки деталей или изменений.</string>
@@ -233,6 +231,7 @@
     <string name="report_open">Посмотреть отчёт</string>
     <string name="report_title">Отчёт о расходах</string>
     <string name="report_period">Период</string>
+    <string name="report_apply_period">Применить</string>
     <string name="report_month">Месяц</string>
     <string name="report_year">Год</string>
     <string name="report_range">Выбрать даты</string>
@@ -252,5 +251,4 @@
     <string name="report_refunded">Учтены возвраты за период · %1$s</string>
     <string name="report_empty">За этот период по выбранным фильтрам покупок и возвратов нет.</string>
     <string name="report_breakdown">По категориям</string>
-    <string name="report_group">%1$s · %2$s</string>
 </resources>

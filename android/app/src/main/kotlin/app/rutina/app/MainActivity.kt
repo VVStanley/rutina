@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
@@ -207,8 +208,9 @@ class MainActivity : ComponentActivity() {
                             financeViewModel,
                             catalog,
                             categoryViewModel::open,
-                            refundViewModel::openRefund,
-                            openReport,
+                            createCategory = categoryViewModel::openCreate,
+                            openRefund = refundViewModel::openRefund,
+                            openReport = openReport,
                         ) {
                             section = Section.HOME
                         }
@@ -220,16 +222,21 @@ class MainActivity : ComponentActivity() {
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Text(stringResource(R.string.finance_home), style = MaterialTheme.typography.titleLarge)
-                            Button(onClick = {
-                                section = Section.PURCHASES
-                                purchaseViewModel.openForm()
-                            }) {
-                                Text(stringResource(R.string.finance_add_purchase))
+                            Button(
+                                onClick = {
+                                    section = Section.PURCHASES
+                                    purchaseViewModel.openForm()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text(stringResource(R.string.finance_add_purchase)) }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = { section = Section.FINANCES }, modifier = Modifier.weight(1f)) {
+                                    Text(stringResource(R.string.finance_title))
+                                }
+                                OutlinedButton(onClick = { openReport(null) }, modifier = Modifier.weight(1f)) {
+                                    Text(stringResource(R.string.report_open))
+                                }
                             }
-                            Button(onClick = { section = Section.FINANCES }) {
-                                Text(stringResource(R.string.finance_title))
-                            }
-                            Button(onClick = { openReport(null) }) { Text(stringResource(R.string.report_open)) }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 TextButton(onClick = { section = Section.PURCHASES }) {
                                     Text(stringResource(R.string.finance_purchases))
@@ -271,7 +278,7 @@ class MainActivity : ComponentActivity() {
             val shownRefund = refund
             if (shownRefund != null && signedIn && !purchaseAccess.blocked && sessionAccess.rejection == null) {
                 LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refundViewModel.refresh() }
-                RefundScreen(shownRefund, refundViewModel, catalog, refundViewModel::close)
+                RefundScreen(shownRefund, refundViewModel, catalog, refundViewModel::close) { TestVersionLabel() }
             }
         }
     }

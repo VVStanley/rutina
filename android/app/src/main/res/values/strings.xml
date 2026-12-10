@@ -100,6 +100,7 @@
     <string name="home_cabinet">Account</string>
     <string name="home_time_zone">Home time zone: %1$s</string>
     <string name="home_opening_balance">Opening balance, ₽</string>
+    <string name="home_change_balance_sign">Change amount sign</string>
     <string name="home_complete_setup">Save opening balance</string>
     <string name="home_awaiting_setup">The home administrator needs to complete setup.</string>
     <string name="home_family">Family</string>
@@ -169,15 +170,12 @@
     <string name="finance_amount">Amount, RUB</string>
     <string name="finance_received_on">Date received</string>
     <string name="finance_categories">Categories</string>
-    <string name="finance_current_balance">Current balance: %1$s</string>
-    <string name="finance_income_total">Monthly income: %1$s</string>
-    <string name="finance_expense_total">Monthly expenses: %1$s</string>
+    <string name="finance_current_balance">Current balance</string>
+    <string name="finance_income_total">Monthly income</string>
+    <string name="finance_expense_total">Monthly expenses</string>
     <string name="finance_operations">Monthly transactions</string>
-    <string name="finance_operation">%1$s · %2$s · %3$s</string>
     <string name="finance_no_operations">There are no transactions this month.</string>
     <string name="finance_month_unavailable">Connect to the server to view transactions for this month.</string>
-    <string name="finance_previous_month">Previous</string>
-    <string name="finance_next_month">Next</string>
     <string name="finance_refresh_failed">Could not refresh. Connect to the server to make changes.</string>
     <string name="finance_invalid_income">Enter an amount above zero with up to two decimal places and choose a category.</string>
     <string name="finance_invalid_date">Choose a date from the start of tracking through today.</string>
@@ -210,7 +208,7 @@
     <string name="refund_edit">Edit refund</string>
     <string name="refund_amount">Refund amount, RUB</string>
     <string name="refund_date">Date money was received</string>
-    <string name="refund_maximum">Maximum amount: %1$s</string>
+    <string name="refund_maximum">Maximum amount</string>
     <string name="refund_amount_invalid">Enter a positive amount up to the purchase price.</string>
     <string name="refund_date_invalid">Choose a date between the purchase date and today in your home.</string>
     <string name="refund_need_connection">Connect to the server to load details or make changes.</string>
@@ -233,6 +231,7 @@
     <string name="report_open">View report</string>
     <string name="report_title">Spending report</string>
     <string name="report_period">Period</string>
+    <string name="report_apply_period">Apply</string>
     <string name="report_month">Month</string>
     <string name="report_year">Year</string>
     <string name="report_range">Choose dates</string>
@@ -252,5 +251,4 @@
     <string name="report_refunded">Refunds in this period · %1$s</string>
     <string name="report_empty">No purchases or refunds match these filters for the selected period.</string>
     <string name="report_breakdown">By category</string>
-    <string name="report_group">%1$s · %2$s</string>
 </resources>

@@ -43,7 +43,7 @@ internal data class CategoryState(
     val epoch: PurchaseAccessEpoch? = null,
     val session: SessionAccess? = null,
     val open: Boolean = false,
-    val returnsToPurchase: Boolean = false,
+    val returnAfterCreate: Boolean = false,
     val catalog: CategoryCatalog? = null,
     val selected: Long? = null,
     val draft: CategoryDraft? = null,
@@ -112,7 +112,7 @@ internal class CategoryViewModel(
         mutableState.value =
             state.value.copy(
                 open = true,
-                returnsToPurchase = draft != null,
+                returnAfterCreate = draft != null,
                 selected = null,
                 draft = draft,
                 error = null,
@@ -153,10 +153,10 @@ internal class CategoryViewModel(
         if (current.busy) return
         mutableState.value =
             when {
-                current.returnsToPurchase -> {
+                current.returnAfterCreate -> {
                     current.copy(
                         open = false,
-                        returnsToPurchase = false,
+                        returnAfterCreate = false,
                         selected = null,
                         draft = null,
                         pending = null,
@@ -392,12 +392,12 @@ internal class CategoryViewModel(
         mutableState.value =
             when (result) {
                 is PurchaseResult.Success -> {
-                    val returnToPurchase = state.value.returnsToPurchase && state.value.savedAwaitingRefresh
+                    val closeAfterCreate = state.value.returnAfterCreate && state.value.savedAwaitingRefresh
                     state.value.copy(
                         catalog = result.value,
-                        open = state.value.open && !returnToPurchase,
-                        returnsToPurchase = state.value.returnsToPurchase && !returnToPurchase,
-                        selected = state.value.selected.takeUnless { returnToPurchase },
+                        open = state.value.open && !closeAfterCreate,
+                        returnAfterCreate = state.value.returnAfterCreate && !closeAfterCreate,
+                        selected = state.value.selected.takeUnless { closeAfterCreate },
                         online = true,
                         savedAwaitingRefresh = false,
                         draftIssue = state.value.draftIssue ?: parentIssue(state.value.draft, result.value),

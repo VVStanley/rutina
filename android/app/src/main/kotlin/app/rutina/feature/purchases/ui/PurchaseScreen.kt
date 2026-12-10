@@ -2,8 +2,8 @@ package app.rutina.feature.purchases.ui
 
 import android.app.DatePickerDialog
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,6 +22,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Tab
@@ -47,6 +48,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.rutina.R
+import app.rutina.core.ui.LabeledSelection
 import app.rutina.feature.purchases.data.CategoryCatalog
 import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.purchases.data.PurchaseDetails
@@ -216,6 +218,13 @@ private fun PurchaseList(
         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (state.suspendedForm == null) {
+            item {
+                Button(onClick = viewModel::openForm, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.purchase_add))
+                }
+            }
+        }
         item {
             PrimaryTabRow(selectedTabIndex = if (state.showingPlans) 0 else 1) {
                 Tab(
@@ -285,33 +294,27 @@ private fun PurchaseList(
             }
         }
         items(purchases, key = Purchase::id) { purchase ->
-            Row(
-                modifier = Modifier.fillMaxWidth().clickable { viewModel.openDetail(purchase.id) }.padding(vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(purchase.name, style = MaterialTheme.typography.titleMedium)
-                    val date = purchase.purchasedOn ?: purchase.dueOn
-                    date?.let {
-                        Text(
-                            if (purchase.planned) {
-                                stringResource(R.string.purchase_field_value, stringResource(R.string.purchase_due), formatDate(it))
-                            } else {
-                                formatDate(it)
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+            OutlinedCard(onClick = { viewModel.openDetail(purchase.id) }, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(purchase.name, style = MaterialTheme.typography.titleMedium)
+                        val date = purchase.purchasedOn ?: purchase.dueOn
+                        date?.let {
+                            Text(
+                                if (purchase.planned) {
+                                    stringResource(R.string.purchase_field_value, stringResource(R.string.purchase_due), formatDate(it))
+                                } else {
+                                    formatDate(it)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
                     }
-                }
-                Text(purchase.amountKopecks?.let { formatRubles(it) } ?: stringResource(R.string.purchase_price_unknown))
-            }
-            HorizontalDivider()
-        }
-        if (state.suspendedForm == null) {
-            item {
-                Button(onClick = viewModel::openForm, modifier = Modifier.fillMaxWidth()) {
-                    Text(stringResource(R.string.purchase_add))
+                    Text(purchase.amountKopecks?.let { formatRubles(it) } ?: stringResource(R.string.purchase_price_unknown))
                 }
             }
         }
@@ -619,10 +622,8 @@ internal fun OptionPicker(
 ) {
     var expanded by remember { mutableStateOf(false) }
     val value = options.find { it.id == selectedId }?.name ?: stringResource(placeholder)
-    Column {
-        OutlinedButton(onClick = { expanded = true }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
-            Text(stringResource(R.string.purchase_field_value, stringResource(label), value))
-        }
+    Box {
+        LabeledSelection(stringResource(label), value, enabled = enabled, expanded = expanded && enabled) { expanded = true }
         DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
             if (emptyOption != null) {
                 DropdownMenuItem(
@@ -660,7 +661,13 @@ private fun PurchaseDetail(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         val details = page.details
-        cached?.let { PurchaseFacts(it, catalog?.path(it.category.id)) }
+        cached?.let {
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PurchaseFacts(it, catalog?.path(it.category.id))
+                }
+            }
+        }
         page.message?.let { StatusText(it.resource()) }
         if (page.loading || page.deletion is Deletion.Submitting) StatusText(R.string.purchase_loading)
         when (page.deletion) {
@@ -826,22 +833,24 @@ private fun DraftFacts(
 ) {
     val draft = reference.draft
     val options = reference.options
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(stringResource(title), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
-        Fact(R.string.purchase_name, draft.name)
-        Fact(
-            if (draft.planned) R.string.purchase_price else R.string.purchase_amount,
-            draft.amount.ifBlank { stringResource(R.string.purchase_price_unknown) },
-        )
-        if (draft.planned) {
-            draft.dueOn?.let { Fact(R.string.purchase_due, formatDate(it)) }
-        } else {
-            draft.date?.let { Fact(R.string.purchase_date, formatDate(it)) }
+    OutlinedCard(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(stringResource(title), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+            Fact(R.string.purchase_name, draft.name)
+            Fact(
+                if (draft.planned) R.string.purchase_price else R.string.purchase_amount,
+                draft.amount.ifBlank { stringResource(R.string.purchase_price_unknown) },
+            )
+            if (draft.planned) {
+                draft.dueOn?.let { Fact(R.string.purchase_due, formatDate(it)) }
+            } else {
+                draft.date?.let { Fact(R.string.purchase_date, formatDate(it)) }
+            }
+            options?.categories?.find { it.id == draft.categoryId }?.let { Fact(R.string.purchase_category, it.name) }
+            val recipient = options?.recipients?.find { it.id == draft.recipientId }
+            Fact(R.string.purchase_recipient, recipient?.name ?: stringResource(R.string.purchase_family))
+            if (draft.comment.isNotBlank()) Fact(R.string.purchase_comment, draft.comment)
         }
-        options?.categories?.find { it.id == draft.categoryId }?.let { Fact(R.string.purchase_category, it.name) }
-        val recipient = options?.recipients?.find { it.id == draft.recipientId }
-        Fact(R.string.purchase_recipient, recipient?.name ?: stringResource(R.string.purchase_family))
-        if (draft.comment.isNotBlank()) Fact(R.string.purchase_comment, draft.comment)
     }
 }
 
@@ -850,9 +859,9 @@ private fun Fact(
     label: Int,
     value: String,
 ) {
-    Column {
-        Text(stringResource(label), style = MaterialTheme.typography.labelMedium)
-        Text(value)
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(stringResource(label), modifier = Modifier.weight(2f), style = MaterialTheme.typography.labelLarge)
+        Text(value, modifier = Modifier.weight(3f))
     }
 }
 

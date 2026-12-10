@@ -68,14 +68,7 @@ internal fun HomeScreen(
         if (home?.timeZone != null) Text(stringResource(R.string.home_time_zone, home.timeZone))
         state.notice?.let { HomeNoticeText(it) }
         if (setup && canManage) {
-            OutlinedTextField(
-                value = balance,
-                onValueChange = { balance = it },
-                label = { Text(stringResource(R.string.home_opening_balance)) },
-                singleLine = true,
-                enabled = !state.busy,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            OpeningBalanceField(balance, { balance = it }, enabled = !state.busy)
             Button(onClick = { viewModel.setup(balance) }, enabled = canWrite && balance.isNotBlank() && home.timeZone != null) {
                 Text(stringResource(R.string.home_complete_setup))
             }

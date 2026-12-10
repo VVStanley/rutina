@@ -12,12 +12,14 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.rutina.R
 import app.rutina.core.network.ErrorCode
@@ -71,16 +73,24 @@ private fun CategoryList(
     viewModel: CategoryViewModel,
 ) {
     if (state.catalog == null) return
-    Button(onClick = { viewModel.add(null) }, enabled = state.editable) { Text(stringResource(R.string.category_add)) }
+    Button(onClick = {
+        viewModel.add(null)
+    }, enabled = state.editable, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.category_add)) }
     if (state.entries.isEmpty()) Text(stringResource(R.string.category_empty))
     val children = state.entries.groupBy(CategoryEntry::parentId)
     val roots = children[null].orEmpty()
-    LazyColumn(Modifier.fillMaxWidth()) {
+    LazyColumn(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         items(roots, key = CategoryEntry::id) { root ->
-            TextButton(onClick = { viewModel.select(root.id) }, enabled = !state.busy) { Text(root.name) }
-            children[root.id].orEmpty().forEach { child ->
-                TextButton(onClick = { viewModel.select(child.id) }, enabled = !state.busy, modifier = Modifier.padding(start = 20.dp)) {
-                    Text(child.name)
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                TextButton(onClick = { viewModel.select(root.id) }, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) {
+                    Text(root.name, modifier = Modifier.fillMaxWidth(), fontWeight = FontWeight.SemiBold)
+                }
+                children[root.id].orEmpty().forEach { child ->
+                    TextButton(
+                        onClick = { viewModel.select(child.id) },
+                        enabled = !state.busy,
+                        modifier = Modifier.fillMaxWidth().padding(start = 20.dp),
+                    ) { Text(child.name, modifier = Modifier.fillMaxWidth()) }
                 }
             }
         }
