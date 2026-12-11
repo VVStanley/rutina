@@ -32,6 +32,10 @@ class ErrorCode(StrEnum):
     PURCHASE_DELETE_FORBIDDEN = "purchase_delete_forbidden"
     INCOME_NOT_FOUND = "income_not_found"
     FINANCE_VERSION_CONFLICT = "finance_version_conflict"
+    TASK_NOT_FOUND = "task_not_found"
+    TASK_VERSION_CONFLICT = "task_version_conflict"
+    TASK_RECIPIENT_UNAVAILABLE = "task_recipient_unavailable"
+    TASK_DATE_OUT_OF_RANGE = "task_date_out_of_range"
 
 
 class AppError(Exception):

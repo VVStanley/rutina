@@ -48,13 +48,17 @@ private val DarkColors =
     )
 
 @Composable
-internal fun RutinaScreen(content: @Composable () -> Unit) {
+internal fun RutinaScreen(
+    bottom: @Composable () -> Unit = {},
+    content: @Composable () -> Unit,
+) {
     MaterialTheme(colorScheme = if (isSystemInDarkTheme()) DarkColors else LightColors) {
         Surface(modifier = Modifier.fillMaxSize()) {
             Column(modifier = Modifier.safeDrawingPadding().imePadding()) {
                 Box(modifier = Modifier.weight(1f)) {
                     content()
                 }
+                bottom()
                 TestVersionLabel()
             }
         }

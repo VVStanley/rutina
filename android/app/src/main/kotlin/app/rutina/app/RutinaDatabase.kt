@@ -20,14 +20,18 @@ import app.rutina.feature.purchases.data.PurchaseCacheQueries
 import app.rutina.feature.purchases.data.PurchaseCacheUpdate
 import app.rutina.feature.purchases.data.PurchasePeriodRow
 import app.rutina.feature.purchases.data.PurchaseSyncPositionRow
+import app.rutina.feature.tasks.data.CachedTask
+import app.rutina.feature.tasks.data.TaskCache
+import app.rutina.feature.tasks.data.TaskPosition
 
 @Database(
     entities = [
         CachedPurchase::class, PurchaseCacheUpdate::class, PurchaseSyncPositionRow::class, PurchasePeriodRow::class,
         CachedFamilyCard::class, CachedCategory::class, CategorySyncPosition::class,
         FinanceBalanceRow::class, FinanceOperationRow::class, RefundRow::class,
+        CachedTask::class, TaskPosition::class,
     ],
-    version = 10,
+    version = 11,
     exportSchema = true,
 )
 internal abstract class RutinaDatabase : RoomDatabase() {
@@ -38,6 +42,8 @@ internal abstract class RutinaDatabase : RoomDatabase() {
     abstract fun categories(): CategoryCache
 
     abstract fun finances(): FinanceCache
+
+    abstract fun tasks(): TaskCache
 
     companion object {
         fun open(
@@ -56,6 +62,7 @@ internal abstract class RutinaDatabase : RoomDatabase() {
                     REFUND_CACHE_MIGRATION,
                     HOME_TIME_ZONE_MIGRATION,
                     EXPENSE_RECIPIENT_MIGRATION,
+                    TASK_CACHE_MIGRATION,
                 ).build()
     }
 }
@@ -187,6 +194,31 @@ private val PURCHASE_SYNC_MIGRATION =
             db.execSQL(
                 "CREATE TABLE purchase_sync_periods (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, month TEXT NOT NULL, " +
                     "refreshed_at_epoch_ms INTEGER NOT NULL, last_viewed_at_epoch_ms INTEGER, PRIMARY KEY(account_id, home_id, month))",
+            )
+        }
+    }
+
+private val TASK_CACHE_MIGRATION =
+    object : Migration(10, 11) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE cached_tasks (
+                    account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, id INTEGER NOT NULL, scope TEXT NOT NULL,
+                    version INTEGER NOT NULL, name TEXT NOT NULL, comment TEXT NOT NULL, planned_on TEXT, planned_at TEXT,
+                    recipient_id INTEGER, recipient_name TEXT, priority TEXT NOT NULL, completed_on TEXT,
+                    PRIMARY KEY(account_id, home_id, id)
+                )
+                """.trimIndent(),
+            )
+            db.execSQL(
+                """
+                CREATE TABLE task_positions (
+                    account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, scope TEXT NOT NULL, generation TEXT NOT NULL,
+                    revision INTEGER NOT NULL, home_zone TEXT NOT NULL, updated_at INTEGER NOT NULL, last_viewed_at INTEGER,
+                    PRIMARY KEY(account_id, home_id, scope)
+                )
+                """.trimIndent(),
             )
         }
     }

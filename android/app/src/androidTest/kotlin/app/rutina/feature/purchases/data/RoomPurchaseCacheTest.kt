@@ -468,6 +468,7 @@ class RoomPurchaseCacheTest {
                     .bufferedReader()
                     .use { JSONObject(it.readText()).getJSONObject("database") }
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removeTaskTables(legacy)
                 removeTimeZoneColumn(legacy)
                 legacy.execSQL("DROP TABLE finance_refunds")
                 legacy.execSQL("ALTER TABLE cached_purchases RENAME TO current_purchases")
@@ -525,6 +526,7 @@ class RoomPurchaseCacheTest {
             val previous = cache.read(OWNER)
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removeTaskTables(legacy)
                 removeTimeZoneColumn(legacy)
                 legacy.execSQL("DROP TABLE finance_operations")
                 legacy.execSQL(
@@ -542,6 +544,21 @@ class RoomPurchaseCacheTest {
             database.close()
             openDatabase()
             assertEquals(previous.copy(position = previous.position.copy(homeTimeZone = zone)), cache.read(OWNER))
+        }
+
+    @Test
+    fun migrationFromTenAddsTaskCacheAndPreservesPurchasedRows() =
+        runBlocking(Dispatchers.IO) {
+            cache.apply(OWNER, snapshot(listOf(ITEM)), null, STAMP)
+            val previous = cache.read(OWNER)
+            database.close()
+            context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removeTaskTables(legacy)
+                legacy.version = 10
+            }
+            openDatabase()
+            assertTrue(database.tasks().positions(OWNER.accountId, OWNER.homeId).isEmpty())
+            assertEquals(previous, cache.read(OWNER))
         }
 
     @Test
@@ -571,6 +588,11 @@ class RoomPurchaseCacheTest {
             cache.apply(OWNER, snapshot(listOf(ITEM)), null, STAMP)
             assertEquals(listOf(ITEM), cache.read(OWNER).purchases)
         }
+
+    private fun removeTaskTables(database: SQLiteDatabase) {
+        database.execSQL("DROP TABLE cached_tasks")
+        database.execSQL("DROP TABLE task_positions")
+    }
 
     private fun removeTimeZoneColumn(database: SQLiteDatabase) {
         val columns = "account_id, home_id, current_month, generation, revision, plans_refreshed_at_epoch_ms"

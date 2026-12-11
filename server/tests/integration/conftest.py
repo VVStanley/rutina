@@ -33,6 +33,7 @@ PURCHASE_TABLES = {
     "refunds",
     "refund_sync_changes",
 }
+TASK_TABLES = {"tasks", "task_sync_changes"}
 MIGRATION_CLOCK = datetime(2026, 11, 29, tzinfo=UTC)
 MIGRATION_TOKEN = "demo-session-created-before-purchases"
 LEGACY_RECIPIENT_ID = 1
@@ -161,8 +162,10 @@ def database() -> Settings:
             await engine.dispose()
 
     category_id, purchase_id = run(legacy_category_purchase())
-    command.upgrade(config, "head")
+    command.upgrade(config, "0010_refunds")
     assert run(tables()) == AUTH_TABLES | PURCHASE_TABLES | {"alembic_version"}
+    command.upgrade(config, "head")
+    assert run(tables()) == AUTH_TABLES | PURCHASE_TABLES | TASK_TABLES | {"alembic_version"}
     command.upgrade(config, "head")
     command.check(config)
 

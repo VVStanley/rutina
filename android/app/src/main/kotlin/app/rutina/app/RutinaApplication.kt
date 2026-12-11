@@ -14,6 +14,8 @@ import app.rutina.feature.purchases.data.CategoryRepository
 import app.rutina.feature.purchases.data.PurchaseApi
 import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.RoomPurchaseCache
+import app.rutina.feature.tasks.data.TaskApi
+import app.rutina.feature.tasks.data.TaskRepository
 
 class RutinaApplication : Application() {
     @Volatile internal var purchaseScreenVisible = false
@@ -53,6 +55,14 @@ class RutinaApplication : Application() {
             setOfflineAccess = { session, allowed, access -> auth.setOfflineAccess(session, allowed, access, includeCategories = true) },
             logError = { Log.e("RutinaPurchases", it) },
             homeAccess = auth.purchaseHomeAccess,
+        )
+    }
+    internal val tasks by lazy {
+        TaskRepository(
+            TaskApi(api, auth::rejectSession, auth::recheckSession),
+            auth,
+            database,
+            { Log.e("RutinaTasks", "Task cache unavailable") },
         )
     }
 }

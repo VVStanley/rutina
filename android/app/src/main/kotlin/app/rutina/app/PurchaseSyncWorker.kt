@@ -22,7 +22,9 @@ internal class PurchaseSyncWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as RutinaApplication
         if (app.purchaseScreenVisible) return Result.success()
-        return if (app.purchases.retryBackgroundRefresh()) Result.retry() else Result.success()
+        val retryPurchases = app.purchases.retryBackgroundRefresh()
+        val retryTasks = app.tasks.refreshInBackground()
+        return if (retryPurchases || retryTasks) Result.retry() else Result.success()
     }
 }
 

@@ -14,6 +14,7 @@ KOTLIN_PACKAGES = {
     "ErrorCode": "app.rutina.core.network",
     "FamilyCardKind": "app.rutina.feature.home.data",
     "PurchaseStatus": "app.rutina.feature.purchases.data",
+    "TaskPriority": "app.rutina.feature.tasks.data",
 }
 EnumValue = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")]
 

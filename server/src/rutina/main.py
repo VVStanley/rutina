@@ -18,6 +18,8 @@ from rutina.features.purchases.categories import CategoryService
 from rutina.features.purchases.category_router import build_category_router
 from rutina.features.purchases.router import build_purchase_router
 from rutina.features.purchases.service import PurchaseService
+from rutina.features.tasks.router import build_task_router
+from rutina.features.tasks.service import TaskService
 from rutina.observability import configure_logging, invalid_request, observe_request
 
 
@@ -43,4 +45,5 @@ def create_app(
     app.include_router(build_finance_router(FinanceService(engine, clock)))
     app.include_router(build_purchase_router(PurchaseService(engine, clock)))
     app.include_router(build_category_router(CategoryService(engine, clock)))
+    app.include_router(build_task_router(TaskService(engine, clock)))
     return app

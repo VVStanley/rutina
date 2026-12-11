@@ -12,6 +12,9 @@ from rutina.features.homes import (
     models as home_models,  # noqa: F401  # Register models on shared metadata.
 )
 from rutina.features.purchases.models import Purchase
+from rutina.features.tasks import (
+    models as task_models,  # noqa: F401  # Register models on shared metadata.
+)
 
 
 def run_migrations(connection: Connection) -> None:

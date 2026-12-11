@@ -15,6 +15,7 @@ from rutina.db.queries.homes import (
     get_home,
     list_cards,
 )
+from rutina.db.queries.tasks import card_has_tasks
 from rutina.db.session import connect
 from rutina.features.auth.credentials import (
     MAX_LOGIN_EMAIL_LENGTH,
@@ -132,7 +133,11 @@ class HomeService:
             card = await find_card(session, home.id, card_id)
             if card is None:
                 raise FamilyCardNotFoundError
-            if card.account_id is not None or await card_has_purchases(session, home.id, card_id):
+            if (
+                card.account_id is not None
+                or await card_has_purchases(session, home.id, card_id)
+                or await card_has_tasks(session, home.id, card_id)
+            ):
                 raise FamilyCardInUseError
             await session.delete(card)
 

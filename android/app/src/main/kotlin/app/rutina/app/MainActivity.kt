@@ -13,6 +13,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -45,10 +48,12 @@ import app.rutina.feature.purchases.ui.CategoryScreen
 import app.rutina.feature.purchases.ui.CategoryViewModel
 import app.rutina.feature.purchases.ui.PurchaseScreen
 import app.rutina.feature.purchases.ui.PurchaseViewModel
+import app.rutina.feature.tasks.ui.TaskScreen
+import app.rutina.feature.tasks.ui.TaskViewModel
 import java.time.YearMonth
 import java.time.ZoneId
 
-private enum class Section { HOME, PURCHASES, FINANCES, REPORT }
+private enum class Section { HOME, PURCHASES, TASKS, FINANCES, REPORT }
 
 class MainActivity : ComponentActivity() {
     private val rutina: RutinaApplication get() = application as RutinaApplication
@@ -76,6 +81,7 @@ class MainActivity : ComponentActivity() {
     private val purchaseViewModel: PurchaseViewModel by viewModels {
         PurchaseViewModel.factory(rutina.purchases, rutina.auth.sessionAccess, categoryViewModel::refresh)
     }
+    private val taskViewModel: TaskViewModel by viewModels { TaskViewModel.factory(rutina.tasks) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,15 +93,31 @@ class MainActivity : ComponentActivity() {
             val finance by financeViewModel.state.collectAsStateWithLifecycle()
             val refund by refundViewModel.state.collectAsStateWithLifecycle()
             val report by reportViewModel.state.collectAsStateWithLifecycle()
+            val tasks by taskViewModel.state.collectAsStateWithLifecycle()
             var section by rememberSaveable { mutableStateOf(Section.HOME) }
             var reportOrigin by rememberSaveable { mutableStateOf(Section.HOME) }
             var reportEntryMonth by rememberSaveable { mutableStateOf<String?>(null) }
+            var offlineTasks by rememberSaveable { mutableStateOf(false) }
             val categories by categoryViewModel.state.collectAsStateWithLifecycle()
             val purchaseAccess by rutina.auth.purchaseHomeAccess.collectAsStateWithLifecycle()
             val sessionAccess by rutina.auth.sessionAccess.collectAsStateWithLifecycle()
             val signedIn = authState == AuthState.SignedIn
             val timeZone = home.home?.timeZone
             val homeZone = timeZone?.let(ZoneId::of)
+            val configured =
+                signedIn && home.home?.accountingStartsOn != null &&
+                    !purchaseAccess.blocked && sessionAccess.rejection == null
+            val canOpenTasks =
+                configured ||
+                    (signedIn && home.home == null && offlineTasks && !purchaseAccess.blocked && sessionAccess.rejection == null)
+            val showTaskSection = canOpenTasks && !home.cabinet && section == Section.TASKS
+            LaunchedEffect(signedIn, sessionAccess, purchaseAccess.epoch) {
+                offlineTasks = signedIn && rutina.auth.purchaseSession()?.taskOfflineAllowed == true
+                if (offlineTasks && !showTaskSection) taskViewModel.refreshCached()
+            }
+            LaunchedEffect(showTaskSection, homeZone, purchaseAccess.epoch, sessionAccess) {
+                if (showTaskSection) taskViewModel.open(homeZone) else taskViewModel.close()
+            }
             val openReport: (YearMonth?) -> Unit = { month ->
                 reportOrigin = section
                 reportEntryMonth = month?.toString()
@@ -163,7 +185,13 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(finance.message) {
                 if (finance.message == R.string.finance_category_unavailable) categoryViewModel.refresh()
             }
-            RutinaScreen {
+            RutinaScreen(bottom = {
+                if (canOpenTasks && !home.cabinet && refund == null && !categories.open &&
+                    section in setOf(Section.HOME, Section.PURCHASES, Section.TASKS)
+                ) {
+                    MainNavigation(section, enabled = !tasks.saving, onSection = { section = it }, onCabinet = homeViewModel::openCabinet)
+                }
+            }) {
                 when {
                     !signedIn -> {
                         AuthScreen(authState, authViewModel)
@@ -230,19 +258,34 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    showTaskSection -> {
+                        TaskScreen(tasks, taskViewModel, home.cards, home.home?.canManage == true) { section = Section.HOME }
+                    }
+
                     section == Section.HOME && !purchaseAccess.blocked && sessionAccess.rejection == null -> {
                         Column(
                             modifier = Modifier.fillMaxWidth().padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
                             Text(stringResource(R.string.finance_home), style = MaterialTheme.typography.titleLarge)
-                            Button(
-                                onClick = {
-                                    section = Section.PURCHASES
-                                    purchaseViewModel.openForm()
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) { Text(stringResource(R.string.finance_add_purchase)) }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (configured) {
+                                    Button(
+                                        onClick = {
+                                            section = Section.TASKS
+                                            taskViewModel.open(homeZone, add = true)
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    ) { Text(stringResource(R.string.task_add)) }
+                                }
+                                Button(
+                                    onClick = {
+                                        section = Section.PURCHASES
+                                        purchaseViewModel.openForm()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) { Text(stringResource(R.string.finance_add_purchase)) }
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(onClick = { section = Section.FINANCES }, modifier = Modifier.weight(1f)) {
                                     Text(stringResource(R.string.finance_title))
@@ -251,12 +294,14 @@ class MainActivity : ComponentActivity() {
                                     Text(stringResource(R.string.report_open))
                                 }
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                TextButton(onClick = { section = Section.PURCHASES }) {
-                                    Text(stringResource(R.string.finance_purchases))
-                                }
-                                TextButton(onClick = homeViewModel::openCabinet) {
-                                    Text(stringResource(R.string.home_cabinet))
+                            if (!canOpenTasks) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = { section = Section.PURCHASES }) {
+                                        Text(stringResource(R.string.finance_purchases))
+                                    }
+                                    TextButton(onClick = homeViewModel::openCabinet) {
+                                        Text(stringResource(R.string.home_cabinet))
+                                    }
                                 }
                             }
                         }
@@ -312,6 +357,57 @@ class MainActivity : ComponentActivity() {
             homeViewModel.refresh()
             purchaseViewModel.refresh()
             categoryViewModel.refresh()
+            taskViewModel.refreshCached()
         }
+    }
+}
+
+@androidx.compose.runtime.Composable
+private fun MainNavigation(
+    section: Section,
+    enabled: Boolean,
+    onSection: (Section) -> Unit,
+    onCabinet: () -> Unit,
+) {
+    val palette = MaterialTheme.colorScheme
+    val itemColors =
+        NavigationBarItemDefaults.colors(
+            selectedIconColor = palette.onPrimaryContainer,
+            selectedTextColor = palette.primary,
+            indicatorColor = palette.primaryContainer,
+        )
+    NavigationBar(containerColor = palette.surfaceContainerLowest) {
+        NavigationBarItem(
+            section == Section.HOME,
+            { onSection(Section.HOME) },
+            { Text("⌂") },
+            enabled = enabled,
+            label = { Text(stringResource(R.string.finance_home)) },
+            colors = itemColors,
+        )
+        NavigationBarItem(
+            section == Section.PURCHASES,
+            { onSection(Section.PURCHASES) },
+            { Text("≡") },
+            enabled = enabled,
+            label = { Text(stringResource(R.string.finance_purchases)) },
+            colors = itemColors,
+        )
+        NavigationBarItem(
+            section == Section.TASKS,
+            { onSection(Section.TASKS) },
+            { Text("✓") },
+            enabled = enabled,
+            label = { Text(stringResource(R.string.task_title)) },
+            colors = itemColors,
+        )
+        NavigationBarItem(
+            false,
+            onCabinet,
+            { Text("○") },
+            enabled = enabled,
+            label = { Text(stringResource(R.string.home_cabinet)) },
+            colors = itemColors,
+        )
     }
 }

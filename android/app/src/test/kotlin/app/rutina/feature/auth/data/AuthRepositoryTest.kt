@@ -107,6 +107,26 @@ class AuthRepositoryTest {
         }
 
     @Test
+    fun taskCopyEnablesOfflineEntryAndKnownHomeDenialRevokesIt() =
+        runTest {
+            val store = createStore()
+            store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
+            store.confirmHome(FIRST_TOKEN, ACCOUNT_ID, HOME_ID)
+            val offline = repository(store, check = { AuthApiResult.Unavailable })
+            val binding = store.read()
+            val epoch = offline.purchaseHomeAccess.value.epoch
+            assertEquals(AuthOutcome.SERVER_UNAVAILABLE, offline.checkSession())
+            assertTrue(offline.setTaskOfflineAccess(binding, epoch, true))
+            assertEquals(binding.copy(taskOfflineAllowed = true), createStore().read())
+            assertEquals(AuthOutcome.SIGNED_IN, offline.checkSession())
+
+            offline.rejectSession(FIRST_TOKEN, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
+            assertFalse(createStore().read().taskOfflineAllowed)
+            assertFalse(offline.setTaskOfflineAccess(binding, epoch, true))
+            assertEquals(AuthOutcome.SERVER_UNAVAILABLE, offline.checkSession())
+        }
+
+    @Test
     fun unavailableApiKeepsSavedBindingAndToken() =
         runTest {
             val store = createStore()

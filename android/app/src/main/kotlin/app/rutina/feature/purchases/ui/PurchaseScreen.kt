@@ -49,6 +49,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.rutina.R
 import app.rutina.core.ui.LabeledSelection
+import app.rutina.core.ui.MonthDialog
+import app.rutina.core.ui.formatMonth
 import app.rutina.feature.purchases.data.CategoryCatalog
 import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.purchases.data.PurchaseDetails
@@ -210,7 +212,7 @@ private fun PurchaseList(
     val stamp = state.listStamp
     if (choosingMonth && !state.showingPlans) {
         val latest = state.currentMonth ?: YearMonth.now()
-        PurchaseMonthDialog(state.selectedMonth ?: latest, latest, onDismiss = { choosingMonth = false }) { month ->
+        MonthDialog(state.selectedMonth ?: latest, latest, onDismiss = { choosingMonth = false }) { month ->
             choosingMonth = false
             viewModel.selectMonth(month)
         }
@@ -327,48 +329,6 @@ private fun PurchaseList(
 private fun CategoryLink(open: () -> Unit) {
     OutlinedButton(onClick = open, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.category_title)) }
 }
-
-@Composable
-private fun PurchaseMonthDialog(
-    initial: YearMonth,
-    latest: YearMonth,
-    onDismiss: () -> Unit,
-    onChoose: (YearMonth) -> Unit,
-) {
-    var month by remember(initial, latest) { mutableStateOf(minOf(initial, latest)) }
-    val previous = stringResource(R.string.purchase_previous_month)
-    val next = stringResource(R.string.purchase_next_month)
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.purchase_choose_month)) },
-        text = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                TextButton(
-                    onClick = { month = month.minusMonths(1) },
-                    enabled = month > YearMonth.of(1, 1),
-                    modifier = Modifier.semantics { contentDescription = previous },
-                ) { Text("‹") }
-                Text(month.formatMonth())
-                TextButton(
-                    onClick = { month = month.plusMonths(1) },
-                    enabled = month < latest,
-                    modifier = Modifier.semantics { contentDescription = next },
-                ) { Text("›") }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onChoose(month) }) { Text(stringResource(R.string.purchase_show_month)) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.purchase_cancel)) } },
-    )
-}
-
-@Composable
-private fun YearMonth.formatMonth(): String = format(DateTimeFormatter.ofPattern("LLLL yyyy", LocalConfiguration.current.locales[0]))
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
