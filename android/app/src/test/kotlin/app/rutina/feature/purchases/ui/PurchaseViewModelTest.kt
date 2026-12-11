@@ -1348,6 +1348,61 @@ class PurchaseViewModelTest {
         }
 
     @Test
+    fun financeRetryReusesSubmissionAndConfirmedSaveSurvivesFailedRefresh() =
+        runTest(dispatcher) {
+            val finance = FinanceViewModel(newRepository())
+            remote.incomes = emptyList()
+            finance.refresh()
+            runCurrent()
+            finance.editIncome(null)
+            val draft = checkNotNull(finance.state.value.editor).copy(amount = "33,10", categoryId = 3, comment = "Draft")
+            finance.updateEditor(draft)
+            remote.financeReply = { PurchaseResult.Unknown }
+            finance.saveIncome()
+            runCurrent()
+            assertTrue(finance.state.value.retryResult)
+            assertEquals(draft, finance.state.value.editor)
+            remote.financeReply = { PurchaseResult.Success(Unit) }
+            remote.listResult = { PurchaseResult.Unavailable }
+
+            finance.retryResult()
+            runCurrent()
+
+            assertEquals(1, remote.issues)
+            assertEquals(2, remote.financeCommands.size)
+            assertEquals(remote.financeCommands[0], remote.financeCommands[1])
+            assertFalse(finance.state.value.retryResult)
+            assertNull(finance.state.value.editor)
+            assertTrue(finance.state.value.refreshFailed)
+        }
+
+    @Test
+    fun financeAccessDeniedDuringMutationDiscardsTheLateSuccess() =
+        runTest(dispatcher) {
+            val permissions = MutableStateFlow(PurchaseHomeAccess())
+            val finance = FinanceViewModel(newRepository(permissions))
+            remote.incomes = emptyList()
+            finance.refresh()
+            runCurrent()
+            finance.editIncome(null)
+            finance.updateEditor(checkNotNull(finance.state.value.editor).copy(amount = "33,10", categoryId = 3))
+            val reply = CompletableDeferred<PurchaseResult<Unit>>()
+            remote.financeReply = { reply.await() }
+            finance.saveIncome()
+            runCurrent()
+            assertEquals(1, remote.financeCommands.size)
+            permissions.value = PurchaseHomeAccess(blocked = true)
+            runCurrent()
+            reply.complete(PurchaseResult.Success(Unit))
+            runCurrent()
+
+            assertNull(finance.state.value.finance)
+            assertNull(finance.state.value.editor)
+            assertFalse(finance.state.value.retryResult)
+            assertEquals(1, remote.listCalls)
+        }
+
+    @Test
     fun financeConflictOpensCurrentIncomeAndKeepsPreviousInput() =
         runTest(dispatcher) {
             val finance = FinanceViewModel(newRepository())
@@ -1560,6 +1615,8 @@ class PurchaseViewModelTest {
         var incomeLookupCalls = 0
             private set
         val requestedMonths = mutableListOf<YearMonth?>()
+        val financeCommands = mutableListOf<Pair<UUID, FinanceChange>>()
+        var financeReply: suspend () -> PurchaseResult<Unit> = { PurchaseResult.Rejected(ErrorCode.FINANCE_VERSION_CONFLICT) }
 
         var stamp = STAMP
         var issueReply: suspend () -> PurchaseResult<UUID> = { PurchaseResult.Success(UUID(0, issues.toLong())) }
@@ -1636,7 +1693,10 @@ class PurchaseViewModelTest {
         override suspend fun mutateFinance(
             id: UUID,
             change: FinanceChange,
-        ): PurchaseResult<Unit> = PurchaseResult.Rejected(ErrorCode.FINANCE_VERSION_CONFLICT)
+        ): PurchaseResult<Unit> {
+            financeCommands.add(id to change)
+            return financeReply()
+        }
 
         override suspend fun form(): PurchaseResult<PurchaseOptions> {
             formCalls += 1

@@ -199,6 +199,7 @@
     <string name="finance_confirm">Confirm</string>
     <string name="finance_review_latest">Review current entry</string>
     <string name="finance_generation_changed">Household data has changed after recovery. Open the entry again or save a new income with a newly selected category.</string>
+    <string name="purchase_generation_changed">Household data has changed after recovery. Open the purchase again or use this draft to create a new purchase.</string>
     <string name="finance_previous_draft">Your previous input</string>
     <string name="finance_previous_amount">Your previous input: %1$s</string>
     <string name="finance_empty_comment">No comment</string>

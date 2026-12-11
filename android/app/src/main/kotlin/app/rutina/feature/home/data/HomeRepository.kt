@@ -7,6 +7,7 @@ import app.rutina.feature.auth.data.PurchaseHomeAccess
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.UUID
 
 internal interface HomeData {
     suspend fun state(): HomeResult<ConfirmedHome>
@@ -34,11 +35,14 @@ internal class HomeRepository(
     private val session: suspend () -> LocalSession?,
     private val cache: HomeCache,
     private val homeAccess: StateFlow<PurchaseHomeAccess>,
-    private val allowOfflineFamily: suspend (LocalSession, PurchaseAccessEpoch) -> Boolean,
+    private val allowOfflineFamily: suspend (LocalSession, PurchaseAccessEpoch, () -> Boolean) -> Boolean,
     private val blockPurchases: (String) -> Unit,
     private val logError: () -> Unit,
+    private val replacementGeneration: StateFlow<UUID?>? = null,
 ) : HomeData {
     private val familyRefresh = Mutex()
+
+    @Volatile private var familySnapshotGeneration: UUID? = null
 
     override suspend fun state(): HomeResult<ConfirmedHome> = readState(api::state)
 
@@ -57,11 +61,13 @@ internal class HomeRepository(
         val accountId = current.accountId ?: return emptyList()
         val homeId = current.homeId ?: return emptyList()
         if (!current.familyOfflineAllowed) return emptyList()
+        val generation = replacementGeneration?.value
+        if (generation != null && familySnapshotGeneration != generation) return emptyList()
         return try {
             val cards = cache.cards(accountId, homeId).map(CachedFamilyCard::toCard)
             val latest = session()
             if (latest?.familyOfflineAllowed == true && latest.token == current.token &&
-                latest.accountId == accountId && latest.homeId == homeId
+                latest.accountId == accountId && latest.homeId == homeId && replacementGeneration?.value == generation
             ) {
                 cards
             } else {
@@ -90,17 +96,23 @@ internal class HomeRepository(
         val homeId = current.homeId ?: return HomeResult.Unavailable
         val token = current.token ?: return HomeResult.Unavailable
         if (homeAccess.value.epoch !== epoch) return HomeResult.Unavailable
+        val generation = replacementGeneration?.value
         val result = api.family(token)
         if (session()?.token != token) return HomeResult.Unavailable
         if (result is HomeResult.Success) {
-            if (homeAccess.value.epoch !== epoch) return HomeResult.Unavailable
+            if (homeAccess.value.epoch !== epoch || replacementGeneration?.value != generation) return HomeResult.Unavailable
             try {
                 cache.replaceCards(accountId, homeId, result.value.map { it.cached(accountId, homeId) })
-                if (cacheOffline) allowOfflineFamily(current, epoch)
+                if (replacementGeneration?.value == generation) {
+                    familySnapshotGeneration = generation
+                    if (cacheOffline) allowOfflineFamily(current, epoch) { replacementGeneration?.value == generation }
+                }
             } catch (_: SQLiteException) {
                 logError()
             }
-            if (session()?.token != token || homeAccess.value.epoch !== epoch) return HomeResult.Unavailable
+            if (session()?.token != token || homeAccess.value.epoch !== epoch || replacementGeneration?.value != generation) {
+                return HomeResult.Unavailable
+            }
         }
         return result
     }
@@ -114,25 +126,38 @@ internal class HomeRepository(
         val homeId = current.homeId ?: return HomeResult.Unavailable
         val token = current.token ?: return HomeResult.Unavailable
         val epoch = homeAccess.value.epoch
-        val result = request(token)
-        if (session()?.token != token || homeAccess.value.epoch !== epoch) return HomeResult.Unavailable
-        if (result is HomeResult.Success) {
-            try {
-                updateCache(accountId, homeId, result.value)
-            } catch (_: SQLiteException) {
-                logError()
-            }
+        val generation = replacementGeneration?.value
+
+        suspend fun stillCurrent(): Boolean {
+            val latest = session()
+            return latest?.token == token && latest.accountId == accountId && latest.homeId == homeId &&
+                homeAccess.value.epoch === epoch && replacementGeneration?.value == generation
         }
-        return if (session()?.token == token && homeAccess.value.epoch === epoch) result else HomeResult.Unavailable
+        return familyRefresh.withLock {
+            if (!stillCurrent()) return@withLock HomeResult.Unavailable
+            val result = request(token)
+            if (!stillCurrent()) return@withLock HomeResult.Unavailable
+            if (result is HomeResult.Success) {
+                try {
+                    updateCache(accountId, homeId, result.value)
+                } catch (_: SQLiteException) {
+                    logError()
+                }
+            }
+            if (stillCurrent()) result else HomeResult.Unavailable
+        }
     }
 
     private suspend fun readState(request: suspend (String) -> HomeResult<HomeState>): HomeResult<ConfirmedHome> {
         val token = session()?.token ?: return HomeResult.Unavailable
         val epoch = homeAccess.value.epoch
+        val generation = replacementGeneration?.value
         val result = request(token)
         val current = session()
         val access = homeAccess.value
-        if (current?.token != token || access.epoch !== epoch) return HomeResult.Unavailable
+        if (current?.token != token || access.epoch !== epoch || replacementGeneration?.value != generation) {
+            return HomeResult.Unavailable
+        }
         return when (result) {
             is HomeResult.Success -> {
                 val state = result.value

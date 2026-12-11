@@ -41,6 +41,7 @@ class RutinaApplication : Application() {
             auth::allowOfflineFamily,
             { token -> auth.rejectSession(token, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED) },
             { Log.e("RutinaHome", "Family cache unavailable") },
+            purchases.replacementGeneration,
         )
     }
     internal val purchases by lazy {

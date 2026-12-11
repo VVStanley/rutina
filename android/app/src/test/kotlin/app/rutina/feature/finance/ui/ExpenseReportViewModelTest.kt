@@ -3,6 +3,7 @@ package app.rutina.feature.finance.ui
 import app.rutina.feature.auth.data.LocalSession
 import app.rutina.feature.auth.data.PurchaseAccessEpoch
 import app.rutina.feature.auth.data.PurchaseHomeAccess
+import app.rutina.feature.auth.data.SessionAccess
 import app.rutina.feature.finance.data.ExpenseFilter
 import app.rutina.feature.finance.data.FinanceBalance
 import app.rutina.feature.finance.data.FinanceExpense
@@ -36,6 +37,7 @@ import app.rutina.feature.purchases.data.PurchaseSnapshot
 import app.rutina.feature.purchases.data.PurchaseSyncMonth
 import app.rutina.feature.purchases.data.PurchaseSyncRequest
 import app.rutina.feature.purchases.data.PurchaseSyncResponse
+import app.rutina.feature.purchases.ui.PurchaseViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -153,6 +155,82 @@ class ExpenseReportViewModelTest {
             assertFalse(state.loading)
             assertNull(state.source)
             assertNull(state.catalog)
+        }
+
+    @Test
+    fun failedBackgroundReplacementClearsPublishedSnapshotsUntilRecovery() =
+        withMain {
+            val fixture = Fixture()
+            fixture.remote.replies.add { PurchaseResult.Success(response()) }
+            val report = fixture.open()
+            runCurrent()
+            val purchases = PurchaseViewModel(fixture.repository, MutableStateFlow(SessionAccess()))
+            fixture.remote.replies.add { PurchaseResult.Success(response()) }
+            purchases.openList()
+            runCurrent()
+            assertTrue(
+                purchases.state.value.purchases
+                    .isNotEmpty(),
+            )
+            val finance = FinanceViewModel(fixture.repository)
+            fixture.remote.replies.add { PurchaseResult.Success(response()) }
+            finance.refresh()
+            runCurrent()
+            finance.editIncome(null)
+            val draft = checkNotNull(finance.state.value.editor).copy(amount = "12,30", comment = "Draft")
+            finance.updateEditor(draft)
+            assertEquals(
+                GENERATION,
+                finance.state.value.finance
+                    ?.generation,
+            )
+            assertTrue(report.state.value?.source != null)
+
+            fixture.cache.failApply = true
+            val replacement = UUID(0, 2)
+            fixture.remote.replies.add { PurchaseResult.Success(response(generation = replacement)) }
+            assertTrue(fixture.repository.retryBackgroundRefresh())
+            runCurrent()
+
+            assertFalse(fixture.session.offlineAllowed)
+            assertNull(finance.state.value.finance)
+            assertEquals(draft, finance.state.value.editor)
+            assertNull(report.state.value?.source)
+            assertNull(report.state.value?.catalog)
+            assertEquals(emptyList<FamilyCard>(), report.state.value?.cards)
+            assertTrue(
+                purchases.state.value.purchases
+                    .isEmpty(),
+            )
+            assertTrue(purchases.state.value.generationUnavailable)
+            finance.refresh()
+            report.refresh(ZoneOffset.UTC)
+            runCurrent()
+            assertNull(finance.state.value.finance)
+            assertNull(report.state.value?.source)
+
+            fixture.cache.failApply = false
+            fixture.remote.replies.add { PurchaseResult.Success(response(generation = replacement)) }
+            finance.refresh()
+            runCurrent()
+            fixture.remote.replies.add { PurchaseResult.Success(response(generation = replacement)) }
+            report.refresh(ZoneOffset.UTC)
+            runCurrent()
+            fixture.remote.replies.add { PurchaseResult.Success(response(generation = replacement)) }
+            purchases.refresh()
+            runCurrent()
+
+            assertEquals(
+                replacement,
+                finance.state.value.finance
+                    ?.generation,
+            )
+            assertEquals(draft, finance.state.value.editor)
+            assertTrue(finance.state.value.generationChanged)
+            assertEquals(replacement, report.state.value?.generation)
+            assertTrue(report.state.value?.source != null)
+            assertEquals(replacement, purchases.state.value.syncGeneration)
+            assertFalse(purchases.state.value.generationUnavailable)
         }
 
     @Test

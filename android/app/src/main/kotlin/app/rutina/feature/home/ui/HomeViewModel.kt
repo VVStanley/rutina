@@ -43,10 +43,12 @@ internal data class HomeUiState(
     val notice: HomeNotice? = null,
     val pendingCard: FamilyCardDraft? = null,
     val lastAddedCard: Long? = null,
+    val openPurchases: Boolean = false,
 )
 
 internal class HomeViewModel(
     private val repository: HomeData,
+    replacementGeneration: StateFlow<UUID?>? = null,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(HomeUiState())
     val state: StateFlow<HomeUiState> = mutableState.asStateFlow()
@@ -54,7 +56,20 @@ internal class HomeViewModel(
     private var refreshing = false
     private var refreshPending = false
     private var confirmedHome: ConfirmedHome? = null
-    private var openPurchases = false
+
+    init {
+        if (replacementGeneration != null) {
+            viewModelScope.launch {
+                replacementGeneration.collect { generation ->
+                    if (generation != null) {
+                        confirmedHome = null
+                        mutableState.value = mutableState.value.copy(home = null, cards = emptyList(), connected = false)
+                        requestRefresh(afterCurrent = true)
+                    }
+                }
+            }
+        }
+    }
 
     fun closeSession() {
         operation?.cancel()
@@ -62,11 +77,12 @@ internal class HomeViewModel(
         refreshing = false
         refreshPending = false
         confirmedHome = null
-        openPurchases = false
         mutableState.value = HomeUiState()
     }
 
-    fun takePurchaseRoute(): Boolean = openPurchases.also { openPurchases = false }
+    fun consumePurchaseRoute() {
+        mutableState.value = mutableState.value.copy(openPurchases = false)
+    }
 
     fun consumeAddedCard(id: Long): Boolean {
         val current = mutableState.value
@@ -77,8 +93,7 @@ internal class HomeViewModel(
 
     fun onHomeRestricted() {
         confirmedHome = null
-        openPurchases = false
-        mutableState.value = mutableState.value.copy(cards = emptyList(), connected = false)
+        mutableState.value = mutableState.value.copy(cards = emptyList(), connected = false, openPurchases = false)
         requestRefresh(afterCurrent = true)
     }
 
@@ -196,7 +211,6 @@ internal class HomeViewModel(
                 val home = result.value.state
                 val previous = mutableState.value
                 val completed = previous.home != null && previous.home.accountingStartsOn == null && home.accountingStartsOn != null
-                if (completed) openPurchases = true
                 val cards =
                     if (home.accountingStartsOn == null && (!home.canManage || previous.home?.accountingStartsOn != null)) {
                         emptyList()
@@ -210,6 +224,7 @@ internal class HomeViewModel(
                         loaded = true,
                         connected = true,
                         cabinet = previous.cabinet && !completed,
+                        openPurchases = previous.openPurchases || completed,
                     )
                 result.value
             }
@@ -252,10 +267,9 @@ internal class HomeViewModel(
         home: ConfirmedHome,
         attemptedAmount: Long,
     ) {
-        openPurchases = true
         confirmedHome = home
         val notice = if (home.state.openingBalanceKopecks == attemptedAmount) null else HomeNotice.ALREADY_CONFIGURED
-        mutableState.value = mutableState.value.copy(home = home.state, cabinet = false, notice = notice)
+        mutableState.value = mutableState.value.copy(home = home.state, cabinet = false, notice = notice, openPurchases = true)
     }
 
     private fun discardCard(id: Long) {
@@ -302,7 +316,10 @@ internal class HomeViewModel(
     }
 
     companion object {
-        fun factory(repository: HomeData): ViewModelProvider.Factory = viewModelFactory { initializer { HomeViewModel(repository) } }
+        fun factory(
+            repository: HomeData,
+            replacementGeneration: StateFlow<UUID?>,
+        ): ViewModelProvider.Factory = viewModelFactory { initializer { HomeViewModel(repository, replacementGeneration) } }
     }
 }
 

@@ -53,9 +53,16 @@ private enum class Section { HOME, PURCHASES, FINANCES, REPORT }
 class MainActivity : ComponentActivity() {
     private val rutina: RutinaApplication get() = application as RutinaApplication
     private val authViewModel: AuthViewModel by viewModels { AuthViewModel.factory(rutina.auth) }
-    private val homeViewModel: HomeViewModel by viewModels { HomeViewModel.factory(rutina.home) }
+    private val homeViewModel: HomeViewModel by viewModels {
+        HomeViewModel.factory(rutina.home, rutina.purchases.replacementGeneration)
+    }
     private val categoryViewModel: CategoryViewModel by viewModels {
-        CategoryViewModel.factory(rutina.categories, rutina.auth.purchaseHomeAccess, rutina.auth.sessionAccess)
+        CategoryViewModel.factory(
+            rutina.categories,
+            rutina.auth.purchaseHomeAccess,
+            rutina.auth.sessionAccess,
+            rutina.purchases.replacementGeneration,
+        )
     }
     private val financeViewModel: FinanceViewModel by viewModels {
         FinanceViewModel.factory(rutina.purchases, categoryViewModel::refreshAfterExchange)
@@ -113,6 +120,13 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(purchaseAccess) {
                 if (signedIn && purchaseAccess.blocked && (home.home?.accountingStartsOn != null || home.cabinet)) {
                     homeViewModel.onHomeRestricted()
+                }
+            }
+            LaunchedEffect(signedIn, home.openPurchases) {
+                if (signedIn && home.openPurchases) {
+                    section = Section.PURCHASES
+                    purchaseViewModel.openListAfterSetup()
+                    homeViewModel.consumePurchaseRoute()
                 }
             }
             LaunchedEffect(signedIn, home.loaded, home.home?.accountingStartsOn) {
@@ -250,7 +264,6 @@ class MainActivity : ComponentActivity() {
 
                     else -> {
                         LaunchedEffect(Unit) {
-                            homeViewModel.takePurchaseRoute()
                             purchaseViewModel.refresh()
                             purchaseViewModel.refreshOptions()
                         }

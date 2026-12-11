@@ -120,6 +120,34 @@ class HomeViewModelTest {
         }
 
     @Test
+    fun setupOpensPurchasesOnceAfterLocalOrRemoteConfirmation() =
+        runTest(dispatcher) {
+            for (local in listOf(true, false)) {
+                val data = FakeHomeData()
+                val configured = data.home
+                val viewModel = HomeViewModel(data)
+                data.home = configured.copy(openingBalanceKopecks = null, accountingStartsOn = null)
+                viewModel.refresh()
+                runCurrent()
+                assertFalse(viewModel.state.value.openPurchases)
+
+                if (local) {
+                    viewModel.setup("0")
+                } else {
+                    data.home = configured
+                    viewModel.refresh()
+                }
+                runCurrent()
+                assertTrue(viewModel.state.value.openPurchases)
+                assertEquals(configured, viewModel.state.value.home)
+                viewModel.consumePurchaseRoute()
+                viewModel.refresh()
+                runCurrent()
+                assertFalse(viewModel.state.value.openPurchases)
+            }
+        }
+
+    @Test
     fun restrictionDuringRefreshRechecksOnceAndSessionCloseDiscardsTheRecheck() =
         runTest(dispatcher) {
             for (closeSession in listOf(false, true)) {

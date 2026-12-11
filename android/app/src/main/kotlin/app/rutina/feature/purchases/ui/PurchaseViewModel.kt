@@ -97,6 +97,7 @@ internal enum class PurchaseMessage {
     EDIT_CONFLICT,
     EDIT_REFRESH_REQUIRED,
     EDIT_REMOVED,
+    GENERATION_CHANGED,
     PURCHASE_REMOVED,
     DELETE_CHANGED,
     DELETE_FORBIDDEN,
@@ -134,7 +135,9 @@ internal sealed interface PurchasePage {
         val transition: PurchaseTransition? = null,
     ) : PurchasePage {
         val uncertain: Boolean get() = pending != null || message == PurchaseMessage.RESULT_UNAVAILABLE
-        val editable: Boolean get() = !submitting && !uncertain && conflict == null && message != PurchaseMessage.EDIT_REMOVED
+        val editable: Boolean get() =
+            !submitting && !uncertain && conflict == null &&
+                message != PurchaseMessage.EDIT_REMOVED && message != PurchaseMessage.GENERATION_CHANGED
     }
 }
 
@@ -146,6 +149,7 @@ internal data class PurchaseState(
     val refreshing: Boolean = false,
     val refreshFailed: Boolean = false,
     val homeNotConfigured: Boolean = false,
+    val generationUnavailable: Boolean = false,
     val cacheWriteFailed: Boolean = false,
     val notice: PurchaseMessage? = null,
     val selectedMonth: YearMonth? = null,
@@ -156,6 +160,8 @@ internal data class PurchaseState(
     val plansRefreshedAt: Instant? = null,
     val showingPlans: Boolean = false,
 ) {
+    val unavailable get() = homeNotConfigured || generationUnavailable
+
     val listStamp: Instant? get() =
         if (showingPlans) plansRefreshedAt else selectedMonth?.let(periodStamps::get) ?: refreshedAt.takeIf { selectedMonth == null }
 
@@ -206,6 +212,14 @@ internal class PurchaseViewModel(
     init {
         viewModelScope.launch { sessionAccess.collect { synchronizeSession() } }
         viewModelScope.launch {
+            repository.replacementGeneration.collect { generation ->
+                val value = mutableState.value
+                if (generation != null && value.syncGeneration != generation && hasAccess() && !repository.homeAccess.value.blocked) {
+                    blockHome(generationChanged = true)
+                }
+            }
+        }
+        viewModelScope.launch {
             var epoch = repository.homeAccess.value.epoch
             repository.homeAccess.collect {
                 val changed = epoch !== it.epoch
@@ -245,12 +259,16 @@ internal class PurchaseViewModel(
                         }
 
                         else -> {
+                            val generation = mutableState.value.syncGeneration
+                            if (!repository.homeAccess.value.blocked && !repository.isCurrentGeneration(generation)) {
+                                blockHome(generationChanged = true)
+                            }
                             mutableState.update { it.copy(refreshing = false, refreshFailed = true) }
                         }
                     }
                 }
                 val latest = mutableState.value
-                if (latest.page == PurchasePage.List && requestedMonth != latest.selectedMonth && !latest.homeNotConfigured) refresh()
+                if (latest.page == PurchasePage.List && requestedMonth != latest.selectedMonth && !latest.unavailable) refresh()
             }
     }
 
@@ -267,16 +285,17 @@ internal class PurchaseViewModel(
                 previous.plansRefreshedAt == next.plansRefreshedAt
         // A failed Room write leaves the confirmed result in memory until the next applied exchange.
         if (!fromNetwork && previous.cacheWriteFailed && samePosition) return
-        if (generationChanged) blockHome()
+        if (generationChanged) blockHome(generationChanged = true)
         mutableState.update {
             it.withSnapshot(snapshot).copy(
                 page = it.page.afterListRefresh(next),
                 refreshing = it.refreshing && !fromNetwork,
                 homeNotConfigured = false,
+                generationUnavailable = false,
                 cacheWriteFailed = false,
             )
         }
-        if (previous.homeNotConfigured || generationChanged) {
+        if (previous.unavailable || generationChanged) {
             resumeAfterHomeRefresh()
         } else if (fromNetwork) {
             val detail = detail()
@@ -296,7 +315,7 @@ internal class PurchaseViewModel(
         refresh()
     }
 
-    private fun blockHome() {
+    private fun blockHome(generationChanged: Boolean = false) {
         categoryCatalog = null
         optionsJob?.cancel()
         detailsJob?.cancel()
@@ -305,16 +324,28 @@ internal class PurchaseViewModel(
             state.copy(
                 page =
                     when (val page = state.page) {
-                        is PurchasePage.Form -> page.withoutHomeData()
-                        is PurchasePage.Detail -> page.withoutHomeData()
-                        else -> page
+                        is PurchasePage.Form -> {
+                            page.withoutHomeData(generationChanged)
+                        }
+
+                        is PurchasePage.Detail -> {
+                            val cleared = page.withoutHomeData()
+                            if (generationChanged && cleared.message == null) PurchasePage.List else cleared
+                        }
+
+                        else -> {
+                            page
+                        }
                     },
-                suspendedForm = state.suspendedForm?.withoutHomeData(),
+                suspendedForm = state.suspendedForm?.withoutHomeData(generationChanged),
                 purchases = emptyList(),
                 refreshedAt = null,
                 periodStamps = emptyMap(),
                 currentMonth = null,
-                homeNotConfigured = true,
+                plansRefreshedAt = null,
+                syncRevision = null,
+                homeNotConfigured = !generationChanged,
+                generationUnavailable = generationChanged,
                 cacheWriteFailed = false,
                 notice = null,
             )
@@ -351,7 +382,7 @@ internal class PurchaseViewModel(
     }
 
     fun openDetail(id: Long) {
-        if (!hasAccess() || mutableState.value.homeNotConfigured) return
+        if (!hasAccess() || mutableState.value.unavailable) return
         mutableState.update { it.copy(page = PurchasePage.Detail(id), notice = null) }
         refreshDetails()
     }
@@ -375,7 +406,7 @@ internal class PurchaseViewModel(
         afterRefresh: PurchaseMessage? = null,
         keepVisible: Boolean = false,
     ) {
-        if (!hasAccess() || mutableState.value.homeNotConfigured) return
+        if (!hasAccess() || mutableState.value.unavailable) return
         val detail = detail() ?: return
         if (detail.loading || detail.deletion != null || detail.message == PurchaseMessage.RESULT_UNAVAILABLE) return
         updateDetail { it.copy(loading = true, details = it.details.takeIf { keepVisible }, message = null) }
@@ -551,7 +582,7 @@ internal class PurchaseViewModel(
     fun openForm() {
         val state = mutableState.value
         val page = state.page
-        if (state.homeNotConfigured || page is PurchasePage.Form || state.suspendedForm != null) return
+        if (state.unavailable || page is PurchasePage.Form || state.suspendedForm != null) return
         mutableState.update { it.copy(page = PurchasePage.Form(returnsHome = page == PurchasePage.Home, draft = Draft(planned = true))) }
         refreshOptions()
     }
@@ -562,7 +593,7 @@ internal class PurchaseViewModel(
         optionsJob?.cancel()
         detailsJob?.cancel()
         val baseline = form.baseline
-        if (baseline != null && form.message != PurchaseMessage.EDIT_REMOVED && !mutableState.value.homeNotConfigured) {
+        if (baseline != null && form.message != PurchaseMessage.EDIT_REMOVED && !mutableState.value.unavailable) {
             openDetail(baseline.purchase.id)
             return
         }
@@ -642,7 +673,7 @@ internal class PurchaseViewModel(
     fun createFromRemoved() {
         if (!hasAccess()) return
         val form = form() ?: return
-        if (form.message != PurchaseMessage.EDIT_REMOVED) return
+        if (form.message != PurchaseMessage.EDIT_REMOVED && form.message != PurchaseMessage.GENERATION_CHANGED) return
         mutableState.update {
             it.copy(
                 page =
@@ -661,7 +692,7 @@ internal class PurchaseViewModel(
 
     fun updateCategoryCatalog(catalog: CategoryCatalog?) {
         synchronizeSession()
-        if (!hasAccess() || mutableState.value.homeNotConfigured) return
+        if (!hasAccess() || mutableState.value.unavailable) return
         categoryCatalog = catalog
         if (catalog != null) updateForm { it.withCatalog(catalog) }
     }
@@ -730,7 +761,7 @@ internal class PurchaseViewModel(
     }
 
     private fun loadOptions(openDatePicker: Boolean) {
-        if (!hasAccess() || mutableState.value.homeNotConfigured) return
+        if (!hasAccess() || mutableState.value.unavailable) return
         val current = form() ?: return
         if (current.loadingOptions || !current.editable || current.datePickerOpen) return
         updateForm { it.copy(loadingOptions = true) }
@@ -792,7 +823,7 @@ internal class PurchaseViewModel(
     }
 
     fun save() {
-        if (!hasAccess() || mutableState.value.homeNotConfigured) return
+        if (!hasAccess() || mutableState.value.unavailable) return
         val current = form() ?: return
         val reconciled = categoryCatalog?.let { current.withCatalog(it) } ?: current
         if (reconciled !== current) {
@@ -1105,14 +1136,29 @@ private fun PurchaseState.withSnapshot(snapshot: PurchaseSnapshot): PurchaseStat
     )
 
 private fun PurchasePage.Form.requiringCurrentPurchase(): PurchasePage.Form =
-    if (uncertain) {
-        copy(message = PurchaseMessage.RESULT_UNAVAILABLE)
-    } else {
-        copy(message = PurchaseMessage.EDIT_REFRESH_REQUIRED.takeIf { baseline != null }, conflict = baseline?.let { EditConflict() })
+    when {
+        uncertain -> {
+            copy(message = PurchaseMessage.RESULT_UNAVAILABLE)
+        }
+
+        message == PurchaseMessage.GENERATION_CHANGED -> {
+            this
+        }
+
+        else -> {
+            copy(
+                message = PurchaseMessage.EDIT_REFRESH_REQUIRED.takeIf { baseline != null },
+                conflict = baseline?.let { EditConflict() },
+            )
+        }
     }
 
-private fun PurchasePage.Form.withoutHomeData(): PurchasePage.Form =
+private fun PurchasePage.Form.withoutHomeData(generationChanged: Boolean): PurchasePage.Form =
     copy(
+        baseline = baseline.takeUnless { generationChanged },
+        transition = transition.takeUnless { generationChanged },
+        draft = if (generationChanged) draft.copy(categoryId = null, categoryGeneration = null, recipientId = null) else draft,
+        recipientNeedsChoice = recipientNeedsChoice || (generationChanged && draft.recipientId != null),
         options = null,
         loadingOptions = false,
         datePickerOpen = false,
@@ -1121,7 +1167,24 @@ private fun PurchasePage.Form.withoutHomeData(): PurchasePage.Form =
         conflict = null,
         earlierDraft = earlierDraft?.copy(options = null),
         lastRejectedDraft = lastRejectedDraft?.copy(options = null),
-        message = if (uncertain) PurchaseMessage.RESULT_UNAVAILABLE else PurchaseMessage.HOME_NOT_CONFIGURED,
+        message =
+            when {
+                uncertain -> {
+                    PurchaseMessage.RESULT_UNAVAILABLE
+                }
+
+                generationChanged && (baseline != null || message == PurchaseMessage.GENERATION_CHANGED) -> {
+                    PurchaseMessage.GENERATION_CHANGED
+                }
+
+                generationChanged -> {
+                    null
+                }
+
+                else -> {
+                    PurchaseMessage.HOME_NOT_CONFIGURED
+                }
+            },
     )
 
 private fun PurchasePage.Detail.withoutHomeData(): PurchasePage.Detail {

@@ -36,13 +36,14 @@ class CategoryViewModelTest {
     private val dispatcher = StandardTestDispatcher()
     private val home = MutableStateFlow(PurchaseHomeAccess())
     private val sessions = MutableStateFlow(SessionAccess())
+    private val replacement = MutableStateFlow<UUID?>(null)
     private val repository = FakeCategories()
     private lateinit var model: CategoryViewModel
 
     @Before
     fun setUp() {
         Dispatchers.setMain(dispatcher)
-        model = CategoryViewModel(repository, home, sessions)
+        model = CategoryViewModel(repository, home, sessions, replacement)
     }
 
     @After
@@ -170,6 +171,45 @@ class CategoryViewModelTest {
             )
             assertEquals(ErrorCode.CATEGORY_VERSION_CONFLICT, model.state.value.draftIssue)
             assertEquals(renamed, model.state.value.current)
+        }
+
+    @Test
+    fun replacementDiscardsLateOldCatalogAndKeepsRenameInput() =
+        runTest(dispatcher) {
+            model.open()
+            runCurrent()
+            model.select(ROOT.id)
+            model.rename(ROOT)
+            model.edit("My name")
+            val late = CompletableDeferred<PurchaseResult<CategoryCatalog>>()
+            repository.refreshes.add { late.await() }
+            model.refresh()
+            runCurrent()
+
+            val generation = UUID(0, 2)
+            replacement.value = generation
+            runCurrent()
+            assertNull(model.state.value.catalog)
+            assertNull(model.state.value.selected)
+            assertEquals(
+                "My name",
+                model.state.value.draft
+                    ?.name,
+            )
+
+            late.complete(PurchaseResult.Success(CATALOG))
+            runCurrent()
+            assertNull(model.state.value.catalog)
+            repository.catalog = CATALOG.copy(cursor = CATALOG.cursor.copy(generation = generation))
+            model.refresh()
+            runCurrent()
+            assertNull(model.state.value.current)
+            assertEquals(ErrorCode.CATEGORY_NOT_FOUND, model.state.value.draftIssue)
+            assertEquals(
+                "My name",
+                model.state.value.draft
+                    ?.name,
+            )
         }
 
     @Test

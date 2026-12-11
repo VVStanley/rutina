@@ -27,6 +27,7 @@ import java.time.LocalDate
 import java.time.Month
 import java.time.YearMonth
 import java.time.ZoneId
+import java.util.UUID
 
 internal enum class ExpensePeriodMode { MONTH, YEAR, RANGE }
 
@@ -54,6 +55,7 @@ internal data class ExpenseReportUiState(
     val source: ExpenseReportSource? = null,
     val loading: Boolean = true,
     val refreshFailed: Boolean = false,
+    val generation: UUID? = null,
 )
 
 internal class ExpenseReportViewModel(
@@ -63,6 +65,17 @@ internal class ExpenseReportViewModel(
     private val current = MutableStateFlow<ExpenseReportUiState?>(null)
     val state = current.asStateFlow()
     private var loading: Job? = null
+
+    init {
+        viewModelScope.launch {
+            purchases.replacementGeneration.collect {
+                val value = current.value ?: return@collect
+                if (value.generation != null && !purchases.isCurrentGeneration(value.generation)) {
+                    current.value = value.withoutSnapshot()
+                }
+            }
+        }
+    }
 
     suspend fun open(
         month: YearMonth?,
@@ -128,6 +141,7 @@ internal class ExpenseReportViewModel(
             }
         var snapshot = fresh ?: cached.takeIf { canUseCache }
         var source = snapshot?.let { buildSource(it, period, homeZone, fresh != null) }
+        val familyGeneration = fresh?.position?.generation
         val familyResult = if (fresh == null) HomeResult.Unavailable else home.refreshReportFamily(access.epoch)
         val cards =
             when (familyResult) {
@@ -151,6 +165,7 @@ internal class ExpenseReportViewModel(
                 refreshFailed = true
             }
         }
+        val sourceGeneration = snapshot?.position?.generation
         if (snapshot != null && !purchases.canPublishReport(snapshot, access)) {
             snapshot = null
             source = null
@@ -163,9 +178,21 @@ internal class ExpenseReportViewModel(
             current.value = previous.copy(source = null, catalog = null, cards = emptyList(), loading = false)
             return
         }
+        val generation = snapshot?.position?.generation
+        if ((sourceGeneration != null && !purchases.isCurrentGeneration(sourceGeneration)) ||
+            (familyGeneration != null && !purchases.isCurrentGeneration(familyGeneration))
+        ) {
+            current.value = previous.withoutSnapshot().copy(loading = false)
+            return
+        }
         val catalog = snapshot?.let { copy -> copy.categories?.takeIf { it.cursor.generation == copy.position.generation } }
         val freshCatalog = catalog.takeIf { snapshot === fresh }
-        val filter = previous.filter
+        val filter =
+            if (previous.generation != null && !purchases.isCurrentGeneration(previous.generation)) {
+                ExpenseFilter(family = previous.filter.family)
+            } else {
+                previous.filter
+            }
         val checkedFilter =
             filter.copy(
                 category = filter.category.takeUnless { id -> freshCatalog != null && freshCatalog.entries.none { it.id == id } },
@@ -189,9 +216,20 @@ internal class ExpenseReportViewModel(
                 filter = checkedFilter,
                 loading = false,
                 refreshFailed = refreshFailed || retainedCard != null,
+                generation = generation,
             )
         if (snapshot != null && snapshot !== fresh && source != null) purchases.reportViewed(period.months, snapshot, access)
     }
+
+    private fun ExpenseReportUiState.withoutSnapshot(): ExpenseReportUiState =
+        copy(
+            source = null,
+            catalog = null,
+            cards = emptyList(),
+            filter = ExpenseFilter(family = filter.family),
+            generation = null,
+            refreshFailed = true,
+        )
 
     private suspend fun exchange(
         period: ExpensePeriod,

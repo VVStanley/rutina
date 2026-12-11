@@ -199,6 +199,7 @@
     <string name="finance_confirm">Подтвердить</string>
     <string name="finance_review_latest">Посмотреть актуальную запись</string>
     <string name="finance_generation_changed">Данные дома изменились после восстановления. Откройте запись заново или создайте новый доход с повторным выбором категории.</string>
+    <string name="purchase_generation_changed">Данные дома изменились после восстановления. Откройте покупку заново или создайте новую покупку из черновика.</string>
     <string name="finance_previous_draft">Ваш прежний ввод</string>
     <string name="finance_previous_amount">Ваш прежний ввод: %1$s</string>
     <string name="finance_empty_comment">Без комментария</string>

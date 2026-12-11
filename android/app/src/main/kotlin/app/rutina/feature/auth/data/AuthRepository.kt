@@ -153,10 +153,11 @@ internal class AuthRepository(
     suspend fun allowOfflineFamily(
         expected: LocalSession,
         epoch: PurchaseAccessEpoch,
+        isCurrentGeneration: () -> Boolean = { true },
     ): Boolean =
         withSessionStorage("allow_offline_family", false) {
             synchronized(store) {
-                if (purchaseHomeAccess.value.epoch !== epoch) return@synchronized false
+                if (purchaseHomeAccess.value.epoch !== epoch || !isCurrentGeneration()) return@synchronized false
                 store.setFamilyOfflineAccess(expected, true)
             }
         }

@@ -86,21 +86,23 @@ internal fun RefundScreen(
                     val categoryName =
                         categoryId?.let { confirmedCatalog?.path(it) }
                             ?: purchase?.category?.takeIf { it.id == categoryId }?.name
-                    OutlinedCard(Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(state.purchaseName, style = MaterialTheme.typography.titleMedium)
-                            categoryName?.let {
-                                Text(stringResource(R.string.purchase_field_value, stringResource(R.string.purchase_category), it))
-                            }
-                            if (refund != null || purchase != null) {
-                                val recipient = if (refund != null) refund.recipientName else purchase?.recipient?.name
-                                Text(
-                                    stringResource(
-                                        R.string.purchase_field_value,
-                                        stringResource(R.string.purchase_recipient),
-                                        recipient ?: stringResource(R.string.purchase_family),
-                                    ),
-                                )
+                    if (state.purchaseName.isNotEmpty()) {
+                        OutlinedCard(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(state.purchaseName, style = MaterialTheme.typography.titleMedium)
+                                categoryName?.let {
+                                    Text(stringResource(R.string.purchase_field_value, stringResource(R.string.purchase_category), it))
+                                }
+                                if (refund != null || purchase != null) {
+                                    val recipient = if (refund != null) refund.recipientName else purchase?.recipient?.name
+                                    Text(
+                                        stringResource(
+                                            R.string.purchase_field_value,
+                                            stringResource(R.string.purchase_recipient),
+                                            recipient ?: stringResource(R.string.purchase_family),
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }

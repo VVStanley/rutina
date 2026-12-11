@@ -85,6 +85,39 @@ internal class RefundViewModel(
     val state = current.asStateFlow()
     private var job: Job? = null
     private var access: PurchaseHomeAccess? = null
+    private var openedAfterReplacement: UUID? = null
+
+    init {
+        viewModelScope.launch {
+            repository.replacementGeneration.collect {
+                val value = current.value ?: return@collect
+                if (retired(value)) current.value = value.withoutConfirmedData()
+            }
+        }
+    }
+
+    private fun retired(value: RefundUiState): Boolean {
+        val generation = value.finance?.generation ?: value.purchase?.generation ?: openedAfterReplacement
+        return !repository.isCurrentGeneration(generation)
+    }
+
+    private fun RefundUiState.withoutConfirmedData(): RefundUiState =
+        copy(
+            purchaseName = "",
+            purchase = null,
+            finance = null,
+            refundId = null,
+            refund = null,
+            online = false,
+            generationChanged = true,
+            linkConfirmed = false,
+            message =
+                when {
+                    pending != null -> R.string.refund_unknown
+                    uncertainExpired -> R.string.refund_result_unavailable
+                    else -> R.string.refund_generation_changed
+                },
+        )
 
     fun openPurchase(
         purchase: Purchase,
@@ -92,6 +125,7 @@ internal class RefundViewModel(
     ) {
         close()
         access = repository.homeAccess.value
+        openedAfterReplacement = repository.replacementGeneration.value
         current.value = RefundUiState(purchase.id, purchase.name, details, null, purchase.refundId, null)
         refresh(start = purchase.refundId == null)
     }
@@ -102,6 +136,7 @@ internal class RefundViewModel(
     ) {
         close()
         access = repository.homeAccess.value
+        openedAfterReplacement = repository.replacementGeneration.value
         current.value = RefundUiState(refund.purchaseId, refund.purchaseName, null, finance, refund.id, refund)
         refresh()
     }
@@ -110,6 +145,7 @@ internal class RefundViewModel(
         job?.cancel()
         job = null
         access = null
+        openedAfterReplacement = null
         current.value = null
     }
 
@@ -119,8 +155,9 @@ internal class RefundViewModel(
         current.value = value.copy(busy = true)
         job =
             viewModelScope.launch {
-                val latest = load(value, expected)
+                val loaded = load(value, expected)
                 if (access !== expected) return@launch
+                val latest = if (retired(value)) loaded.withoutConfirmedData() else loaded
                 current.value =
                     if (start && latest.refund == null && latest.refundId == null && latest.online &&
                         latest.finance?.refundsCovered == true
@@ -145,6 +182,7 @@ internal class RefundViewModel(
                 if (access === expected && snapshot.finances != null) refreshCategories(snapshot.position)
             }
         }
+        if (retired(value)) return value.withoutConfirmedData().copy(busy = false)
         val local = cached
         val snapshot = local?.finances ?: value.finance
         val revision = local?.position?.revision
@@ -303,10 +341,10 @@ internal class RefundViewModel(
             viewModelScope.launch {
                 val issue = repository.issueSubmission(expected)
                 if (access !== expected) return@launch
-                if (issue is PurchaseResult.Success) {
-                    send(value, PendingRefund(issue.value, change), expected)
-                } else {
-                    current.value = value.copy(message = R.string.refund_need_connection, online = false)
+                when {
+                    retired(value) -> current.value = value.withoutConfirmedData()
+                    issue is PurchaseResult.Success -> send(value, PendingRefund(issue.value, change), expected)
+                    else -> current.value = value.copy(message = R.string.refund_need_connection, online = false)
                 }
             }
     }
@@ -327,7 +365,7 @@ internal class RefundViewModel(
         val result = repository.mutateRefund(pending.id, pending.change, expected)
         if (access !== expected) return
         val clean = value.copy(pending = null, busy = false, saved = false)
-        current.value =
+        val updated =
             when (result) {
                 is PurchaseResult.Success -> {
                     val deleted = pending.change.draft == null
@@ -394,7 +432,9 @@ internal class RefundViewModel(
                         }
                     }
                 }
-            }.takeIf { access === expected }
+            }
+        if (access !== expected) return
+        current.value = if (value.generationChanged || retired(value)) updated.withoutConfirmedData() else updated
     }
 
     private fun RefundUiState.newInput(): RefundInput? {

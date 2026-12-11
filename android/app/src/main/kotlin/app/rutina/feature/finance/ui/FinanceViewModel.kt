@@ -100,6 +100,26 @@ internal class FinanceViewModel(
                 if (it.blocked) clear()
             }
         }
+        viewModelScope.launch {
+            repository.replacementGeneration.collect { discardRetiredSnapshot() }
+        }
+    }
+
+    private fun discardRetiredSnapshot() {
+        val value = current.value
+        val generation = value.snapshot?.position?.generation ?: return
+        if (repository.isCurrentGeneration(generation)) return
+        current.value =
+            value.copy(
+                snapshot = null,
+                selectedIncome = null,
+                selectedIncomeDetails = null,
+                online = false,
+                conflictGeneration = value.conflictGeneration ?: value.editor?.generation ?: value.opening?.generation,
+                conflictIncome = null,
+                conflictResolved = false,
+                refreshFailed = true,
+            )
     }
 
     fun clear() {
@@ -168,6 +188,7 @@ internal class FinanceViewModel(
             if (repository.homeAccess.value.blocked || repository.homeAccess.value.epoch !== access.epoch) {
                 clear()
             } else {
+                discardRetiredSnapshot()
                 val snapshot = (outcome.result as? PurchaseResult.Success)?.value
                 val previous = current.value
                 val updated = if (snapshot != null) previous.updated(snapshot) else previous

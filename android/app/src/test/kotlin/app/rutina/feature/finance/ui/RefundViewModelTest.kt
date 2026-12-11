@@ -28,6 +28,7 @@ import app.rutina.feature.purchases.data.PurchaseSyncMonth
 import app.rutina.feature.purchases.data.PurchaseSyncRequest
 import app.rutina.feature.purchases.data.PurchaseSyncResponse
 import app.rutina.feature.purchases.data.recentPurchaseMonths
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -152,11 +153,40 @@ class RefundViewModelTest {
                 testScheduler.advanceUntilIdle()
 
                 fixture.backgroundExchange(snapshot(1, refunds = emptyList(), generation = UUID(0, 2)))
-                fixture.model.refresh()
                 testScheduler.advanceUntilIdle()
                 assertNull(fixture.state.refund)
                 assertNull(fixture.state.refundId)
+                assertNull(fixture.state.finance)
                 assertTrue(fixture.state.generationChanged)
+            }
+        }
+
+    @Test
+    fun lateSubmissionIdCannotBringBackOldRefundAfterReplacement() =
+        runTest {
+            withMain {
+                val fixture = Fixture(snapshot(1))
+                fixture.remote.connect(fixture.cache.value, PURCHASE, REFUND)
+                fixture.open()
+                testScheduler.advanceUntilIdle()
+                fixture.model.edit()
+                val draft = checkNotNull(fixture.state.input).copy(amount = "3.20")
+                fixture.model.changeInput(draft)
+                val issue = CompletableDeferred<PurchaseResult<UUID>>()
+                fixture.remote.issueReply = { issue.await() }
+                fixture.model.save()
+                testScheduler.runCurrent()
+                assertTrue(fixture.state.busy)
+
+                fixture.backgroundExchange(snapshot(1, refunds = emptyList(), generation = UUID(0, 2)))
+                issue.complete(PurchaseResult.Success(UUID(0, 3)))
+                testScheduler.advanceUntilIdle()
+
+                assertNull(fixture.state.refund)
+                assertNull(fixture.state.finance)
+                assertEquals(draft, fixture.state.input)
+                assertTrue(fixture.state.generationChanged)
+                assertFalse(fixture.state.busy)
             }
         }
 
@@ -295,6 +325,7 @@ class RefundViewModelTest {
         var response: PurchaseSyncResponse? = null
         private var purchase: PurchaseDetails? = null
         var refundResult: PurchaseResult<Refund> = PurchaseResult.Unavailable
+        var issueReply: suspend () -> PurchaseResult<UUID> = { PurchaseResult.Success(UUID(0, 3)) }
 
         fun connect(
             cached: PurchaseSnapshot,
@@ -316,7 +347,7 @@ class RefundViewModelTest {
             generation: UUID,
         ) = refundResult
 
-        override suspend fun issueSubmission() = PurchaseResult.Success(UUID(0, 3))
+        override suspend fun issueSubmission() = issueReply()
 
         override suspend fun mutateRefund(
             id: UUID,

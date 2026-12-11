@@ -8,7 +8,9 @@ import app.rutina.feature.finance.data.FinanceChange
 import app.rutina.feature.finance.data.RefundChange
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.Instant
@@ -39,6 +41,12 @@ internal class PurchaseRepository(
     // Order exchange and direct confirmations through their Room writes and UI publication.
     private val operations = Mutex()
 
+    // Record the confirmed replacement before writing Room so observers can retire their snapshots even on a write failure.
+    private val replacement = MutableStateFlow<UUID?>(null)
+    val replacementGeneration = replacement.asStateFlow()
+
+    fun isCurrentGeneration(generation: UUID?): Boolean = replacement.value?.let { it == generation } ?: true
+
     @Volatile private var completedRefresh: CompletedRefresh? = null
 
     private data class CompletedRefresh(
@@ -63,7 +71,9 @@ internal class PurchaseRepository(
                 if (loadCached) {
                     val snapshot = cacheOperation("read") { cache.read(access.owner()) }
                     val latest = session()
-                    if (snapshot?.refreshedAt != null && latest?.matches(access) == true && latest.offlineAllowed) {
+                    if (snapshot?.refreshedAt != null && latest?.matches(access) == true && latest.offlineAllowed &&
+                        isCurrentGeneration(snapshot.position.generation)
+                    ) {
                         synchronized(homeAccess) {
                             if (homeAccess.value === expectedHome) {
                                 onCached(if (latest.categoryOfflineAllowed) snapshot else snapshot.copy(categories = null))
@@ -87,7 +97,9 @@ internal class PurchaseRepository(
                         if (homeAccess.value.blocked || !isCurrent(access)) {
                             PurchaseResult.Unavailable
                         } else {
-                            cacheOperation("read") { cache.read(access.owner()) }?.let { PurchaseResult.Success(it) }
+                            cacheOperation("read") { cache.read(access.owner()) }
+                                ?.takeIf { isCurrentGeneration(it.position.generation) }
+                                ?.let { PurchaseResult.Success(it) }
                                 ?: PurchaseResult.Unavailable
                         }
                     }
@@ -131,7 +143,9 @@ internal class PurchaseRepository(
         ordered<Unit>(onResult = { confirmed = it.result is PurchaseResult.Success }, initiatedHome = access) { local, home ->
             val position =
                 if (local.offlineAllowed && !home.blocked) cacheOperation("report_position") { cache.position(local.owner()) } else null
-            val sameGeneration = position?.generation != null && position.generation == snapshot.position.generation
+            val sameGeneration =
+                position?.generation != null && position.generation == snapshot.position.generation &&
+                    isCurrentGeneration(position.generation)
             PurchaseOperationResult(if (sameGeneration) PurchaseResult.Success(Unit) else PurchaseResult.Unavailable)
         }
         return confirmed
@@ -208,10 +222,11 @@ internal class PurchaseRepository(
             is PurchaseResult.Success -> {
                 if (homeAccess.value !== expectedHome) return PurchaseResult.Unavailable
                 if (!request.accepts(result.value, owner.homeId)) return PurchaseResult.Unknown
-                if (request.includeCategories && position.generation != null && position.generation != result.value.generation &&
-                    !setOfflineAccess(access, false, expectedHome)
+                if ((position.generation != null && position.generation != result.value.generation) ||
+                    !isCurrentGeneration(result.value.generation)
                 ) {
-                    return PurchaseResult.Unavailable
+                    replacement.value = result.value.generation
+                    if (!setOfflineAccess(access, false, expectedHome)) return PurchaseResult.Unavailable
                 }
                 val applied = cacheOperation("apply") { cache.apply(owner, result.value, requestedMonth, now(), requestedRange) } != null
                 if (applied && setOfflineAccess(access, true, expectedHome)) PurchaseResult.Success(Unit) else PurchaseResult.Unavailable
@@ -255,8 +270,9 @@ internal class PurchaseRepository(
         if (access == null) return PurchaseResult.Unavailable
         if (homeAccess.value !== expectedHome) return currentResult(expectedHome, PurchaseResult.Unavailable)
         if (expectedHome.blocked) return PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
+        val generation = replacement.value
         val result = call()
-        if (!isCurrent(access)) return PurchaseResult.Unavailable
+        if (!isCurrent(access) || replacement.value != generation) return PurchaseResult.Unavailable
         return currentResult(expectedHome, result)
     }
 

@@ -65,6 +65,7 @@ internal class CategoryViewModel(
     private val repository: CategoryData,
     private val homeAccess: StateFlow<PurchaseHomeAccess>,
     private val sessionAccess: StateFlow<SessionAccess>,
+    private val replacementGeneration: StateFlow<UUID?>? = null,
 ) : ViewModel() {
     private var epoch = homeAccess.value.epoch
     private var session = sessionAccess.value
@@ -74,6 +75,9 @@ internal class CategoryViewModel(
     private var operation: Any? = null
 
     init {
+        if (replacementGeneration != null) {
+            viewModelScope.launch { replacementGeneration.collect { discardRetiredCatalog() } }
+        }
         viewModelScope.launch {
             var wasBlocked = homeAccess.value.blocked
             combine(homeAccess, sessionAccess) { _, _ -> Unit }.collect {
@@ -83,6 +87,26 @@ internal class CategoryViewModel(
                 wasBlocked = blocked
             }
         }
+    }
+
+    private fun discardRetiredCatalog() {
+        val generation = replacementGeneration?.value ?: return
+        val value = state.value
+        if (value.catalog == null || value.catalog.cursor.generation == generation) return
+        val draft = value.draft
+        mutableState.value =
+            value.copy(
+                catalog = null,
+                selected = null,
+                confirmation = null,
+                online = false,
+                draftIssue =
+                    when {
+                        draft?.original != null -> ErrorCode.CATEGORY_NOT_FOUND
+                        draft?.parentId != null -> ErrorCode.CATEGORY_PARENT_INVALID
+                        else -> value.draftIssue
+                    },
+            )
     }
 
     private fun hasAccess(
@@ -128,7 +152,7 @@ internal class CategoryViewModel(
             if (state.value.catalog == null) {
                 val cached = repository.cached()
                 ensureAccess()
-                mutableState.value = state.value.copy(catalog = cached)
+                mutableState.value = state.value.copy(catalog = cached?.takeIf(::currentGeneration))
             }
             load()
         }
@@ -389,9 +413,11 @@ internal class CategoryViewModel(
     private suspend fun load(through: PurchaseCachePosition? = null) {
         val result = repository.refresh(through)
         ensureAccess()
+        discardRetiredCatalog()
         mutableState.value =
             when (result) {
                 is PurchaseResult.Success -> {
+                    if (!currentGeneration(result.value)) return
                     val closeAfterCreate = state.value.returnAfterCreate && state.value.savedAwaitingRefresh
                     state.value.copy(
                         catalog = result.value,
@@ -413,6 +439,9 @@ internal class CategoryViewModel(
                 }
             }
     }
+
+    private fun currentGeneration(catalog: CategoryCatalog): Boolean =
+        replacementGeneration?.value?.let { catalog.cursor.generation == it } ?: true
 
     private fun parentIssue(
         draft: CategoryDraft?,
@@ -454,6 +483,8 @@ internal class CategoryViewModel(
             repository: CategoryData,
             homeAccess: StateFlow<PurchaseHomeAccess>,
             sessionAccess: StateFlow<SessionAccess>,
-        ): ViewModelProvider.Factory = viewModelFactory { initializer { CategoryViewModel(repository, homeAccess, sessionAccess) } }
+            replacementGeneration: StateFlow<UUID?>,
+        ): ViewModelProvider.Factory =
+            viewModelFactory { initializer { CategoryViewModel(repository, homeAccess, sessionAccess, replacementGeneration) } }
     }
 }

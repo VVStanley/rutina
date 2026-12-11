@@ -131,10 +131,11 @@ internal fun PurchaseScreen(
         if (state.cacheWriteFailed) {
             StatusText(R.string.purchase_cache_write_failed, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
         }
-        if (state.homeNotConfigured) {
+        if (state.unavailable) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                StatusText(R.string.purchase_home_not_configured)
-                OutlinedButton(onClick = openSetup ?: viewModel::refresh, enabled = !state.refreshing) {
+                StatusText(if (state.homeNotConfigured) R.string.purchase_home_not_configured else R.string.purchase_refresh_failed)
+                val retry = if (state.homeNotConfigured) openSetup ?: viewModel::refresh else viewModel::refresh
+                OutlinedButton(onClick = retry, enabled = !state.refreshing) {
                     Text(stringResource(R.string.purchase_refresh))
                 }
             }
@@ -496,7 +497,7 @@ private fun PurchaseForm(
                 }
             }
 
-            form.message == PurchaseMessage.EDIT_REMOVED -> {
+            form.message == PurchaseMessage.EDIT_REMOVED || form.message == PurchaseMessage.GENERATION_CHANGED -> {
                 Button(onClick = viewModel::createFromRemoved, modifier = Modifier.fillMaxWidth()) {
                     Text(stringResource(R.string.purchase_create_from_removed))
                 }
@@ -909,6 +910,7 @@ private fun PurchaseMessage.resource(): Int =
         PurchaseMessage.EDIT_CONFLICT -> R.string.purchase_edit_conflict
         PurchaseMessage.EDIT_REFRESH_REQUIRED -> R.string.purchase_edit_refresh_required
         PurchaseMessage.EDIT_REMOVED -> R.string.purchase_edit_removed
+        PurchaseMessage.GENERATION_CHANGED -> R.string.purchase_generation_changed
         PurchaseMessage.PURCHASE_REMOVED -> R.string.purchase_removed
         PurchaseMessage.DELETE_CHANGED -> R.string.purchase_delete_changed
         PurchaseMessage.DELETE_FORBIDDEN -> R.string.purchase_delete_forbidden
