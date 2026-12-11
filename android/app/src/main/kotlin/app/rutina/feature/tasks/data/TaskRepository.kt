@@ -115,7 +115,7 @@ internal class TaskRepository(
             val today = LocalDate.now(clock.withZone(ZoneId.of(last.homeZone)))
             when (withCache<TaskResult<Unit>>(TaskResult.Unavailable) { sync(access, today, null) }) {
                 TaskResult.Unknown, TaskResult.Unavailable -> true
-                is TaskResult.Rejected, is TaskResult.Success -> false
+                is TaskResult.Rejected, is TaskResult.Success, TaskResult.RepeatUnavailable -> false
             }
         } finally {
             exchange.unlock()
@@ -140,7 +140,7 @@ internal class TaskRepository(
     suspend fun mutate(
         action: TaskAction,
         submission: UUID,
-    ): TaskResult<Long> {
+    ): TaskResult<TaskMutation> {
         val access = access() ?: return TaskResult.Unavailable
         val result = api.mutate(access.token, action, submission)
         return if (isCurrent(access)) result else TaskResult.Unavailable
@@ -195,6 +195,10 @@ internal class TaskRepository(
 
             is TaskResult.Rejected -> {
                 result
+            }
+
+            TaskResult.RepeatUnavailable -> {
+                TaskResult.RepeatUnavailable
             }
 
             TaskResult.Unavailable -> {

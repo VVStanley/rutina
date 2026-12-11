@@ -13,7 +13,7 @@ from rutina.features.purchases.schemas import (
     PurchaseName,
     SyncRevision,
 )
-from rutina.features.tasks.service import TaskService
+from rutina.features.tasks.service import TaskConflictError, TaskNextRepeatChangedError, TaskService
 from rutina.features.tasks.types import (
     PENDING_SCOPE,
     TaskCommand,
@@ -21,8 +21,10 @@ from rutina.features.tasks.types import (
     TaskDraft,
     TaskItem,
     TaskMark,
+    TaskMutation,
     TaskPortion,
     TaskPriority,
+    TaskRepeat,
     TaskSyncRequest,
 )
 
@@ -75,6 +77,7 @@ class TaskView(BaseModel):
     recipient_name: str | None
     priority: TaskPriority
     completed_on: date | None
+    repeat: TaskRepeat | None
 
     @classmethod
     def from_item(cls, item: TaskItem) -> Self:
@@ -121,6 +124,7 @@ class SaveInput(MutationInput):
     planned_at: time | None = None
     recipient_id: PositiveId | None = None
     priority: TaskPriority = TaskPriority.MINIMAL
+    repeat: TaskRepeat | None = None
 
     @model_validator(mode="after")
     def validate_time(self) -> Self:
@@ -138,6 +142,8 @@ class SaveInput(MutationInput):
             self.planned_at,
             self.recipient_id,
             self.priority,
+            self.repeat,
+            "repeat" in self.model_fields_set,
         )
 
 
@@ -152,6 +158,7 @@ class ExistingInput(MutationInput):
 class MarkInput(ExistingInput):
     completed: Annotated[bool, Field(strict=True)]
     date: CalendarDate | None = None
+    supports_repeat_conflict: bool = False
 
     @model_validator(mode="after")
     def validate_mark(self) -> Self:
@@ -161,7 +168,14 @@ class MarkInput(ExistingInput):
 
 
 class TaskResult(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
+    already_completed: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    @classmethod
+    def from_mutation(cls, result: TaskMutation) -> Self:
+        return cls.model_validate(result)
 
 
 def build_task_router(service: TaskService) -> APIRouter:
@@ -188,17 +202,19 @@ def build_task_router(service: TaskService) -> APIRouter:
         )
 
     @router.post("", status_code=201)
+    @router.post("/recurring/create", status_code=201)
     async def create(body: SaveInput, credentials: Credentials, response: Response) -> TaskResult:
-        return TaskResult(
-            id=await service.mutate(token_from(credentials, response), body.command(), body.draft())
+        return TaskResult.from_mutation(
+            await service.mutate(token_from(credentials, response), body.command(), body.draft())
         )
 
     @router.post("/{task_id}/edit")
+    @router.post("/{task_id}/recurring/edit")
     async def edit(
         task_id: PurchaseId, body: EditInput, credentials: Credentials, response: Response
     ) -> TaskResult:
-        return TaskResult(
-            id=await service.mutate(
+        return TaskResult.from_mutation(
+            await service.mutate(
                 token_from(credentials, response),
                 body.command(task_id, body.version),
                 body.draft(),
@@ -206,23 +222,28 @@ def build_task_router(service: TaskService) -> APIRouter:
         )
 
     @router.post("/{task_id}/mark")
+    @router.post("/{task_id}/recurring/mark")
     async def mark(
         task_id: PurchaseId, body: MarkInput, credentials: Credentials, response: Response
     ) -> TaskResult:
-        return TaskResult(
-            id=await service.mutate(
+        try:
+            result = await service.mutate(
                 token_from(credentials, response),
                 body.command(task_id, body.version),
                 TaskMark(body.completed, body.date),
             )
-        )
+        except TaskNextRepeatChangedError as error:
+            if body.supports_repeat_conflict:
+                raise
+            raise TaskConflictError from error
+        return TaskResult.from_mutation(result)
 
     @router.post("/{task_id}/delete")
     async def remove(
         task_id: PurchaseId, body: ExistingInput, credentials: Credentials, response: Response
     ) -> TaskResult:
-        return TaskResult(
-            id=await service.mutate(
+        return TaskResult.from_mutation(
+            await service.mutate(
                 token_from(credentials, response),
                 body.command(task_id, body.version),
                 None,

@@ -36,6 +36,7 @@ class ErrorCode(StrEnum):
     TASK_VERSION_CONFLICT = "task_version_conflict"
     TASK_RECIPIENT_UNAVAILABLE = "task_recipient_unavailable"
     TASK_DATE_OUT_OF_RANGE = "task_date_out_of_range"
+    TASK_NEXT_REPEAT_CHANGED = "task_next_repeat_changed"
 
 
 class AppError(Exception):

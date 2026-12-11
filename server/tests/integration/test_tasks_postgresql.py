@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx2 import Response
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -18,8 +19,8 @@ from rutina.features.auth.types import AccountRole
 from rutina.features.homes.router import FamilyCardResponse
 from rutina.features.homes.service import HomeService
 from rutina.features.tasks.models import Task
-from rutina.features.tasks.router import PortionView, SyncView, TaskResult
-from rutina.features.tasks.types import PENDING_SCOPE, TaskPriority
+from rutina.features.tasks.router import PortionView, SyncView, TaskResult, TaskView
+from rutina.features.tasks.types import PENDING_SCOPE, TaskPriority, TaskRepeat
 from rutina.main import create_app
 
 pytestmark = pytest.mark.integration
@@ -262,6 +263,9 @@ def test_task_permissions_receipts_and_period_movements(database: Settings) -> N
         )
         assert portion(sync(member, reopened), PENDING_SCOPE).removed_ids == [task_id]
         assert client.delete(f"/home/family/{card}", headers=admin).status_code == 204
+        check_recurring_tasks(
+            client, database, admin, member, member_id, generation, add_card(admin)
+        )
 
         async def deactivate_member() -> None:
             engine = build_engine(database)
@@ -280,3 +284,212 @@ def test_task_permissions_receipts_and_period_movements(database: Settings) -> N
         assert client.post(f"/tasks/{task_id}/mark", headers=member, json=unmark).json() == {
             "code": ErrorCode.AUTH_INACTIVE_ACCOUNT
         }
+
+
+def check_recurring_tasks(
+    client: TestClient,
+    database: Settings,
+    admin: dict[str, str],
+    member: dict[str, str],
+    member_id: int,
+    generation: str,
+    card_id: int,
+) -> None:
+    def command(headers: dict[str, str], **fields: object) -> dict[str, object]:
+        issued = client.post("/purchases/submissions", headers=headers)
+        assert issued.status_code == 201
+        return {"submission_id": issued.json()["submission_id"], "generation": generation, **fields}
+
+    def details(task_id: int) -> TaskView:
+        response = client.get(
+            f"/tasks/{task_id}", headers=member, params={"generation": generation}
+        )
+        assert response.status_code == 200, response.json()
+        return TaskView.model_validate(response.json())
+
+    def sync(previous: SyncView | None = None) -> SyncView:
+        body = (
+            {}
+            if previous is None
+            else {
+                "generation": generation,
+                "cursors": [
+                    {"scope": portion.scope, "revision": previous.revision}
+                    for portion in previous.portions
+                ],
+            }
+        )
+        response = client.post("/tasks/sync", headers=member, json=body)
+        assert response.status_code == 200
+        return SyncView.model_validate(response.json())
+
+    initial = sync()
+    fields = {
+        "name": "Заменить фильтр",
+        "comment": "Перекрыть воду",
+        "priority": "high",
+        "recipient_id": card_id,
+        "repeat": "one_month",
+    }
+    assert (
+        client.post(
+            "/tasks/recurring/create", headers=admin, json=command(admin, **fields)
+        ).status_code
+        == 422
+    )
+    draft = {**fields, "planned_on": "2026-01-01", "planned_at": "18:00"}
+    created = client.post("/tasks/recurring/create", headers=admin, json=command(admin, **draft))
+    assert created.status_code == 201, created.json()
+    first = details(TaskResult.model_validate(created.json()).id)
+    mark_url = f"/tasks/{first.id}/mark"
+    admin_mark = command(admin, version=first.version, completed=True, date="2026-01-31")
+    member_mark = command(member, version=first.version, completed=True, date="2026-01-31")
+
+    def mark(request: tuple[dict[str, str], dict[str, object]]) -> Response:
+        headers, payload = request
+        return client.post(mark_url, headers=headers, json=payload)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(mark, [(admin, admin_mark), (member, member_mark)]))
+    assert [response.status_code for response in responses] == [200, 200]
+    already = [
+        TaskResult.model_validate(response.json()).already_completed for response in responses
+    ]
+    assert sorted(already) == [False, True]
+    assert mark((admin, admin_mark)).json() == responses[0].json()
+    assert mark((member, member_mark)).json() == responses[1].json()
+    assert mark(
+        (member, command(member, version=first.version, completed=True, date="2026-01-30"))
+    ).json() == {
+        "code": ErrorCode.TASK_VERSION_CONFLICT,
+    }
+    after_mark = sync(initial)
+    (following,) = portion(after_mark, PENDING_SCOPE).tasks
+    assert following.planned_on == date(2026, 2, 28)
+    assert following.planned_at == first.planned_at
+    assert following.name == first.name and following.comment == first.comment
+    assert following.priority == TaskPriority.HIGH
+    assert following.repeat == TaskRepeat.ONE_MONTH and following.recipient_id == card_id
+
+    async def check_authorship_and_home_constraint() -> None:
+        engine = build_engine(database)
+        try:
+            sessions = async_sessionmaker(engine)
+            async with sessions() as session:
+                records = await session.scalars(
+                    select(Task).where(Task.id.in_([first.id, following.id])).order_by(Task.id)
+                )
+                old, new = records.all()
+                assert old.marked_by == (old.author_id if already[1] else member_id)
+                assert old.marked_at == NOW
+                assert (
+                    new.author_id == old.author_id
+                    and new.marked_by is None
+                    and new.marked_at is None
+                )
+                outsider = (
+                    await session.scalars(
+                        select(Account).where(Account.home_id != old.home_id).limit(1)
+                    )
+                ).one()
+            with pytest.raises(IntegrityError, match="fk_tasks_home_previous"):
+                async with sessions.begin() as session:
+                    session.add(
+                        Task(
+                            home_id=outsider.home_id,
+                            author_id=outsider.id,
+                            version=1,
+                            name="Дело другого дома",
+                            priority=TaskPriority.MINIMAL,
+                            previous_task_id=first.id,
+                        )
+                    )
+        finally:
+            await engine.dispose()
+
+    run(check_authorship_and_home_constraint())
+    done = details(first.id)
+    correction = command(member, version=done.version, completed=True, date="2026-02-04")
+    assert mark((member, correction)).status_code == 200
+    after_correction = sync(after_mark)
+    assert portion(after_correction, PENDING_SCOPE).tasks[0].id == following.id
+    assert details(following.id).planned_on == date(2026, 3, 4)
+    done = details(first.id)
+    assert mark((member, command(member, version=done.version, completed=False))).status_code == 200
+    after_undo = sync(after_correction)
+    assert portion(after_undo, PENDING_SCOPE).removed_ids == [following.id]
+    assert details(first.id).completed_on is None
+
+    open_task = details(first.id)
+    assert (
+        mark(
+            (member, command(member, version=open_task.version, completed=True, date="2026-01-31"))
+        ).status_code
+        == 200
+    )
+    (following,) = portion(sync(), PENDING_SCOPE).tasks
+    assert (
+        client.post(
+            f"/tasks/{first.id}/edit",
+            headers=admin,
+            json=command(
+                admin, version=details(first.id).version, **{**draft, "repeat": "two_months"}
+            ),
+        ).status_code
+        == 422
+    )
+
+    # The previous APK omits the repeat field when it saves an existing task.
+    old_draft = {key: value for key, value in draft.items() if key != "repeat"}
+    old_draft.update(planned_on="2026-02-28", comment="Новый комментарий")
+    response = client.post(
+        f"/tasks/{following.id}/edit",
+        headers=member,
+        json=command(member, version=following.version, **old_draft),
+    )
+    assert response.status_code == 200, response.json()
+    assert details(following.id).repeat == TaskRepeat.ONE_MONTH
+
+    def assert_blocked() -> None:
+        finished = details(first.id)
+        for fields in ({"completed": False}, {"completed": True, "date": "2026-02-04"}):
+            legacy = command(member, version=finished.version, **fields)
+            result = mark((member, legacy))
+            assert result.status_code == 409
+            assert result.json() == {"code": ErrorCode.TASK_VERSION_CONFLICT}
+            result = client.post(
+                f"/tasks/{first.id}/recurring/mark",
+                headers=member,
+                json={**legacy, "supports_repeat_conflict": True},
+            )
+            assert result.status_code == 409
+            assert result.json() == {"code": ErrorCode.TASK_NEXT_REPEAT_CHANGED}
+        assert details(first.id) == finished
+
+    assert_blocked()
+    following = details(following.id)
+    response = client.post(
+        f"/tasks/{following.id}/recurring/edit",
+        headers=member,
+        json=command(member, version=following.version, **old_draft, repeat="two_months"),
+    )
+    assert response.status_code == 200, response.json()
+    updated = details(following.id)
+    assert updated.planned_on == following.planned_on and updated.repeat == TaskRepeat.TWO_MONTHS
+    response = client.post(
+        f"/tasks/{updated.id}/recurring/mark",
+        headers=member,
+        json=command(member, version=updated.version, completed=True, date="2026-03-10"),
+    )
+    assert response.status_code == 200, response.json()
+    (last,) = portion(sync(), PENDING_SCOPE).tasks
+    assert last.planned_on == date(2026, 5, 10)
+    assert_blocked()
+    response = client.post(
+        f"/tasks/{updated.id}/delete",
+        headers=admin,
+        json=command(admin, version=details(updated.id).version),
+    )
+    assert response.status_code == 200, response.json()
+    assert_blocked()
+    assert [row.id for row in portion(sync(), PENDING_SCOPE).tasks] == [last.id]

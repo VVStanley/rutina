@@ -1,3 +1,4 @@
+from calendar import monthrange
 from collections.abc import Callable
 from dataclasses import astuple
 from datetime import date, datetime, timedelta
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from rutina.db.queries.homes import find_card, get_home
 from rutina.db.queries.purchases import lock_purchase_sync_state, lock_submission
 from rutina.db.queries.tasks import (
+    find_next_task,
     find_task,
     mark_task_change,
     task_changes,
@@ -29,7 +31,9 @@ from rutina.features.tasks.types import (
     TaskDraft,
     TaskItem,
     TaskMark,
+    TaskMutation,
     TaskPortion,
+    TaskRepeat,
     TaskSync,
     TaskSyncRequest,
 )
@@ -51,6 +55,106 @@ class TaskDateError(AppError):
     code = ErrorCode.TASK_DATE_OUT_OF_RANGE
 
 
+class TaskNextRepeatChangedError(AppError):
+    code = ErrorCode.TASK_NEXT_REPEAT_CHANGED
+
+
+class TaskRepeatInputError(AppError):
+    code = ErrorCode.INVALID_REQUEST
+
+
+def next_repeat_date(completed_on: date, repeat: TaskRepeat) -> date:
+    year_offset, month_index = divmod(completed_on.month - 1 + repeat.months, 12)
+    year = completed_on.year + year_offset
+    if year > date.max.year:
+        raise TaskDateError
+    month = month_index + 1
+    return date(year, month, min(completed_on.day, monthrange(year, month)[1]))
+
+
+def save_task_fields(task: Task, draft: TaskDraft) -> None:
+    repeat = draft.repeat if draft.repeat_supplied or draft.repeat is not None else task.repeat
+    if task.completed_on is not None and task.repeat != repeat:
+        raise TaskRepeatInputError
+    if repeat is not None and draft.planned_on is None:
+        raise TaskRepeatInputError
+    before = (
+        task.name,
+        task.comment,
+        task.planned_on,
+        task.planned_at,
+        task.recipient_id,
+        task.priority,
+        task.repeat,
+    )
+    after = (
+        draft.name,
+        draft.comment,
+        draft.planned_on,
+        draft.planned_at,
+        draft.recipient_id,
+        draft.priority,
+        repeat,
+    )
+    if task.previous_task_id is not None and before != after:
+        task.repeat_protected = True
+    (
+        task.name,
+        task.comment,
+        task.planned_on,
+        task.planned_at,
+        task.recipient_id,
+        task.priority,
+        task.repeat,
+    ) = after
+
+
+async def apply_task_mark(
+    session: AsyncSession, task: Task, completed_on: date | None, account_id: int, now: datetime
+) -> Task | None:
+    next_task = None
+    repeat = task.repeat
+    if repeat is not None:
+        if task.completed_on is None and completed_on is not None:
+            next_task = Task(
+                home_id=task.home_id,
+                previous_task_id=task.id,
+                author_id=task.author_id,
+                version=1,
+                name=task.name,
+                comment=task.comment,
+                planned_on=next_repeat_date(completed_on, repeat),
+                planned_at=task.planned_at,
+                recipient_id=task.recipient_id,
+                priority=task.priority,
+                repeat=repeat,
+            )
+            session.add(next_task)
+            task.completed_from_version = task.version
+        elif task.completed_on is not None and task.completed_on != completed_on:
+            next_task = await find_next_task(session, task.home_id, task.id)
+            if (
+                next_task is None
+                or next_task.repeat_protected
+                or next_task.completed_on is not None
+            ):
+                raise TaskNextRepeatChangedError
+            if completed_on is None:
+                await session.delete(next_task)
+            else:
+                next_task.planned_on = next_repeat_date(completed_on, repeat)
+                next_task.version += 1
+            task.completed_from_version = None
+
+    if (completed_on is None) != (task.completed_on is None):
+        task.marked_by = account_id
+        task.marked_at = now
+        if completed_on is not None and task.previous_task_id is not None:
+            task.repeat_protected = True
+    task.completed_on = completed_on
+    return next_task
+
+
 def scope_for(completed_on: date | None) -> str:
     return completed_on.replace(day=1).isoformat() if completed_on is not None else PENDING_SCOPE
 
@@ -70,6 +174,7 @@ def task_item(task: Task, recipient_name: str | None) -> TaskItem:
         task.completed_on,
         task.marked_by,
         task.marked_at,
+        task.repeat,
     )
 
 
@@ -157,11 +262,14 @@ class TaskService:
         token: str | None,
         command: TaskCommand,
         change: TaskDraft | TaskMark | None,
-    ) -> int:
+    ) -> TaskMutation:
         operation = (
             "save" if isinstance(change, TaskDraft) else "mark" if change is not None else "delete"
         )
         fields = astuple(change) if change is not None else ()
+        if isinstance(change, TaskDraft) and not change.repeat_supplied and change.repeat is None:
+            # Preserve the fingerprint for submissions sent by the previous APK.
+            fields = fields[:-2]
         fingerprint = sha256(
             dumps(
                 ("task", operation, command.id, command.version, command.generation, fields),
@@ -189,7 +297,9 @@ class TaskService:
             if submission.fingerprint is not None:
                 if submission.fingerprint != fingerprint or submission.mutation_target_id is None:
                     raise ResultUnavailableError
-                return submission.mutation_target_id
+                return TaskMutation(
+                    submission.mutation_target_id, submission.task_already_completed
+                )
 
             task = (
                 await find_task(session, account.home_id, command.id)
@@ -198,10 +308,32 @@ class TaskService:
             )
             if command.id is not None and task is None:
                 raise TaskNotFoundError
-            if task is not None and task.version != command.version:
-                raise TaskConflictError
+            completed_on = (
+                (change.date or today)
+                if isinstance(change, TaskMark) and change.completed
+                else None
+            )
+            if task is not None:
+                same_completion = (
+                    task.repeat is not None
+                    and completed_on is not None
+                    and task.completed_on == completed_on
+                )
+                same_first_mark = (
+                    task.completed_from_version is not None
+                    and command.version == task.completed_from_version
+                    and task.version == task.completed_from_version + 1
+                )
+                if same_completion and (same_first_mark or task.version == command.version):
+                    submission.fingerprint = fingerprint
+                    submission.mutation_target_id = task.id
+                    submission.task_already_completed = same_first_mark
+                    return TaskMutation(task.id, same_first_mark)
+                if task.version != command.version:
+                    raise TaskConflictError
             before = scope_for(task.completed_on) if task is not None else None
             after = None
+            next_task = None
             if isinstance(change, TaskDraft):
                 if (
                     change.recipient_id is not None
@@ -211,23 +343,20 @@ class TaskService:
                 if task is None:
                     task = Task(home_id=account.home_id, author_id=account.account_id, version=0)
                     session.add(task)
-                task.name = change.name
-                task.comment = change.comment
-                task.planned_on = change.planned_on
-                task.planned_at = change.planned_at
-                task.recipient_id = change.recipient_id
-                task.priority = change.priority
+                save_task_fields(task, change)
             elif task is None:
                 raise TaskNotFoundError
             elif isinstance(change, TaskMark):
-                completed_on = (change.date or today) if change.completed else None
                 if completed_on is not None and completed_on > today:
                     raise TaskDateError
-                if (completed_on is None) != (task.completed_on is None):
-                    task.marked_by = account.account_id
-                    task.marked_at = now
-                task.completed_on = completed_on
+                next_task = await apply_task_mark(
+                    session, task, completed_on, account.account_id, now
+                )
             else:
+                next_to_keep = await find_next_task(session, task.home_id, task.id)
+                if next_to_keep is not None:
+                    next_to_keep.previous_task_id = None
+                    await session.flush()
                 await session.delete(task)
             if change is not None:
                 task.version += 1
@@ -243,6 +372,15 @@ class TaskService:
                 await mark_task_change(
                     session, account.home_id, after, task.id, state.revision, removed=False
                 )
+            if next_task is not None:
+                await mark_task_change(
+                    session,
+                    account.home_id,
+                    PENDING_SCOPE,
+                    next_task.id,
+                    state.revision,
+                    removed=completed_on is None,
+                )
             submission.mutation_target_id = task.id
             submission.fingerprint = fingerprint
-            return task.id
+            return TaskMutation(task.id)

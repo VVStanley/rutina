@@ -12,6 +12,27 @@ class TaskPriority(StrEnum):
     HIGH = "high"
 
 
+class TaskRepeat(StrEnum):
+    ONE_MONTH = "one_month"
+    TWO_MONTHS = "two_months"
+    THREE_MONTHS = "three_months"
+    SIX_MONTHS = "six_months"
+    ONE_YEAR = "one_year"
+
+    @property
+    def months(self) -> int:
+        return _REPEAT_MONTHS[self]
+
+
+_REPEAT_MONTHS = {
+    TaskRepeat.ONE_MONTH: 1,
+    TaskRepeat.TWO_MONTHS: 2,
+    TaskRepeat.THREE_MONTHS: 3,
+    TaskRepeat.SIX_MONTHS: 6,
+    TaskRepeat.ONE_YEAR: 12,
+}
+
+
 @dataclass(frozen=True, slots=True)
 class TaskDraft:
     name: str
@@ -20,6 +41,8 @@ class TaskDraft:
     planned_at: time | None
     recipient_id: int | None
     priority: TaskPriority
+    repeat: TaskRepeat | None = None
+    repeat_supplied: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +60,13 @@ class TaskItem:
     completed_on: date | None
     marked_by: int | None
     marked_at: datetime | None
+    repeat: TaskRepeat | None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskMutation:
+    id: int
+    already_completed: bool = False
 
 
 @dataclass(frozen=True, slots=True)

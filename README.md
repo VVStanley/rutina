@@ -96,7 +96,7 @@ networks:
 - `make help` показывает доступные команды.
 - `make fmt` запускает Ruff и `ktlintFormat`.
 - `make check` проверяет форматирование, Ruff, mypy, `ktlintCheck`, Android Lint и актуальность общих перечислений Android по OpenAPI.
-- `make generate-android-api-enums` обновляет Kotlin-перечисления `AccountRole`, `ErrorCode`, `FamilyCardKind` и `PurchaseStatus` из локальной схемы OpenAPI. Для обновления только ролей доступна команда `make generate-android-account-role`. Сервер и база для генерации не нужны.
+- `make generate-android-api-enums` обновляет Kotlin-перечисления `AccountRole`, `ErrorCode`, `FamilyCardKind`, `PurchaseStatus`, `TaskPriority` и `TaskRepeat` из локальной схемы OpenAPI. Для обновления только ролей доступна команда `make generate-android-account-role`. Сервер и база для генерации не нужны.
 - `make test` запускает модульные тесты Python и Kotlin и интеграционные тесты Python. `make test-db` запускает интеграционные тесты в одноразовом Compose-проекте с PostgreSQL без опубликованных портов.
 - `android/gradlew -p android :app:connectedDebugAndroidTest` запускает проверки Room на подключённом тестовом устройстве с параметрами тестовой сборки ниже. [Приёмка P2](plans/1.4-offline-purchases.md#приёмка-на-двух-huawei-p60)
 

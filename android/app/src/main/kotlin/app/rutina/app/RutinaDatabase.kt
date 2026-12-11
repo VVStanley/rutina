@@ -31,7 +31,7 @@ import app.rutina.feature.tasks.data.TaskPosition
         FinanceBalanceRow::class, FinanceOperationRow::class, RefundRow::class,
         CachedTask::class, TaskPosition::class,
     ],
-    version = 11,
+    version = 12,
     exportSchema = true,
 )
 internal abstract class RutinaDatabase : RoomDatabase() {
@@ -63,6 +63,7 @@ internal abstract class RutinaDatabase : RoomDatabase() {
                     HOME_TIME_ZONE_MIGRATION,
                     EXPENSE_RECIPIENT_MIGRATION,
                     TASK_CACHE_MIGRATION,
+                    TASK_REPEAT_MIGRATION,
                 ).build()
     }
 }
@@ -220,5 +221,15 @@ private val TASK_CACHE_MIGRATION =
                 )
                 """.trimIndent(),
             )
+        }
+    }
+
+private val TASK_REPEAT_MIGRATION =
+    object : Migration(11, 12) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE cached_tasks ADD COLUMN repeat TEXT")
+            // The old APK cached tasks without their repeat interval, even at the latest revision.
+            // An ahead-of-server cursor requests a snapshot while keeping the offline scopes readable.
+            db.execSQL("UPDATE task_positions SET revision = ?", arrayOf<Any>(Long.MAX_VALUE))
         }
     }

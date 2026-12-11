@@ -2,6 +2,7 @@ package app.rutina.feature.purchases.data
 
 import app.rutina.core.network.ApiClient
 import app.rutina.core.network.ErrorCode
+import app.rutina.core.network.TestHttpServer
 import app.rutina.feature.auth.data.AuthApiClient
 import app.rutina.feature.finance.data.RefundChange
 import app.rutina.feature.finance.data.RefundDraft
@@ -11,23 +12,18 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.DataInputStream
-import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
 import java.util.UUID
-import java.util.concurrent.Executors
-import java.util.concurrent.Future
-import java.util.concurrent.TimeUnit
 
 class PurchaseApiTest {
     @Test
     fun readsFinanceBalanceAboveLongRange() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val month = YearMonth.from(DATE)
                 val amount = "18446744073709551615"
                 val purchases =
@@ -58,7 +54,7 @@ class PurchaseApiTest {
     @Test
     fun jointExchangeSendsCategoryCursorAndRequiresTheMatchingCategoryPortion() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val generation = UUID(0, 1)
                 val month = YearMonth.from(DATE)
                 val periods =
@@ -108,7 +104,7 @@ class PurchaseApiTest {
     @Test
     fun refundCommandRetriesWithTheOriginalUuidAndPayload() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val client = server.client()
                 val generation = UUID(0, 1)
                 val change = RefundChange(7, null, generation, 2, RefundDraft(150, DATE))
@@ -132,7 +128,7 @@ class PurchaseApiTest {
     @Test
     fun readsPurchaseExchangeFormAndServerSubmissionId() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val client = server.client()
                 val month = YearMonth.from(DATE)
                 val generation = UUID(0, 1)
@@ -181,7 +177,7 @@ class PurchaseApiTest {
     @Test
     fun sendsPurchaseFieldsAndReadsNullableResponseFields() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val client = server.client()
                 server.reply(200, PURCHASE_JSON)
                 assertEquals(PurchaseResult.Success(PURCHASE), client.create(SUBMISSION_ID, DRAFT))
@@ -216,7 +212,7 @@ class PurchaseApiTest {
     @Test
     fun sendsThePlanWithAnExplicitUnknownPriceAndParsesItsDeadline() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val client = server.client()
                 val payload =
                     JSONObject(PURCHASE_JSON)
@@ -254,7 +250,7 @@ class PurchaseApiTest {
     @Test
     fun lostResponseAfterReceivingPostBodyIsUnknown() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 server.dropResponse()
                 assertEquals(PurchaseResult.Unknown, server.client().create(SUBMISSION_ID, DRAFT))
                 val request = server.request()
@@ -266,7 +262,7 @@ class PurchaseApiTest {
     @Test
     fun editRetrySendsTheSameVersionAndSubmissionAndReadsTheCurrentPurchase() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val client = server.client()
                 val details = PurchaseDetails(PURCHASE, 2, true, UUID(0, 1))
                 val detailsBody =
@@ -312,7 +308,7 @@ class PurchaseApiTest {
     @Test
     fun deleteNeedsAConfirmedResponseAndRetriesTheSameCommand() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val client = server.client()
                 server.reply(403, """{"code":"purchase_delete_forbidden"}""")
                 assertEquals(PurchaseResult.Rejected(ErrorCode.PURCHASE_DELETE_FORBIDDEN), client.delete(PURCHASE.id, 2, SUBMISSION_ID))
@@ -335,7 +331,7 @@ class PurchaseApiTest {
     @Test
     fun untrustworthySaveResponsesLeaveTheResultUnknown() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val client = server.client()
                 val missingField = JSONObject(PURCHASE_JSON).apply { remove("recipient") }
                 val invalidAmount = JSONObject(PURCHASE_JSON).put("amount_kopecks", "12540")
@@ -355,7 +351,7 @@ class PurchaseApiTest {
     @Test
     fun categoryRetrySendsTheSameCommandAfterAnUnknownResponse() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val client = server.client()
                 val command = CategoryCommand.Change(CategoryEntry(7, null, "Дом", 2), UUID(0, 1), null)
                 server.reply(503, """{"code":"database_unavailable"}""")
@@ -371,7 +367,7 @@ class PurchaseApiTest {
     @Test
     fun onlyRecognizedStatusAndErrorPairsRejectTheSave() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val client = server.client()
                 for ((status, error) in listOf(
                     403 to ErrorCode.AUTH_INACTIVE_ACCOUNT,
@@ -396,7 +392,7 @@ class PurchaseApiTest {
     @Test
     fun streamedUnauthorizedMutationRechecksOriginalSessionWithoutRepeatingPost() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val rejections = mutableListOf<Pair<String, ErrorCode>>()
                 val client = server.client { token, code -> rejections.add(token to code) }
                 for (operation in listOf("edit", "delete")) {
@@ -421,7 +417,7 @@ class PurchaseApiTest {
     @Test
     fun unconfirmedUnauthorizedMutationKeepsSessionAndUnknownResult() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val rejections = mutableListOf<Pair<String, ErrorCode>>()
                 val client = server.client { token, code -> rejections.add(token to code) }
                 server.reply(401, "")
@@ -437,7 +433,7 @@ class PurchaseApiTest {
     @Test
     fun reportsConfirmedSessionOrMembershipRejection() =
         runBlocking {
-            PurchaseServer().use { server ->
+            TestHttpServer().use { server ->
                 val rejections = mutableListOf<Pair<String, ErrorCode>>()
                 val client = server.client { token, code -> rejections.add(token to code) }
                 server.reply(401, """{"code":"unknown_code"}""")
@@ -455,78 +451,7 @@ class PurchaseApiTest {
         }
 }
 
-private class PurchaseServer : AutoCloseable {
-    private val listener = ServerSocket().apply { bind(InetSocketAddress("127.0.0.1", 0)) }
-    private val executor = Executors.newSingleThreadExecutor()
-    private val requests = ArrayDeque<Future<RecordedRequest>>()
-
-    fun client(onRejected: (String, ErrorCode) -> Unit = { _, _ -> }): PurchaseApi = purchaseClient(listener.localPort, onRejected)
-
-    fun request(): RecordedRequest = requests.removeFirst().get(5, TimeUnit.SECONDS)
-
-    fun reply(
-        status: Int?,
-        body: String,
-    ) {
-        requests.addLast(
-            executor.submit<RecordedRequest> {
-                listener.accept().use { socket ->
-                    socket.soTimeout = 5000
-                    val input = DataInputStream(socket.getInputStream().buffered())
-                    val operation = input.readHttpLine().substringBeforeLast(' ')
-                    val headers =
-                        generateSequence(input::readHttpLine).takeWhile(String::isNotEmpty).associate { line ->
-                            line.substringBefore(':').lowercase() to line.substringAfter(':').trim()
-                        }
-                    val payload = ByteArray(headers["content-length"]?.toInt() ?: 0)
-                    input.readFully(payload)
-                    if (status != null) {
-                        val bytes = body.toByteArray()
-                        val responseHeaders =
-                            buildString {
-                                append("HTTP/1.1 $status Fixture\r\n")
-                                append("Content-Type: application/json; charset=utf-8\r\n")
-                                append("Content-Length: ${bytes.size}\r\n")
-                                if (status == 401) append("WWW-Authenticate: Bearer\r\n")
-                                append("Connection: close\r\n\r\n")
-                            }
-                        socket.getOutputStream().apply {
-                            write(responseHeaders.toByteArray())
-                            write(bytes)
-                            flush()
-                        }
-                    }
-                    RecordedRequest(operation, headers["authorization"], headers["content-type"], payload.decodeToString())
-                }
-            },
-        )
-    }
-
-    fun dropResponse() = reply(null, "")
-
-    override fun close() {
-        listener.close()
-        executor.shutdownNow()
-        while (requests.isNotEmpty()) request()
-    }
-}
-
-private fun InputStream.readHttpLine(): String =
-    buildString {
-        var next = read()
-        while (next != '\n'.code) {
-            check(next != -1) { "Incomplete HTTP headers in test request" }
-            if (next != '\r'.code) append(next.toChar())
-            next = read()
-        }
-    }
-
-private data class RecordedRequest(
-    val operation: String,
-    val authorization: String?,
-    val contentType: String?,
-    val body: String,
-)
+private fun TestHttpServer.client(onRejected: (String, ErrorCode) -> Unit = { _, _ -> }): PurchaseApi = purchaseClient(port, onRejected)
 
 private fun purchaseClient(
     port: Int,

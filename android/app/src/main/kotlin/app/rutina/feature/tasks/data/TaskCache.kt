@@ -23,12 +23,21 @@ internal data class CachedTask(
     @ColumnInfo(name = "recipient_name") val recipientName: String?,
     val priority: TaskPriority,
     @ColumnInfo(name = "completed_on") val completedOn: String?,
+    @ColumnInfo(name = "repeat") val repeat: String? = null,
 ) {
     fun record(): TaskRecord =
         TaskRecord(
             id,
             version,
-            TaskFields(name, comment, plannedOn?.let(LocalDate::parse), plannedAt?.let(LocalTime::parse), recipientId, priority),
+            TaskFields(
+                name,
+                comment,
+                plannedOn?.let(LocalDate::parse),
+                plannedAt?.let(LocalTime::parse),
+                recipientId,
+                priority,
+                TaskRepeat.entries.firstOrNull { it.wireName == repeat },
+            ),
             recipientName,
             completedOn?.let(LocalDate::parse),
         )
@@ -53,6 +62,7 @@ internal fun TaskRecord.cached(
         recipientName,
         fields.priority,
         completedOn?.toString(),
+        fields.repeat?.wireName,
     )
 
 @Entity(tableName = "task_positions", primaryKeys = ["account_id", "home_id", "scope"])

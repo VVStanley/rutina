@@ -17,6 +17,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    false,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -147,6 +148,7 @@ class PurchaseSubmission(Base):
     # An accepted edit or deletion stays verifiable after the purchase has been deleted.
     mutation_target_id: Mapped[int | None] = mapped_column(BigInteger)
     fingerprint: Mapped[bytes | None] = mapped_column(LargeBinary)
+    task_already_completed: Mapped[bool] = mapped_column(Boolean, server_default=false())
 
 
 class PurchaseSyncState(Base):

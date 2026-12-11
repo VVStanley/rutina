@@ -16,6 +16,11 @@ async def find_task(session: AsyncSession, home_id: int, task_id: int) -> Task |
     return (await session.scalars(query)).one_or_none()
 
 
+async def find_next_task(session: AsyncSession, home_id: int, task_id: int) -> Task | None:
+    query = select(Task).where(Task.home_id == home_id, Task.previous_task_id == task_id)
+    return (await session.scalars(query)).one_or_none()
+
+
 async def card_has_tasks(session: AsyncSession, home_id: int, card_id: int) -> bool:
     query = select(Task.id).where(Task.home_id == home_id, Task.recipient_id == card_id)
     return bool(await session.scalar(select(query.exists())))

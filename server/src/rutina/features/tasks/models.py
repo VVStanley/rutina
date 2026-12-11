@@ -13,11 +13,13 @@ from sqlalchemy import (
     Index,
     Text,
     Time,
+    UniqueConstraint,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
 from rutina.features.auth.models import Base
-from rutina.features.tasks.types import TaskPriority
+from rutina.features.tasks.types import TaskPriority, TaskRepeat
 
 
 class Task(Base):
@@ -47,6 +49,15 @@ class Task(Base):
             "(completed_on IS NULL OR marked_at IS NOT NULL)",
             name="ck_tasks_mark",
         ),
+        UniqueConstraint("home_id", "id", name="uq_tasks_home_id"),
+        UniqueConstraint("home_id", "previous_task_id", name="uq_tasks_home_previous"),
+        ForeignKeyConstraint(
+            ("home_id", "previous_task_id"),
+            ("tasks.home_id", "tasks.id"),
+            name="fk_tasks_home_previous",
+        ),
+        CheckConstraint("repeat IS NULL OR planned_on IS NOT NULL", name="ck_tasks_repeat_date"),
+        CheckConstraint("previous_task_id <> id", name="ck_tasks_previous_distinct"),
         Index("ix_tasks_home_completed", "home_id", "completed_on"),
         Index("ix_tasks_home_recipient", "home_id", "recipient_id"),
     )
@@ -72,6 +83,18 @@ class Task(Base):
     completed_on: Mapped[date | None] = mapped_column(Date)
     marked_by: Mapped[int | None] = mapped_column(BigInteger)
     marked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    repeat: Mapped[TaskRepeat | None] = mapped_column(
+        Enum(
+            TaskRepeat,
+            values_callable=lambda values: [value.value for value in values],
+            native_enum=False,
+            create_constraint=True,
+            name="ck_tasks_repeat",
+        )
+    )
+    previous_task_id: Mapped[int | None] = mapped_column(BigInteger)
+    repeat_protected: Mapped[bool] = mapped_column(Boolean, server_default=false())
+    completed_from_version: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class TaskSyncChange(Base):

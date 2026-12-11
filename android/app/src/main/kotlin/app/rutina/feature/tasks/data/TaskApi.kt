@@ -26,6 +26,7 @@ internal data class TaskFields(
     val plannedAt: LocalTime? = null,
     val recipientId: Long? = null,
     val priority: TaskPriority = TaskPriority.MINIMAL,
+    val repeat: TaskRepeat? = null,
 )
 
 internal data class TaskRecord(
@@ -34,6 +35,11 @@ internal data class TaskRecord(
     val fields: TaskFields,
     val recipientName: String?,
     val completedOn: LocalDate?,
+)
+
+internal data class TaskMutation(
+    val id: Long,
+    val alreadyCompleted: Boolean,
 )
 
 internal data class TaskPortion(
@@ -60,6 +66,8 @@ internal sealed interface TaskResult<out T> {
     data class Rejected(
         val code: ErrorCode,
     ) : TaskResult<Nothing>
+
+    data object RepeatUnavailable : TaskResult<Nothing>
 
     data object Unavailable : TaskResult<Nothing>
 
@@ -120,15 +128,22 @@ internal class TaskApi(
         token: String,
         action: TaskAction,
         submission: UUID,
-    ): TaskResult<Long> {
+    ): TaskResult<TaskMutation> {
         val id = action.record?.id
+        val change = action.change
+        val requiresRepeatSupport =
+            when (change) {
+                is TaskChange.Save -> change.fields.repeat != null || action.record?.fields?.repeat != null
+                is TaskChange.Mark -> action.record?.fields?.repeat != null
+                TaskChange.Delete -> false
+            }
         val body =
             JSONObject()
                 .put("submission_id", submission.toString())
                 .put("generation", action.generation.toString())
                 .put("version", action.record?.version)
         val path =
-            when (val change = action.change) {
+            when (change) {
                 is TaskChange.Save -> {
                     val draft = change.fields
                     body
@@ -138,12 +153,20 @@ internal class TaskApi(
                         .put("planned_at", draft.plannedAt?.toString())
                         .put("recipient_id", draft.recipientId)
                         .put("priority", draft.priority.wireName)
-                    if (id == null) "/tasks" else "/tasks/$id/edit"
+                    if (requiresRepeatSupport) {
+                        body.put("repeat", draft.repeat?.wireName ?: JSONObject.NULL)
+                        if (id == null) "/tasks/recurring/create" else "/tasks/$id/recurring/edit"
+                    } else {
+                        if (id == null) "/tasks" else "/tasks/$id/edit"
+                    }
                 }
 
                 is TaskChange.Mark -> {
-                    body.put("completed", change.completed).put("date", change.date?.toString())
-                    "/tasks/$id/mark"
+                    body
+                        .put("completed", change.completed)
+                        .put("date", change.date?.toString())
+                        .put("supports_repeat_conflict", true)
+                    if (requiresRepeatSupport) "/tasks/$id/recurring/mark" else "/tasks/$id/mark"
                 }
 
                 TaskChange.Delete -> {
@@ -151,7 +174,11 @@ internal class TaskApi(
                 }
             }
         val status = if (id == null) HttpURLConnection.HTTP_CREATED else HttpURLConnection.HTTP_OK
-        return request(token, path, body, status) { it.readId("id")?.takeIf { actual -> id == null || actual == id } }
+        return request(token, path, body, status, requiresRepeatSupport) { result ->
+            val actual = result.readId("id") ?: return@request null
+            if (id != null && actual != id) return@request null
+            TaskMutation(actual, result.optBoolean("already_completed"))
+        }
     }
 
     private suspend fun <T> request(
@@ -159,6 +186,7 @@ internal class TaskApi(
         path: String,
         body: JSONObject? = null,
         expectedStatus: Int = HttpURLConnection.HTTP_OK,
+        requiresRepeatSupport: Boolean = false,
         parse: (JSONObject) -> T?,
     ): TaskResult<T> {
         var bodyStarted = false
@@ -188,12 +216,17 @@ internal class TaskApi(
                         val value = readJson(connection.inputStream)?.let(parse)
                         if (value == null) TaskResult.Unknown else TaskResult.Success(value)
                     } else {
-                        val wire = if (json) readJson(connection.errorStream)?.opt("code") else null
+                        val error = if (json) readJson(connection.errorStream) else null
+                        val wire = error?.opt("code")
                         val code = ErrorCode.entries.firstOrNull { it.wireName == wire && taskErrorStatus(it) == status }
                         checkSession = status == HttpURLConnection.HTTP_UNAUTHORIZED && code == null
                         if (code != null) {
                             rejectSession(token, code)
                             TaskResult.Rejected(code)
+                        } else if (requiresRepeatSupport && status == HttpURLConnection.HTTP_NOT_FOUND &&
+                            error?.optString("detail") == "Not Found"
+                        ) {
+                            TaskResult.RepeatUnavailable
                         } else {
                             TaskResult.Unknown
                         }
@@ -217,6 +250,7 @@ private fun taskErrorStatus(code: ErrorCode): Int? =
         ErrorCode.AUTH_INACTIVE_ACCOUNT, ErrorCode.AUTH_HOME_FORBIDDEN, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED -> 403
         ErrorCode.TASK_NOT_FOUND -> 404
         ErrorCode.TASK_VERSION_CONFLICT, ErrorCode.TASK_RECIPIENT_UNAVAILABLE, ErrorCode.PURCHASE_RESULT_UNAVAILABLE -> 409
+        ErrorCode.TASK_NEXT_REPEAT_CHANGED -> 409
         ErrorCode.TASK_DATE_OUT_OF_RANGE, ErrorCode.INVALID_REQUEST -> 422
         ErrorCode.DATABASE_UNAVAILABLE -> 503
         else -> null
@@ -230,11 +264,17 @@ private fun parseTask(json: JSONObject): TaskRecord? {
     val plannedOn = (json.opt("planned_on") as? String)?.let(LocalDate::parse)
     val plannedAt = (json.opt("planned_at") as? String)?.let(LocalTime::parse)
     val completedOn = (json.opt("completed_on") as? String)?.let(LocalDate::parse)
-    if (plannedAt != null && plannedOn == null) return null
+    val repeat =
+        if (json.isNull("repeat")) {
+            null
+        } else {
+            TaskRepeat.entries.firstOrNull { it.wireName == json.opt("repeat") } ?: return null
+        }
+    if ((plannedAt != null || repeat != null) && plannedOn == null) return null
     return TaskRecord(
         id,
         version,
-        TaskFields(name, json.opt("comment") as? String ?: "", plannedOn, plannedAt, json.readId("recipient_id"), priority),
+        TaskFields(name, json.opt("comment") as? String ?: "", plannedOn, plannedAt, json.readId("recipient_id"), priority, repeat),
         json.opt("recipient_name") as? String,
         completedOn,
     )

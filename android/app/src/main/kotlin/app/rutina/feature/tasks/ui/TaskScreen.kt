@@ -53,6 +53,7 @@ import app.rutina.feature.tasks.data.TaskChange
 import app.rutina.feature.tasks.data.TaskFields
 import app.rutina.feature.tasks.data.TaskPriority
 import app.rutina.feature.tasks.data.TaskRecord
+import app.rutina.feature.tasks.data.TaskRepeat
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.YearMonth
@@ -85,7 +86,11 @@ internal fun TaskScreen(
             Text(stringResource(title), style = MaterialTheme.typography.titleLarge)
         }
         if (state.loading || state.saving) LinearProgressIndicator(Modifier.fillMaxWidth())
-        state.notice?.let { Text(stringResource(it.label()), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(4.dp)) }
+        state.notice?.takeUnless { it == TaskNotice.REPEAT_DATE_REQUIRED }?.let {
+            val color =
+                if (it == TaskNotice.ALREADY_COMPLETED) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error
+            Text(stringResource(it.label()), color = color, modifier = Modifier.padding(4.dp))
+        }
         if (!state.online && !state.loading && state.list != null) Text(stringResource(R.string.task_offline))
         if (state.pending != null) {
             TextButton(onClick = viewModel::retry, enabled = !state.loading && !state.saving) {
@@ -223,6 +228,7 @@ private fun TaskRow(
             planned != null && fields.plannedOn != null && fields.plannedOn < today -> stringResource(R.string.task_planned_past, planned)
             else -> planned
         }
+    val repeat = fields.repeat?.let { stringResource(it.label()) }
     val priority = fields.priority
     val dotColor =
         when (priority) {
@@ -241,7 +247,7 @@ private fun TaskRow(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (dotColor != null) Box(Modifier.size(10.dp).background(dotColor, CircleShape))
                     Text(
-                        listOfNotNull(whenText, recipient).joinToString(" · "),
+                        listOfNotNull(whenText, recipient, repeat).joinToString(" · "),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -337,6 +343,15 @@ private fun TaskFacts(task: TaskRecord) {
                 ),
             )
             task.completedOn?.let { Text(stringResource(R.string.task_completed_on, it.localLabel())) }
+            task.fields.repeat?.let {
+                Text(
+                    stringResource(
+                        R.string.purchase_field_value,
+                        stringResource(R.string.task_repeat),
+                        stringResource(it.label()),
+                    ),
+                )
+            }
             if (task.fields.comment.isNotBlank()) Text(task.fields.comment)
         }
     }
@@ -355,6 +370,10 @@ private fun TaskForm(
         !state.saving && state.pending == null && state.conflicted == null &&
             state.list?.generation == editor.generation
     val context = LocalContext.current
+    val dateLabel =
+        stringResource(
+            if (editor.original == null && fields.repeat != null) R.string.task_first_date else R.string.task_plan_date,
+        )
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         OutlinedTextField(
             value = fields.name,
@@ -365,11 +384,14 @@ private fun TaskForm(
             label = { Text(stringResource(R.string.purchase_name)) },
         )
         LabeledSelection(
-            stringResource(R.string.task_plan_date),
+            if (fields.repeat != null) stringResource(R.string.task_required_field, dateLabel) else dateLabel,
             fields.plannedOn?.localLabel() ?: stringResource(R.string.task_undated),
             enabled = enabled,
             dropdown = false,
         ) { showTaskDate(context, fields.plannedOn ?: viewModel.today(), null) { viewModel.changeDraft(fields.copy(plannedOn = it)) } }
+        if (state.notice == TaskNotice.REPEAT_DATE_REQUIRED) {
+            Text(stringResource(R.string.task_repeat_date_required), color = MaterialTheme.colorScheme.error)
+        }
         if (fields.plannedOn != null) {
             ButtonRow(
                 first = stringResource(R.string.task_clear_date),
@@ -410,6 +432,16 @@ private fun TaskForm(
             TaskPriority.entries.map { it to stringResource(it.label()) },
             enabled,
         ) { viewModel.changeDraft(fields.copy(priority = it)) }
+        TaskSelection(
+            R.string.task_repeat,
+            stringResource(fields.repeat.label()),
+            listOf<Pair<TaskRepeat?, String>>(null to stringResource(R.string.task_repeat_none)) +
+                TaskRepeat.entries.map { it to stringResource(it.label()) },
+            enabled && editor.original?.completedOn == null,
+        ) { viewModel.changeDraft(fields.copy(repeat = it)) }
+        if (fields.repeat != null && editor.original?.completedOn == null) {
+            Text(stringResource(R.string.task_repeat_explanation), style = MaterialTheme.typography.bodySmall)
+        }
         OutlinedTextField(
             value = fields.comment,
             onValueChange = { viewModel.changeDraft(fields.copy(comment = it)) },
@@ -554,6 +586,16 @@ private fun TaskPriority.label(): Int =
         TaskPriority.HIGH -> R.string.task_priority_high
     }
 
+private fun TaskRepeat?.label(): Int =
+    when (this) {
+        null -> R.string.task_repeat_none
+        TaskRepeat.ONE_MONTH -> R.string.task_repeat_one_month
+        TaskRepeat.TWO_MONTHS -> R.string.task_repeat_two_months
+        TaskRepeat.THREE_MONTHS -> R.string.task_repeat_three_months
+        TaskRepeat.SIX_MONTHS -> R.string.task_repeat_six_months
+        TaskRepeat.ONE_YEAR -> R.string.task_repeat_one_year
+    }
+
 private fun TaskNotice.label(): Int =
     when (this) {
         TaskNotice.REFRESH_FAILED -> R.string.purchase_refresh_failed
@@ -563,6 +605,10 @@ private fun TaskNotice.label(): Int =
         TaskNotice.INVALID_FIELDS -> R.string.task_invalid_fields
         TaskNotice.RECIPIENT_MISSING -> R.string.task_recipient_missing
         TaskNotice.DATE_INVALID -> R.string.task_date_invalid
+        TaskNotice.REPEAT_DATE_REQUIRED -> R.string.task_repeat_date_required
+        TaskNotice.NEXT_REPEAT_CHANGED -> R.string.task_next_repeat_changed
+        TaskNotice.REPEAT_UNAVAILABLE -> R.string.task_repeat_unavailable
+        TaskNotice.ALREADY_COMPLETED -> R.string.task_already_completed
         TaskNotice.CONFLICT -> R.string.task_conflict
         TaskNotice.GENERATION_CHANGED -> R.string.task_generation_changed
         TaskNotice.REMOVED -> R.string.task_removed

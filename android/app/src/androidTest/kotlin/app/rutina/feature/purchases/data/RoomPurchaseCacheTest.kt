@@ -15,6 +15,12 @@ import app.rutina.feature.finance.data.IncomeMonth
 import app.rutina.feature.finance.data.Refund
 import app.rutina.feature.finance.data.RefundMonth
 import app.rutina.feature.finance.data.report
+import app.rutina.feature.tasks.data.PENDING_TASKS
+import app.rutina.feature.tasks.data.TaskFields
+import app.rutina.feature.tasks.data.TaskPriority
+import app.rutina.feature.tasks.data.TaskRecord
+import app.rutina.feature.tasks.data.TaskRepeat
+import app.rutina.feature.tasks.data.cached
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -558,6 +564,58 @@ class RoomPurchaseCacheTest {
             }
             openDatabase()
             assertTrue(database.tasks().positions(OWNER.accountId, OWNER.homeId).isEmpty())
+            assertEquals(previous, cache.read(OWNER))
+        }
+
+    @Test
+    fun migrationFromElevenPreservesTasksAndStoresRepeat() =
+        runBlocking(Dispatchers.IO) {
+            val generation = UUID.randomUUID().toString()
+            cache.apply(OWNER, snapshot(listOf(ITEM)), null, STAMP)
+            val previous = cache.read(OWNER)
+            database.close()
+            context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                legacy.execSQL("DROP TABLE cached_tasks")
+                legacy.execSQL(
+                    "CREATE TABLE cached_tasks (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, id INTEGER NOT NULL, " +
+                        "scope TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, comment TEXT NOT NULL, " +
+                        "planned_on TEXT, planned_at TEXT, recipient_id INTEGER, recipient_name TEXT, " +
+                        "priority TEXT NOT NULL, completed_on TEXT, PRIMARY KEY(account_id, home_id, id))",
+                )
+                legacy.execSQL(
+                    "INSERT INTO cached_tasks (account_id, home_id, id, scope, version, name, comment, planned_on, priority) " +
+                        "VALUES (?, ?, 10, 'pending', 2, 'Filter', '', '2026-12-31', 'MEDIUM')",
+                    arrayOf<Any>(OWNER.accountId, OWNER.homeId),
+                )
+                legacy.execSQL(
+                    "INSERT INTO task_positions (account_id, home_id, scope, generation, revision, home_zone, " +
+                        "updated_at, last_viewed_at) " +
+                        "VALUES (?, ?, 'pending', ?, 5, 'Asia/Irkutsk', 100, 200)",
+                    arrayOf<Any>(OWNER.accountId, OWNER.homeId, generation),
+                )
+                legacy.version = 11
+            }
+            openDatabase()
+            val old =
+                TaskRecord(10, 2, TaskFields("Filter", plannedOn = LocalDate.of(2026, 12, 31), priority = TaskPriority.MEDIUM), null, null)
+            val tasks = database.tasks()
+            assertEquals(old, tasks.tasks(OWNER.accountId, OWNER.homeId, setOf(PENDING_TASKS)).single().record())
+            val position = tasks.positions(OWNER.accountId, OWNER.homeId).single()
+            assertEquals(Long.MAX_VALUE, position.revision)
+            assertEquals(generation, position.generation)
+            assertEquals(200L, position.lastViewedAt)
+            val recurring = old.copy(fields = old.fields.copy(repeat = TaskRepeat.ONE_MONTH))
+            tasks.saveTasks(listOf(recurring.cached(OWNER.accountId, OWNER.homeId, PENDING_TASKS)))
+            database.close()
+            openDatabase()
+            assertEquals(
+                recurring,
+                database
+                    .tasks()
+                    .tasks(OWNER.accountId, OWNER.homeId, setOf(PENDING_TASKS))
+                    .single()
+                    .record(),
+            )
             assertEquals(previous, cache.read(OWNER))
         }
 

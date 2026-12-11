@@ -30,6 +30,10 @@ internal enum class TaskNotice {
     INVALID_FIELDS,
     RECIPIENT_MISSING,
     DATE_INVALID,
+    REPEAT_DATE_REQUIRED,
+    NEXT_REPEAT_CHANGED,
+    REPEAT_UNAVAILABLE,
+    ALREADY_COMPLETED,
     CONFLICT,
     GENERATION_CHANGED,
     REMOVED,
@@ -220,6 +224,10 @@ internal class TaskViewModel(
         val editor = current.editor ?: return
         if (current.notice == TaskNotice.REMOVED || current.notice == TaskNotice.RESULT_UNAVAILABLE) return
         val fields = editor.draft.copy(name = editor.draft.name.trim())
+        if (fields.repeat != null && fields.plannedOn == null) {
+            mutableState.value = state.value.copy(notice = TaskNotice.REPEAT_DATE_REQUIRED)
+            return
+        }
         if (fields.name.isBlank()) {
             mutableState.value = state.value.copy(notice = TaskNotice.INVALID_FIELDS)
             return
@@ -290,13 +298,17 @@ internal class TaskViewModel(
                                 comparison = null,
                                 conflicted = null,
                                 previousEntry = null,
-                                notice = null,
+                                notice = TaskNotice.ALREADY_COMPLETED.takeIf { result.value.alreadyCompleted },
                             )
                         refreshCurrent()
                     }
 
                     is TaskResult.Rejected -> {
                         onRejected(attempted, result.code)
+                    }
+
+                    TaskResult.RepeatUnavailable -> {
+                        mutableState.value = state.value.copy(saving = false, notice = TaskNotice.REPEAT_UNAVAILABLE)
                     }
 
                     TaskResult.Unavailable, TaskResult.Unknown -> {
@@ -322,6 +334,7 @@ internal class TaskViewModel(
                 ErrorCode.TASK_NOT_FOUND -> TaskNotice.REMOVED
                 ErrorCode.TASK_RECIPIENT_UNAVAILABLE -> TaskNotice.RECIPIENT_MISSING
                 ErrorCode.TASK_DATE_OUT_OF_RANGE -> TaskNotice.DATE_INVALID
+                ErrorCode.TASK_NEXT_REPEAT_CHANGED -> TaskNotice.NEXT_REPEAT_CHANGED
                 ErrorCode.INVALID_REQUEST -> TaskNotice.INVALID_FIELDS
                 ErrorCode.DATABASE_UNAVAILABLE -> TaskNotice.UNKNOWN_RESULT
                 ErrorCode.PURCHASE_RESULT_UNAVAILABLE -> TaskNotice.RESULT_UNAVAILABLE

@@ -164,6 +164,24 @@ def database() -> Settings:
     category_id, purchase_id = run(legacy_category_purchase())
     command.upgrade(config, "0010_refunds")
     assert run(tables()) == AUTH_TABLES | PURCHASE_TABLES | {"alembic_version"}
+    command.upgrade(config, "0011_tasks")
+
+    async def seed_legacy_task() -> int:
+        engine = build_engine(settings)
+        try:
+            async with engine.begin() as connection:
+                result = await connection.execute(
+                    text(
+                        "INSERT INTO tasks (home_id, author_id, version, name, priority) "
+                        "VALUES (:home, :account, 2, 'Прежнее дело', 'medium') RETURNING id"
+                    ),
+                    {"home": home_id, "account": account_id},
+                )
+                return int(result.scalar_one())
+        finally:
+            await engine.dispose()
+
+    legacy_task_id = run(seed_legacy_task())
     command.upgrade(config, "head")
     assert run(tables()) == AUTH_TABLES | PURCHASE_TABLES | TASK_TABLES | {"alembic_version"}
     command.upgrade(config, "head")
@@ -182,6 +200,14 @@ def database() -> Settings:
                     {"purchase": purchase_id},
                 )
                 assert tuple(result.one()) == (category_id, None, 1, "Прежняя категория", 150)
+                task = await connection.execute(
+                    text(
+                        "SELECT version, priority, repeat, previous_task_id "
+                        "FROM tasks WHERE id = :task"
+                    ),
+                    {"task": legacy_task_id},
+                )
+                assert tuple(task.one()) == (2, "medium", None, None)
         finally:
             await engine.dispose()
 
