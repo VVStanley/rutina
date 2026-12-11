@@ -37,6 +37,7 @@ internal data class CategoryDraft(
 internal data class CategoryPending(
     val id: UUID,
     val command: CategoryCommand,
+    val generation: UUID,
 )
 
 internal data class CategoryState(
@@ -100,6 +101,7 @@ internal class CategoryViewModel(
                 selected = null,
                 confirmation = null,
                 online = false,
+                savedAwaitingRefresh = false,
                 draftIssue =
                     when {
                         draft?.original != null -> ErrorCode.CATEGORY_NOT_FOUND
@@ -347,12 +349,18 @@ internal class CategoryViewModel(
 
     private fun submit(command: CategoryCommand) {
         synchronizeAccess()
-        if (!state.value.editable) return
+        val value = state.value
+        if (!value.editable) return
+        val generation = value.catalog?.cursor?.generation ?: return
         runBusy { epoch ->
-            val result = repository.issue(epoch)
+            val result = repository.issue(epoch, generation)
             ensureAccess()
+            if (!currentGeneration(generation)) {
+                discardRetiredCatalog()
+                return@runBusy
+            }
             when (result) {
-                is PurchaseResult.Success -> send(CategoryPending(result.value, command), epoch)
+                is PurchaseResult.Success -> send(CategoryPending(result.value, command, generation), epoch)
                 is PurchaseResult.Rejected -> mutableState.value = state.value.copy(error = result.code, online = false)
                 else -> mutableState.value = state.value.copy(online = false)
             }
@@ -363,22 +371,35 @@ internal class CategoryViewModel(
         pending: CategoryPending,
         epoch: PurchaseAccessEpoch,
     ) {
-        val result = repository.mutate(pending.id, pending.command, epoch)
+        if (!currentGeneration(pending.generation)) {
+            retireMutation()
+            return
+        }
+        val result = repository.mutate(pending.id, pending.command, epoch, pending.generation)
         ensureAccess()
+        if (!currentGeneration(pending.generation)) {
+            retireMutation()
+            return
+        }
         when (result) {
             is PurchaseResult.Success -> {
-                val removed = (pending.command as? CategoryCommand.Change)?.let { it.name == null } == true
-                mutableState.value =
-                    state.value.copy(
-                        draft = null,
-                        pending = null,
-                        error = null,
-                        resultUnavailable = false,
-                        draftIssue = null,
-                        selected = if (removed) null else result.value,
-                        savedAwaitingRefresh = true,
-                    )
-                load()
+                load {
+                    if (currentGeneration(pending.generation)) {
+                        val removed = (pending.command as? CategoryCommand.Change)?.let { it.name == null } == true
+                        mutableState.value =
+                            state.value.copy(
+                                draft = null,
+                                pending = null,
+                                error = null,
+                                resultUnavailable = false,
+                                draftIssue = null,
+                                selected = if (removed) null else result.value,
+                                savedAwaitingRefresh = true,
+                            )
+                    } else {
+                        retireMutation()
+                    }
+                }
             }
 
             is PurchaseResult.Rejected -> {
@@ -387,6 +408,10 @@ internal class CategoryViewModel(
                         result.code == ErrorCode.CATEGORY_PARENT_INVALID
                 val resultUnavailable = result.code == ErrorCode.PURCHASE_RESULT_UNAVAILABLE
                 if (needsReload || resultUnavailable) load()
+                if (!currentGeneration(pending.generation)) {
+                    retireMutation()
+                    return
+                }
                 val draftIssue =
                     if (state.value.draft != null &&
                         result.code in
@@ -410,10 +435,26 @@ internal class CategoryViewModel(
         }
     }
 
-    private suspend fun load(through: PurchaseCachePosition? = null) {
+    private fun retireMutation() {
+        discardRetiredCatalog()
+        mutableState.value =
+            state.value.copy(
+                pending = null,
+                selected = null,
+                error = ErrorCode.PURCHASE_RESULT_UNAVAILABLE,
+                resultUnavailable = true,
+                savedAwaitingRefresh = false,
+            )
+    }
+
+    private suspend fun load(
+        through: PurchaseCachePosition? = null,
+        beforePublish: () -> Unit = {},
+    ) {
         val result = repository.refresh(through)
         ensureAccess()
         discardRetiredCatalog()
+        beforePublish()
         mutableState.value =
             when (result) {
                 is PurchaseResult.Success -> {
@@ -440,8 +481,9 @@ internal class CategoryViewModel(
             }
     }
 
-    private fun currentGeneration(catalog: CategoryCatalog): Boolean =
-        replacementGeneration?.value?.let { catalog.cursor.generation == it } ?: true
+    private fun currentGeneration(catalog: CategoryCatalog): Boolean = currentGeneration(catalog.cursor.generation)
+
+    private fun currentGeneration(generation: UUID): Boolean = replacementGeneration?.value?.let { generation == it } ?: true
 
     private fun parentIssue(
         draft: CategoryDraft?,

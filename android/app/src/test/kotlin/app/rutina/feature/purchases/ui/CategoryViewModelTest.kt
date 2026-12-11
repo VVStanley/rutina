@@ -213,6 +213,106 @@ class CategoryViewModelTest {
         }
 
     @Test
+    fun lateSubmissionIdDoesNotSendRootDraftAfterReplacement() =
+        runTest(dispatcher) {
+            model.openCreate()
+            runCurrent()
+            model.edit("New category")
+            val late = CompletableDeferred<PurchaseResult<UUID>>()
+            repository.issueReply = { late.await() }
+            model.save()
+            runCurrent()
+            assertEquals(1, repository.issues)
+
+            replacement.value = UUID(0, 2)
+            runCurrent()
+            late.complete(PurchaseResult.Success(UUID(1, 1)))
+            runCurrent()
+
+            assertTrue(repository.sent.isEmpty())
+            assertTrue(model.state.value.open)
+            assertEquals(
+                "New category",
+                model.state.value.draft
+                    ?.name,
+            )
+            assertFalse(model.state.value.resultUnavailable)
+        }
+
+    @Test
+    fun lateMutationSuccessOrReplacementDuringRefreshDoesNotUseOldCategoryId() =
+        runTest(dispatcher) {
+            for (duringRefresh in listOf(false, true)) {
+                replacement.value = null
+                repository.catalog = CATALOG
+                model.openCreate()
+                runCurrent()
+                model.edit("New category")
+                val next = CATALOG.copy(cursor = CATALOG.cursor.copy(generation = UUID(0, 2)))
+                if (duringRefresh) {
+                    repository.refreshes.add {
+                        replacement.value = next.cursor.generation
+                        PurchaseResult.Success(next)
+                    }
+                } else {
+                    val late = CompletableDeferred<PurchaseResult<Long>>()
+                    repository.mutationReply = { late.await() }
+                    model.save()
+                    runCurrent()
+                    replacement.value = next.cursor.generation
+                    runCurrent()
+                    late.complete(PurchaseResult.Success(ROOT.id))
+                    runCurrent()
+                    repository.mutationReply = null
+                }
+                if (duringRefresh) {
+                    model.save()
+                    runCurrent()
+                } else {
+                    repository.catalog = next
+                    model.refresh()
+                    runCurrent()
+                }
+
+                assertEquals(next, model.state.value.catalog)
+                assertNull(model.state.value.selected)
+                assertTrue(model.state.value.open)
+                assertTrue(model.state.value.resultUnavailable)
+                assertEquals(
+                    "New category",
+                    model.state.value.draft
+                        ?.name,
+                )
+            }
+        }
+
+    @Test
+    fun oldUnknownRootCommandCannotBeReplayedInReplacementGeneration() =
+        runTest(dispatcher) {
+            model.openCreate()
+            runCurrent()
+            model.edit("New category")
+            repository.mutations.add(PurchaseResult.Unknown)
+            model.save()
+            runCurrent()
+            val pending = checkNotNull(model.state.value.pending)
+            replacement.value = UUID(0, 2)
+            runCurrent()
+
+            model.checkResult()
+            runCurrent()
+
+            assertEquals(listOf(pending.id to pending.command), repository.sent)
+            assertNull(model.state.value.pending)
+            assertTrue(model.state.value.resultUnavailable)
+            assertEquals(
+                "New category",
+                model.state.value.draft
+                    ?.name,
+            )
+        }
+
+    @Test
     fun generationChangeKeepsSubcategoryInputUntilParentIsSelectedAgain() =
         runTest(dispatcher) {
             model.open()
@@ -244,6 +344,8 @@ class CategoryViewModelTest {
         var issues = 0
         val refreshes = ArrayDeque<suspend () -> PurchaseResult<CategoryCatalog>>()
         val mutations = ArrayDeque<PurchaseResult<Long>>()
+        var issueReply: (suspend () -> PurchaseResult<UUID>)? = null
+        var mutationReply: (suspend () -> PurchaseResult<Long>)? = null
         val sent = mutableListOf<Pair<UUID, CategoryCommand>>()
         val requestedPositions = mutableListOf<PurchaseCachePosition?>()
 
@@ -254,15 +356,22 @@ class CategoryViewModelTest {
             return refreshes.removeFirstOrNull()?.invoke() ?: PurchaseResult.Success(catalog)
         }
 
-        override suspend fun issue(epoch: PurchaseAccessEpoch): PurchaseResult<UUID> = PurchaseResult.Success(UUID(1, (++issues).toLong()))
+        override suspend fun issue(
+            epoch: PurchaseAccessEpoch,
+            generation: UUID,
+        ): PurchaseResult<UUID> {
+            issues++
+            return issueReply?.invoke() ?: PurchaseResult.Success(UUID(1, issues.toLong()))
+        }
 
         override suspend fun mutate(
             id: UUID,
             command: CategoryCommand,
             epoch: PurchaseAccessEpoch,
+            generation: UUID,
         ): PurchaseResult<Long> {
             sent.add(id to command)
-            return mutations.removeFirstOrNull() ?: PurchaseResult.Success(ROOT.id)
+            return mutationReply?.invoke() ?: mutations.removeFirstOrNull() ?: PurchaseResult.Success(ROOT.id)
         }
     }
 

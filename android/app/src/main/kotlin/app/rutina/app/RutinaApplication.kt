@@ -28,6 +28,7 @@ class RutinaApplication : Application() {
             database.categories(),
             auth::purchaseSession,
             auth.purchaseHomeAccess,
+            purchases.replacementGeneration,
             purchases::refreshCategories,
             { Log.e("RutinaCategories", "Category cache unavailable") },
         )

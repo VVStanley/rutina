@@ -12,12 +12,16 @@ internal interface CategoryData {
 
     suspend fun refresh(through: PurchaseCachePosition? = null): PurchaseResult<CategoryCatalog>
 
-    suspend fun issue(epoch: PurchaseAccessEpoch): PurchaseResult<UUID>
+    suspend fun issue(
+        epoch: PurchaseAccessEpoch,
+        generation: UUID,
+    ): PurchaseResult<UUID>
 
     suspend fun mutate(
         id: UUID,
         command: CategoryCommand,
         epoch: PurchaseAccessEpoch,
+        generation: UUID,
     ): PurchaseResult<Long>
 }
 
@@ -26,13 +30,14 @@ internal class CategoryRepository(
     private val cache: CategoryCache,
     private val session: suspend () -> LocalSession?,
     private val homeAccess: StateFlow<PurchaseHomeAccess>,
+    private val replacementGeneration: StateFlow<UUID?>,
     private val exchange: suspend () -> PurchaseResult<CategoryCatalog>,
     private val logCacheError: () -> Unit,
 ) : CategoryData {
     override suspend fun cached(): CategoryCatalog? =
         withAccess(null) { access ->
             if (access.session.categoryOfflineAllowed) cache.catalog(access.account, access.home) else null
-        }
+        }?.takeIf { currentGeneration(it.cursor.generation) }
 
     override suspend fun refresh(through: PurchaseCachePosition?): PurchaseResult<CategoryCatalog> {
         if (through == null) return exchange()
@@ -46,14 +51,19 @@ internal class CategoryRepository(
         }
     }
 
-    override suspend fun issue(epoch: PurchaseAccessEpoch): PurchaseResult<UUID> =
-        withAccess(PurchaseResult.Unavailable, epoch) { api.issueCategorySubmission(it.token) }
+    override suspend fun issue(
+        epoch: PurchaseAccessEpoch,
+        generation: UUID,
+    ): PurchaseResult<UUID> = withAccess(PurchaseResult.Unavailable, epoch, generation) { api.issueCategorySubmission(it.token) }
 
     override suspend fun mutate(
         id: UUID,
         command: CategoryCommand,
         epoch: PurchaseAccessEpoch,
-    ): PurchaseResult<Long> = withAccess(PurchaseResult.Unavailable, epoch) { api.mutateCategory(it.token, id, command) }
+        generation: UUID,
+    ): PurchaseResult<Long> = withAccess(PurchaseResult.Unavailable, epoch, generation) { api.mutateCategory(it.token, id, command) }
+
+    private fun currentGeneration(generation: UUID): Boolean = replacementGeneration.value?.let { it == generation } ?: true
 
     private suspend fun current(access: Access): Boolean {
         val latest = session()
@@ -65,6 +75,7 @@ internal class CategoryRepository(
     private suspend fun <T> withAccess(
         fallback: T,
         expectedEpoch: PurchaseAccessEpoch? = null,
+        expectedGeneration: UUID? = null,
         action: suspend (Access) -> T,
     ): T {
         val local = session() ?: return fallback
@@ -73,10 +84,11 @@ internal class CategoryRepository(
         val account = local.accountId ?: return fallback
         val state = homeAccess.value
         if (state.blocked || local.purchasesBlocked || (expectedEpoch != null && expectedEpoch !== state.epoch)) return fallback
+        if (expectedGeneration != null && !currentGeneration(expectedGeneration)) return fallback
         val access = Access(local, token, account, home, state.epoch)
         return try {
             val result = action(access)
-            if (current(access)) result else fallback
+            if (current(access) && (expectedGeneration == null || currentGeneration(expectedGeneration))) result else fallback
         } catch (_: SQLiteException) {
             logCacheError()
             fallback
