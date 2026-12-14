@@ -23,7 +23,9 @@ import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.purchases.data.PurchaseCache
 import app.rutina.feature.purchases.data.PurchaseCacheException
 import app.rutina.feature.purchases.data.PurchaseCachePosition
+import app.rutina.feature.purchases.data.PurchaseChoices
 import app.rutina.feature.purchases.data.PurchaseDetails
+import app.rutina.feature.purchases.data.PurchaseLinkChange
 import app.rutina.feature.purchases.data.PurchaseMonthRange
 import app.rutina.feature.purchases.data.PurchaseOption
 import app.rutina.feature.purchases.data.PurchaseOptions
@@ -36,6 +38,8 @@ import app.rutina.feature.purchases.data.PurchaseSnapshot
 import app.rutina.feature.purchases.data.PurchaseSyncMonth
 import app.rutina.feature.purchases.data.PurchaseSyncRequest
 import app.rutina.feature.purchases.data.PurchaseSyncResponse
+import app.rutina.feature.purchases.data.PurchaseTask
+import app.rutina.feature.purchases.data.TaskPurchases
 import app.rutina.feature.purchases.data.recentPurchaseMonths
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +52,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1563,6 +1568,115 @@ class PurchaseViewModelTest {
             assertEquals(listOf(archive, null, null), remote.requestedMonths)
         }
 
+    @Test
+    fun unknownDetachRemainsAvailableForItsOwnPurchaseAndReusesSubmission() =
+        runTest(dispatcher) {
+            val links = PurchaseLinksViewModel(newRepository())
+            val original = PurchaseDetails(ITEM.copy(taskId = 42), 5, true, remote.generation, "Filter")
+            remote.linkReplies.add(PurchaseResult.Unknown)
+            remote.linkReplies.add(PurchaseResult.Success(Unit))
+            links.detach(original)
+            runCurrent()
+            val sent = remote.linkCommands.single()
+
+            links.open(99)
+            runCurrent()
+            assertEquals(
+                sent.first,
+                links.state.value.detachments[ITEM.id]
+                    ?.pending
+                    ?.id,
+            )
+            assertEquals(
+                LinkNotice.UNCONFIRMED,
+                links.state.value.detachments[ITEM.id]
+                    ?.notice,
+            )
+            links.retryDetach(ITEM.id)
+            runCurrent()
+
+            assertEquals(listOf(sent, sent), remote.linkCommands)
+            assertTrue(
+                links.state.value.detachments[ITEM.id]
+                    ?.applied == true,
+            )
+            links.dismissDetach(ITEM.id)
+            assertTrue(
+                links.state.value.detachments
+                    .isEmpty(),
+            )
+        }
+
+    @Test
+    fun taskLinkLoadSurvivesItsOwnGenerationReplacement() =
+        runTest(dispatcher) {
+            cache.emulatePositions = true
+            val links = PurchaseLinksViewModel(newRepository())
+            links.open(42)
+            runCurrent()
+            assertEquals(
+                remote.generation,
+                links.state.value.loaded
+                    ?.target
+                    ?.generation,
+            )
+
+            cache.beforeReplace = { yield() }
+            remote.generation = UUID(0, 2)
+            links.refresh()
+            runCurrent()
+
+            assertEquals(42L, links.state.value.taskId)
+            assertEquals(
+                remote.generation,
+                links.state.value.loaded
+                    ?.target
+                    ?.generation,
+            )
+            assertTrue(links.state.value.online)
+            assertFalse(links.state.value.loading)
+        }
+
+    @Test
+    fun attachmentConflictKeepsEnteredDetailsUntilMemberChoosesCurrentVersion() =
+        runTest(dispatcher) {
+            cache.emulatePositions = true
+            val links = PurchaseLinksViewModel(newRepository())
+            val entered = PurchaseDetails(ITEM, 2, true, remote.generation)
+            val latest = entered.copy(purchase = ITEM.copy(amountKopecks = 3_600), version = 3)
+            remote.availableChoices = listOf(entered)
+            remote.detailResult = PurchaseResult.Success(latest)
+            remote.linkReplies.add(PurchaseResult.Rejected(ErrorCode.PURCHASE_VERSION_CONFLICT))
+            remote.linkReplies.add(PurchaseResult.Success(Unit))
+            links.open(42)
+            runCurrent()
+            links.choose()
+            runCurrent()
+            links.toggle(entered)
+            links.attach()
+            runCurrent()
+
+            assertEquals(LinkNotice.CONFLICT, links.state.value.notice)
+            links.compareSelection()
+            runCurrent()
+            assertEquals(LinkComparison(listOf(entered), mapOf(ITEM.id to latest)), links.state.value.comparison)
+            assertEquals(entered, links.state.value.selected[ITEM.id])
+            links.editCurrentSelection()
+            assertEquals(latest, links.state.value.selected[ITEM.id])
+            links.attach()
+            runCurrent()
+
+            assertEquals(
+                listOf(2L, 3L),
+                remote.linkCommands.map {
+                    it.second.purchases
+                        .single()
+                        .version
+                },
+            )
+            assertFalse(links.state.value.choosing)
+        }
+
     private fun newViewModel(): PurchaseViewModel = PurchaseViewModel(newRepository(), sessionAccess)
 
     private fun newRepository(
@@ -1632,6 +1746,28 @@ class PurchaseViewModelTest {
         val edits = mutableListOf<Pair<Long, NewPurchase>>()
         val editSubmissions = mutableListOf<UUID>()
         val deletes = mutableListOf<Pair<Long, UUID>>()
+        val linkReplies = ArrayDeque<PurchaseResult<Unit>>()
+        val linkCommands = mutableListOf<Pair<UUID, PurchaseLinkChange>>()
+        var availableChoices: List<PurchaseDetails> = emptyList()
+
+        override suspend fun taskPurchases(
+            taskId: Long,
+            digest: String?,
+        ): PurchaseResult<TaskPurchases> =
+            PurchaseResult.Success(TaskPurchases(PurchaseTask(PurchaseOption(taskId, "Task"), generation), emptyList(), emptyList()))
+
+        override suspend fun taskPurchaseChoices(
+            taskId: Long,
+            after: Long,
+        ): PurchaseResult<PurchaseChoices> = PurchaseResult.Success(PurchaseChoices(generation, availableChoices, null))
+
+        override suspend fun changeTaskLinks(
+            id: UUID,
+            change: PurchaseLinkChange,
+        ): PurchaseResult<Unit> {
+            linkCommands.add(id to change)
+            return linkReplies.removeFirst()
+        }
 
         override suspend fun sync(sync: PurchaseSyncRequest): PurchaseResult<PurchaseSyncResponse> {
             listCalls += 1

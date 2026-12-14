@@ -16,6 +16,11 @@ async def find_task(session: AsyncSession, home_id: int, task_id: int) -> Task |
     return (await session.scalars(query)).one_or_none()
 
 
+async def task_names(session: AsyncSession, home_id: int, task_ids: list[int]) -> dict[int, str]:
+    query = select(Task.id, Task.name).where(Task.home_id == home_id, Task.id.in_(task_ids))
+    return dict((await session.execute(query)).tuples().all())
+
+
 async def find_next_task(session: AsyncSession, home_id: int, task_id: int) -> Task | None:
     query = select(Task).where(Task.home_id == home_id, Task.previous_task_id == task_id)
     return (await session.scalars(query)).one_or_none()

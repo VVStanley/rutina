@@ -313,4 +313,26 @@
     <string name="task_keep_latest">Оставить актуальную запись</string>
     <string name="task_result_unavailable">Сервер больше не может подтвердить это действие. Обновите список, чтобы увидеть текущее состояние.</string>
     <string name="task_copy_to_new">Создать новое дело на основе ввода</string>
+    <string name="linked_purchases">Связанные покупки</string>
+    <string name="link_add">＋ Добавить</string>
+    <string name="link_create">Создать покупку</string>
+    <string name="link_choose">Выбрать покупки</string>
+    <string name="link_not_loaded">Связанные покупки ещё не загружены.</string>
+    <string name="link_empty">У дела пока нет связанных покупок.</string>
+    <string name="link_purchase_row">%1$s · %2$s</string>
+    <string name="link_no_choices">Нет покупок, свободных для привязки.</string>
+    <string name="link_attach">Привязать выбранные</string>
+    <string name="link_drop_stale">Убрать из выбора: %1$s</string>
+    <string name="link_related_task">Открыть связанное дело</string>
+    <string name="link_detach">Отвязать от дела</string>
+    <string name="link_unsupported">Сервер не поддерживает привязку покупок к делам.</string>
+    <string name="link_task_removed">Связанное дело недоступно.</string>
+    <string name="link_conflict">Покупка изменилась на другом устройстве. Проверьте актуальную запись и повторите действие.</string>
+    <string name="link_target">Привязать к делу «%1$s»</string>
+    <string name="link_partial">Показаны загруженные связанные покупки.</string>
+    <string name="link_task_name">Связанное дело: %1$s</string>
+    <string name="link_more">Загрузить ещё</string>
+    <string name="link_entered">Выбранный вариант</string>
+    <string name="link_current">Актуальный вариант</string>
+    <string name="link_no_task">Связанного дела нет</string>
 </resources>

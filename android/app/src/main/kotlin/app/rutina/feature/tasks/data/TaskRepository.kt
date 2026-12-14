@@ -123,13 +123,39 @@ internal class TaskRepository(
     }
 
     suspend fun details(
-        record: TaskRecord,
+        id: Long,
         generation: UUID,
     ): TaskResult<TaskRecord> {
         val access = access() ?: return TaskResult.Unavailable
-        val result = api.details(access.token, record.id, generation)
+        val result = api.details(access.token, id, generation)
         return if (isCurrent(access)) result else TaskResult.Unavailable
     }
+
+    suspend fun cachedDetail(
+        id: Long,
+        generation: UUID,
+    ): TaskRecord? =
+        withCache(null) {
+            val access = access() ?: return@withCache null
+            if (!access.binding.taskOfflineAllowed) return@withCache null
+            val record =
+                database.withTransaction {
+                    val task = cache.task(access.account, access.home, id) ?: return@withTransaction null
+                    val position =
+                        cache.positions(access.account, access.home).find { it.scope == task.scope }
+                            ?: return@withTransaction null
+                    val now = clock.millis()
+                    val recent = recentScopes(LocalDate.now(clock.withZone(ZoneId.of(position.homeZone))))
+                    if (position.generation != generation.toString() ||
+                        (position.scope != PENDING_TASKS && position.scope !in recent && !isRetained(position, now))
+                    ) {
+                        return@withTransaction null
+                    }
+                    if (position.scope != PENDING_TASKS) cache.markViewed(access.account, access.home, setOf(position.scope), now)
+                    task.record()
+                }
+            record.takeIf { isCurrent(access) && replacement.value?.let { it == generation } != false }
+        }
 
     suspend fun issue(): TaskResult<UUID> {
         val access = access() ?: return TaskResult.Unavailable

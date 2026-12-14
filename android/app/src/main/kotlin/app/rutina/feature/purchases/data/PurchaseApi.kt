@@ -43,6 +43,7 @@ internal data class Purchase(
     val comment: String?,
     val dueOn: LocalDate? = null,
     val refundId: Long? = null,
+    val taskId: Long? = null,
 ) {
     val planned: Boolean get() = purchasedOn == null
 }
@@ -52,6 +53,7 @@ internal data class PurchaseDetails(
     val version: Long,
     val canDelete: Boolean,
     val generation: UUID? = null,
+    val taskName: String? = null,
 )
 
 internal data class EditedPurchase(
@@ -75,6 +77,50 @@ internal data class NewPurchase(
     val comment: String,
     val categoryGeneration: UUID? = null,
     val dueOn: LocalDate? = null,
+    val linkedTask: PurchaseTask? = null,
+)
+
+internal data class PurchaseTask(
+    val task: PurchaseOption,
+    val generation: UUID,
+)
+
+internal data class TaskPurchases(
+    val target: PurchaseTask,
+    val purchases: List<Purchase>,
+    val choices: List<PurchaseDetails>,
+    val complete: Boolean = true,
+    val digest: String? = null,
+    val unchanged: Boolean = false,
+)
+
+internal data class PurchaseChoices(
+    val generation: UUID,
+    val choices: List<PurchaseDetails>,
+    val nextAfter: Long?,
+)
+
+internal data class TaskLinkCursor(
+    val taskId: Long,
+    val digest: String?,
+)
+
+internal data class TaskLinkSnapshot(
+    val taskId: Long,
+    val taskName: String?,
+    val digest: String?,
+    val purchases: List<Purchase>,
+)
+
+internal data class PurchaseVersion(
+    val id: Long,
+    val version: Long,
+)
+
+internal data class PurchaseLinkChange(
+    val target: PurchaseTask,
+    val purchases: List<PurchaseVersion>,
+    val attach: Boolean,
 )
 
 internal data class ConfirmPurchase(
@@ -89,6 +135,7 @@ internal sealed interface PurchaseResult<out T> {
 
     data class Rejected(
         val code: ErrorCode,
+        val routeMissing: Boolean = false,
     ) : PurchaseResult<Nothing>
 
     data object Unavailable : PurchaseResult<Nothing>
@@ -128,6 +175,21 @@ internal interface PurchaseRemote {
         id: UUID,
         purchase: NewPurchase,
     ): PurchaseResult<Purchase>
+
+    suspend fun taskPurchases(
+        taskId: Long,
+        digest: String? = null,
+    ): PurchaseResult<TaskPurchases> = PurchaseResult.Unavailable
+
+    suspend fun taskPurchaseChoices(
+        taskId: Long,
+        after: Long,
+    ): PurchaseResult<PurchaseChoices> = PurchaseResult.Unavailable
+
+    suspend fun changeTaskLinks(
+        id: UUID,
+        change: PurchaseLinkChange,
+    ): PurchaseResult<Unit> = PurchaseResult.Unavailable
 
     suspend fun details(purchaseId: Long): PurchaseResult<PurchaseDetails>
 
@@ -226,12 +288,68 @@ internal class PurchaseApi(
     override suspend fun create(
         id: UUID,
         purchase: NewPurchase,
-    ): PurchaseResult<Purchase> =
-        request(
-            path = "/purchases?include_plans=true",
-            body = purchase.body(id).put("category_generation", purchase.categoryGeneration?.toString()),
-            parse = ::parsePurchase,
-        )
+    ): PurchaseResult<Purchase> {
+        val body = purchase.body(id).put("category_generation", purchase.categoryGeneration?.toString())
+        val target = purchase.linkedTask
+        return if (target == null) {
+            request("/purchases?include_plans=true", body, parse = ::parsePurchase)
+        } else {
+            request("/purchases/linked", target.body().put("purchase", body), linkedRoute = true, parse = ::parsePurchase)
+        }
+    }
+
+    override suspend fun taskPurchases(
+        taskId: Long,
+        digest: String?,
+    ): PurchaseResult<TaskPurchases> {
+        val query = digest?.let { "?known_digest=$it" }.orEmpty()
+        return request("/purchases/by-task/$taskId$query", linkedRoute = true) { body ->
+            val task = body.optJSONObject("task")?.let(::parseOption)?.takeIf { it.id == taskId } ?: return@request null
+            val generation = (body.opt("generation") as? String)?.let(::parseUuid) ?: return@request null
+            val purchases = body.optJSONArray("purchases")?.readObjects(::parsePurchase) ?: return@request null
+            val choices =
+                body.optJSONArray("choices")?.readObjects { details ->
+                    val id = details.optJSONObject("purchase")?.readId("id") ?: return@readObjects null
+                    parseDetails(details, id)?.takeIf { it.generation == generation && it.purchase.taskId == null }
+                } ?: return@request null
+            if (purchases.any { it.taskId != task.id }) return@request null
+            val receivedDigest = if (body.isNull("digest")) null else body.readDigest("digest") ?: return@request null
+            val unchanged = body.optBoolean("unchanged")
+            if (unchanged && (receivedDigest == null || receivedDigest != digest || purchases.isNotEmpty())) return@request null
+            TaskPurchases(PurchaseTask(task, generation), purchases, choices, digest = receivedDigest, unchanged = unchanged)
+        }
+    }
+
+    override suspend fun taskPurchaseChoices(
+        taskId: Long,
+        after: Long,
+    ): PurchaseResult<PurchaseChoices> =
+        request("/purchases/by-task/$taskId/choices?after=$after", linkedRoute = true) { body ->
+            val generation = (body.opt("generation") as? String)?.let(::parseUuid) ?: return@request null
+            val next = if (body.isNull("next_after")) null else body.readId("next_after") ?: return@request null
+            val choices =
+                body.optJSONArray("choices")?.readObjects { detail ->
+                    val id = detail.optJSONObject("purchase")?.readId("id") ?: return@readObjects null
+                    parseDetails(detail, id)?.takeIf { id > after && it.generation == generation && it.purchase.taskId == null }
+                } ?: return@request null
+            val ids = choices.map { it.purchase.id }
+            if (ids.zipWithNext().any { (a, b) -> a >= b } || (next != null && next != ids.lastOrNull())) return@request null
+            PurchaseChoices(generation, choices, next)
+        }
+
+    override suspend fun changeTaskLinks(
+        id: UUID,
+        change: PurchaseLinkChange,
+    ): PurchaseResult<Unit> {
+        val purchases = change.purchases.map { JSONObject().put("id", it.id).put("version", it.version) }
+        val body =
+            change.target
+                .body()
+                .put("submission_id", id.toString())
+                .put("attach", change.attach)
+                .put("purchases", JSONArray(purchases))
+        return request("/purchases/task-links", body, linkedRoute = true) { if (it.opt("applied") == true) Unit else null }
+    }
 
     override suspend fun details(purchaseId: Long): PurchaseResult<PurchaseDetails> =
         request("/purchases/$purchaseId?include_plans=true") { parseDetails(it, purchaseId) }
@@ -303,6 +421,7 @@ internal class PurchaseApi(
         body: JSONObject? = null,
         expectedStatus: Int = HttpURLConnection.HTTP_OK,
         sessionToken: String? = null,
+        linkedRoute: Boolean = false,
         parse: (JSONObject) -> T?,
     ): PurchaseResult<T> {
         val token = sessionToken ?: storedToken() ?: return PurchaseResult.Unavailable
@@ -346,6 +465,10 @@ internal class PurchaseApi(
                         if (error != null && status == expectedErrorStatus) {
                             onRejected(token, error)
                             PurchaseResult.Rejected(error)
+                        } else if (linkedRoute && status == HttpURLConnection.HTTP_NOT_FOUND &&
+                            errorBody?.optString("detail") == "Not Found"
+                        ) {
+                            PurchaseResult.Rejected(ErrorCode.INVALID_REQUEST, routeMissing = true)
                         } else {
                             PurchaseResult.Unknown
                         }
@@ -378,6 +501,11 @@ private fun PurchaseSyncRequest.body(): JSONObject {
         .put("categories", if (includeCategories) JSONObject().put("cursor", categoryCursor?.body()) else null)
         .put("include_plans", true)
         .put(
+            "task_links",
+            taskLinks.takeIf { it.isNotEmpty() }?.let { links ->
+                JSONArray(links.map { JSONObject().put("task_id", it.taskId).put("digest", it.digest) })
+            },
+        ).put(
             "plans_cursor",
             plansCursor?.let { cursor ->
                 JSONObject()
@@ -419,7 +547,42 @@ private fun parseSync(body: JSONObject): PurchaseSyncResponse? {
             null
         }
     val categories = if (body.has("categories")) body.optJSONObject("categories")?.let(::parseCategorySync) ?: return null else null
-    return PurchaseSyncResponse(homeId, currentMonth, generation, revision, refreshedAt, months, plans, finances, zone, categories)
+    val taskLinks =
+        if (body.has("task_links")) {
+            body.optJSONArray("task_links")?.readObjects(::parseTaskLinkSnapshot) ?: return null
+        } else {
+            null
+        }
+    return PurchaseSyncResponse(
+        homeId,
+        currentMonth,
+        generation,
+        revision,
+        refreshedAt,
+        months,
+        plans,
+        finances,
+        zone,
+        categories,
+        taskLinks,
+    )
+}
+
+private val LINK_DIGEST = Regex("[a-f0-9]{64}")
+
+private fun JSONObject.readDigest(key: String): String? = (opt(key) as? String)?.takeIf(LINK_DIGEST::matches)
+
+private fun parseTaskLinkSnapshot(body: JSONObject): TaskLinkSnapshot? {
+    val taskId = body.readId("task_id") ?: return null
+    val name = if (body.isNull("task_name")) null else body.opt("task_name") as? String ?: return null
+    val digest = if (body.isNull("digest")) null else body.readDigest("digest") ?: return null
+    val items = body.optJSONArray("purchases")?.readObjects(::parsePurchase) ?: return null
+    if ((name == null) != (digest == null) || (name == null && items.isNotEmpty()) ||
+        items.any { it.taskId != taskId } || items.map(Purchase::id).distinct().size != items.size
+    ) {
+        return null
+    }
+    return TaskLinkSnapshot(taskId, name, digest, items)
 }
 
 private fun parseFinance(body: JSONObject): FinanceSync? {
@@ -547,6 +710,8 @@ private fun parseUuid(value: String): UUID? =
         null
     }
 
+private fun PurchaseTask.body(): JSONObject = JSONObject().put("task_id", task.id).put("generation", generation.toString())
+
 private fun NewPurchase.body(id: UUID): JSONObject =
     JSONObject()
         .put("submission_id", id.toString())
@@ -573,7 +738,7 @@ private fun purchaseStatus(code: ErrorCode): Int? =
         ErrorCode.PURCHASE_DELETE_FORBIDDEN,
         -> HttpURLConnection.HTTP_FORBIDDEN
 
-        ErrorCode.PURCHASE_NOT_FOUND, ErrorCode.INCOME_NOT_FOUND -> HttpURLConnection.HTTP_NOT_FOUND
+        ErrorCode.PURCHASE_NOT_FOUND, ErrorCode.INCOME_NOT_FOUND, ErrorCode.TASK_NOT_FOUND -> HttpURLConnection.HTTP_NOT_FOUND
 
         ErrorCode.PURCHASE_CATEGORY_UNAVAILABLE,
         ErrorCode.PURCHASE_RECIPIENT_UNAVAILABLE,
@@ -625,7 +790,8 @@ private fun parseDetails(
     val version = body.readId("version") ?: return null
     val canDelete = body.opt("can_delete") as? Boolean ?: return null
     val generation = (body.opt("generation") as? String)?.let(::parseUuid) ?: return null
-    return PurchaseDetails(purchase, version, canDelete, generation)
+    val taskName = if (body.isNull("task_name")) null else body.opt("task_name") as? String ?: return null
+    return PurchaseDetails(purchase, version, canDelete, generation, taskName)
 }
 
 private fun parsePurchase(body: JSONObject): Purchase? {
@@ -662,7 +828,8 @@ private fun parsePurchase(body: JSONObject): Purchase? {
         }
     val refund = if (body.isNull("refund_id")) null else body.readId("refund_id") ?: return null
     if (refund != null && status != PurchaseStatus.PURCHASED) return null
-    return Purchase(id, name, amount, date, category, recipient, comment, due, refund)
+    val task = if (body.isNull("task_id")) null else body.readId("task_id") ?: return null
+    return Purchase(id, name, amount, date, category, recipient, comment, due, refund, task)
 }
 
 private fun JSONObject.readDate(field: String): LocalDate? {

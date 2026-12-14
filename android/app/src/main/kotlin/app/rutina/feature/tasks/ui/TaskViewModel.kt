@@ -200,6 +200,33 @@ internal class TaskViewModel(
         mutableState.value = state.value.copy(selected = task, notice = null)
     }
 
+    fun openRelated(taskId: Long) {
+        val generation = state.value.list?.generation ?: return
+        if (actionJob?.isActive == true) return
+        refreshJob?.cancel()
+        actionJob =
+            viewModelScope.launch {
+                val cached = repository.cachedDetail(taskId, generation)
+                mutableState.value = state.value.copy(selected = cached, editor = null, loading = true, notice = null)
+                val result = repository.details(taskId, generation)
+                val record = (result as? TaskResult.Success)?.value
+                if (record != null) {
+                    val month = record.completedOn?.let(YearMonth::from)
+                    if (cached == null && month != null) repository.refresh(today(), month)
+                    mutableState.value = state.value.copy(selected = record, online = true, loading = false)
+                } else {
+                    val removed = result == TaskResult.Rejected(ErrorCode.TASK_NOT_FOUND)
+                    mutableState.value =
+                        state.value.copy(
+                            selected = cached.takeUnless { removed },
+                            online = false,
+                            loading = false,
+                            notice = if (removed) TaskNotice.REMOVED else TaskNotice.REFRESH_FAILED,
+                        )
+                }
+            }
+    }
+
     fun startEdit() {
         val current = state.value
         val record = current.selected ?: return
@@ -362,7 +389,7 @@ internal class TaskViewModel(
         mutableState.value = state.value.copy(saving = true)
         actionJob =
             viewModelScope.launch {
-                when (val result = repository.details(record, action.generation)) {
+                when (val result = repository.details(record.id, action.generation)) {
                     is TaskResult.Success -> {
                         mutableState.value =
                             state.value.copy(

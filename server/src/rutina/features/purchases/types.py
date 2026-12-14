@@ -70,6 +70,22 @@ class PurchaseItem:
     comment: str | None
     due_on: date | None
     refund_id: int | None = None
+    task_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseVersion:
+    id: int
+    version: int
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseLinkCommand:
+    task_id: int
+    submission_id: UUID
+    generation: UUID
+    purchases: tuple[PurchaseVersion, ...]
+    attach: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +94,38 @@ class PurchaseDetails:
     version: int
     can_delete: bool
     generation: UUID
+    task_name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskPurchases:
+    task: PurchaseOption
+    generation: UUID
+    purchases: list[PurchaseItem]
+    choices: list[PurchaseDetails]
+    digest: str
+    unchanged: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseChoices:
+    generation: UUID
+    choices: list[PurchaseDetails]
+    next_after: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskLinkCursor:
+    task_id: int
+    digest: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskLinkSnapshot:
+    task_id: int
+    task_name: str | None
+    digest: str | None
+    purchases: list[PurchaseItem]
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,6 +190,7 @@ class PurchaseSyncRequest:
     requested_range: PurchaseMonthRange | None = None
     include_categories: bool = False
     category_cursor: CategoryCursor | None = None
+    task_links: list[TaskLinkCursor] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,3 +220,4 @@ class PurchaseSyncResult:
     finances: FinanceSync | None = None
     time_zone: str | None = None
     categories: CategorySync | None = None
+    task_links: list[TaskLinkSnapshot] | None = None

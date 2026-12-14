@@ -41,12 +41,16 @@ internal data class PurchaseSyncRequest(
     val requestedRange: PurchaseMonthRange? = null,
     val includeCategories: Boolean = false,
     val categoryCursor: CategoryCursor? = null,
+    val taskLinks: List<TaskLinkCursor> = emptyList(),
 ) {
     fun accepts(
         response: PurchaseSyncResponse,
         homeId: Long,
     ): Boolean {
         if (response.homeId != homeId) return false
+        val responseTasks = response.taskLinks.orEmpty().map(TaskLinkSnapshot::taskId)
+        val requestedTasks = taskLinks.mapTo(mutableSetOf(), TaskLinkCursor::taskId)
+        if (responseTasks.distinct().size != responseTasks.size || responseTasks.any { it !in requestedTasks }) return false
         if (response.plans?.full == false &&
             (plansCursor?.generation != response.generation || plansCursor.revision > response.revision)
         ) {
@@ -139,6 +143,7 @@ internal data class PurchaseSyncResponse(
     val finances: FinanceSync? = null,
     val homeTimeZone: ZoneId? = null,
     val categories: CategorySync? = null,
+    val taskLinks: List<TaskLinkSnapshot>? = null,
 )
 
 internal data class PurchasePeriod(
@@ -160,6 +165,7 @@ internal data class PurchaseCachePosition(
     val monthsWithoutExpenseCategories: Set<YearMonth> = emptySet(),
     val categoriesEnabled: Boolean = false,
     val categoryCursor: CategoryCursor? = null,
+    val taskLinks: List<TaskLinkCursor> = emptyList(),
 ) {
     fun request(
         owner: PurchaseOwner,
@@ -194,6 +200,7 @@ internal data class PurchaseCachePosition(
             requestedRange = requestedRange,
             includeCategories = categoriesEnabled,
             categoryCursor = categoryCursor.takeIf { allowCategoryDelta },
+            taskLinks = if (allowDelta) taskLinks else taskLinks.map { it.copy(digest = null) },
             plansCursor =
                 if (allowDelta && generation != null && revision != null && plansRefreshedAt != null) {
                     PurchasePlansCursor(owner.homeId, generation, revision)

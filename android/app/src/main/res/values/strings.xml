@@ -313,4 +313,26 @@
     <string name="task_keep_latest">Keep current task</string>
     <string name="task_result_unavailable">Refresh the list to see the current state. The server can no longer confirm this action.</string>
     <string name="task_copy_to_new">Create new task from these details</string>
+    <string name="linked_purchases">Linked purchases</string>
+    <string name="link_add">＋ Add</string>
+    <string name="link_create">Create purchase</string>
+    <string name="link_choose">Choose purchases</string>
+    <string name="link_not_loaded">Linked purchases have not been loaded yet.</string>
+    <string name="link_empty">This task has no linked purchases.</string>
+    <string name="link_purchase_row">%1$s · %2$s</string>
+    <string name="link_no_choices">No unlinked purchases are available.</string>
+    <string name="link_attach">Link selected purchases</string>
+    <string name="link_drop_stale">Remove from selection: %1$s</string>
+    <string name="link_related_task">Open linked task</string>
+    <string name="link_detach">Unlink from task</string>
+    <string name="link_unsupported">This server does not support linking purchases to tasks.</string>
+    <string name="link_task_removed">The linked task is unavailable.</string>
+    <string name="link_conflict">The purchase changed on another device. Review the latest record and try again.</string>
+    <string name="link_target">Link to task: %1$s</string>
+    <string name="link_partial">Showing downloaded linked purchases.</string>
+    <string name="link_task_name">Linked task: %1$s</string>
+    <string name="link_more">Load more</string>
+    <string name="link_entered">Selected version</string>
+    <string name="link_current">Current version</string>
+    <string name="link_no_task">No linked task</string>
 </resources>

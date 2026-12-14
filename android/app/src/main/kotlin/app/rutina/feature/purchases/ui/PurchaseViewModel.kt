@@ -19,6 +19,7 @@ import app.rutina.feature.purchases.data.PurchaseOptions
 import app.rutina.feature.purchases.data.PurchaseRepository
 import app.rutina.feature.purchases.data.PurchaseResult
 import app.rutina.feature.purchases.data.PurchaseSnapshot
+import app.rutina.feature.purchases.data.PurchaseTask
 import app.rutina.feature.purchases.data.orderedPurchases
 import app.rutina.feature.purchases.data.recentPurchaseMonths
 import kotlinx.coroutines.CancellationException
@@ -97,6 +98,8 @@ internal enum class PurchaseMessage {
     EDIT_CONFLICT,
     EDIT_REFRESH_REQUIRED,
     EDIT_REMOVED,
+    LINK_UNAVAILABLE,
+    LINK_TASK_REMOVED,
     GENERATION_CHANGED,
     PURCHASE_REMOVED,
     DELETE_CHANGED,
@@ -112,6 +115,7 @@ internal sealed interface PurchasePage {
 
     data class Detail(
         val id: Long,
+        val cached: Purchase? = null,
         val details: PurchaseDetails? = null,
         val loading: Boolean = false,
         val deletion: Deletion? = null,
@@ -120,6 +124,7 @@ internal sealed interface PurchasePage {
 
     data class Form(
         val returnsHome: Boolean = false,
+        val linkedTask: PurchaseTask? = null,
         val draft: Draft = Draft(),
         val options: PurchaseOptions? = null,
         val loadingOptions: Boolean = false,
@@ -285,7 +290,7 @@ internal class PurchaseViewModel(
                 previous.plansRefreshedAt == next.plansRefreshedAt
         // A failed Room write leaves the confirmed result in memory until the next applied exchange.
         if (!fromNetwork && previous.cacheWriteFailed && samePosition) return
-        if (generationChanged) blockHome(generationChanged = true)
+        if (generationChanged && !previous.generationUnavailable) blockHome(generationChanged = true)
         mutableState.update {
             it.withSnapshot(snapshot).copy(
                 page = it.page.afterListRefresh(next),
@@ -381,10 +386,20 @@ internal class PurchaseViewModel(
         refresh()
     }
 
-    fun openDetail(id: Long) {
-        if (!hasAccess() || mutableState.value.unavailable) return
-        mutableState.update { it.copy(page = PurchasePage.Detail(id), notice = null) }
-        refreshDetails()
+    fun openDetail(
+        id: Long,
+        cached: Purchase? = null,
+        generation: UUID? = null,
+    ) {
+        val current = mutableState.value
+        if (!hasAccess() || current.homeNotConfigured ||
+            (current.generationUnavailable && generation == null) ||
+            (generation != null && !repository.isCurrentGeneration(generation))
+        ) {
+            return
+        }
+        mutableState.update { it.copy(page = PurchasePage.Detail(id, cached = cached), notice = null) }
+        if (current.generationUnavailable) refresh() else refreshDetails()
     }
 
     fun closeDetail() {
@@ -425,12 +440,27 @@ internal class PurchaseViewModel(
                                     keepVisible && detail.details == result.value &&
                                         it != PurchaseMessage.DETAILS_FAILED
                                 }
-                            updateDetail { it.copy(details = result.value, loading = false, message = afterRefresh ?: retainedMessage) }
+                            updateDetail {
+                                it.copy(
+                                    cached = result.value.purchase,
+                                    details = result.value,
+                                    loading = false,
+                                    message =
+                                        afterRefresh ?: retainedMessage,
+                                )
+                            }
                         }
 
                         PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND) -> {
                             updateDisplayed(detail.id, null)
-                            updateDetail { it.copy(details = null, loading = false, message = PurchaseMessage.PURCHASE_REMOVED) }
+                            updateDetail {
+                                it.copy(
+                                    cached = null,
+                                    details = null,
+                                    loading = false,
+                                    message = PurchaseMessage.PURCHASE_REMOVED,
+                                )
+                            }
                         }
 
                         else -> {
@@ -579,12 +609,23 @@ internal class PurchaseViewModel(
         updateDetail { it.copy(deletion = Deletion.Unknown(submissionId), message = PurchaseMessage.UNKNOWN_RESULT) }
     }
 
-    fun openForm() {
+    fun openForm() = openFormForTask(null)
+
+    fun openFormForTask(linkedTask: PurchaseTask?) {
         val state = mutableState.value
         val page = state.page
-        if (state.unavailable || page is PurchasePage.Form || state.suspendedForm != null) return
-        mutableState.update { it.copy(page = PurchasePage.Form(returnsHome = page == PurchasePage.Home, draft = Draft(planned = true))) }
-        refreshOptions()
+        if (state.homeNotConfigured || (state.generationUnavailable && linkedTask == null) ||
+            (linkedTask != null && !repository.isCurrentGeneration(linkedTask.generation)) ||
+            page is PurchasePage.Form || state.suspendedForm != null
+        ) {
+            return
+        }
+        mutableState.update {
+            it.copy(
+                page = PurchasePage.Form(returnsHome = page == PurchasePage.Home, linkedTask = linkedTask, draft = Draft(planned = true)),
+            )
+        }
+        if (state.generationUnavailable) refresh() else refreshOptions()
     }
 
     fun closeForm() {
@@ -594,7 +635,7 @@ internal class PurchaseViewModel(
         detailsJob?.cancel()
         val baseline = form.baseline
         if (baseline != null && form.message != PurchaseMessage.EDIT_REMOVED && !mutableState.value.unavailable) {
-            openDetail(baseline.purchase.id)
+            openDetail(baseline.purchase.id, baseline.purchase)
             return
         }
         val previous = if (form.returnsHome) PurchasePage.Home else PurchasePage.List
@@ -877,6 +918,7 @@ internal class PurchaseViewModel(
                         draft.comment.trim(),
                         categoryGeneration = draft.categoryGeneration,
                         dueOn = draft.dueOn.takeIf { draft.planned },
+                        linkedTask = current.linkedTask,
                     )
                 val home = repository.homeAccess.value
                 updateForm { it.copy(submitting = true, message = null) }
@@ -992,13 +1034,25 @@ internal class PurchaseViewModel(
                     return
                 }
                 val (message, reload) =
-                    when (result.code) {
-                        ErrorCode.PURCHASE_RESULT_UNAVAILABLE -> PurchaseMessage.RESULT_UNAVAILABLE to false
-                        ErrorCode.PURCHASE_CATEGORY_UNAVAILABLE -> PurchaseMessage.CATEGORY_UNAVAILABLE to true
-                        ErrorCode.PURCHASE_RECIPIENT_UNAVAILABLE -> PurchaseMessage.RECIPIENT_UNAVAILABLE to true
-                        ErrorCode.PURCHASE_DATE_OUT_OF_RANGE -> PurchaseMessage.DATE_INVALID to true
-                        ErrorCode.PURCHASE_HOME_NOT_CONFIGURED -> PurchaseMessage.HOME_NOT_CONFIGURED to false
-                        else -> PurchaseMessage.SAVE_REJECTED to false
+                    when {
+                        result.routeMissing -> {
+                            PurchaseMessage.LINK_UNAVAILABLE to false
+                        }
+
+                        result.code == ErrorCode.TASK_NOT_FOUND -> {
+                            PurchaseMessage.LINK_TASK_REMOVED to false
+                        }
+
+                        else -> {
+                            when (result.code) {
+                                ErrorCode.PURCHASE_RESULT_UNAVAILABLE -> PurchaseMessage.RESULT_UNAVAILABLE to false
+                                ErrorCode.PURCHASE_CATEGORY_UNAVAILABLE -> PurchaseMessage.CATEGORY_UNAVAILABLE to true
+                                ErrorCode.PURCHASE_RECIPIENT_UNAVAILABLE -> PurchaseMessage.RECIPIENT_UNAVAILABLE to true
+                                ErrorCode.PURCHASE_DATE_OUT_OF_RANGE -> PurchaseMessage.DATE_INVALID to true
+                                ErrorCode.PURCHASE_HOME_NOT_CONFIGURED -> PurchaseMessage.HOME_NOT_CONFIGURED to false
+                                else -> PurchaseMessage.SAVE_REJECTED to false
+                            }
+                        }
                     }
                 updateForm {
                     val draft =
@@ -1040,7 +1094,7 @@ internal class PurchaseViewModel(
                     if (details !=
                         null
                     ) {
-                        PurchasePage.Detail(details.purchase.id, details = details, message = notice)
+                        PurchasePage.Detail(details.purchase.id, cached = details.purchase, details = details, message = notice)
                     } else {
                         PurchasePage.List
                     },
@@ -1156,6 +1210,7 @@ private fun PurchasePage.Form.requiringCurrentPurchase(): PurchasePage.Form =
 private fun PurchasePage.Form.withoutHomeData(generationChanged: Boolean): PurchasePage.Form =
     copy(
         baseline = baseline.takeUnless { generationChanged },
+        linkedTask = linkedTask.takeUnless { generationChanged },
         transition = transition.takeUnless { generationChanged },
         draft = if (generationChanged) draft.copy(categoryId = null, categoryGeneration = null, recipientId = null) else draft,
         recipientNeedsChoice = recipientNeedsChoice || (generationChanged && draft.recipientId != null),
@@ -1173,7 +1228,7 @@ private fun PurchasePage.Form.withoutHomeData(generationChanged: Boolean): Purch
                     PurchaseMessage.RESULT_UNAVAILABLE
                 }
 
-                generationChanged && (baseline != null || message == PurchaseMessage.GENERATION_CHANGED) -> {
+                generationChanged && (linkedTask != null || baseline != null || message == PurchaseMessage.GENERATION_CHANGED) -> {
                     PurchaseMessage.GENERATION_CHANGED
                 }
 
@@ -1201,12 +1256,12 @@ private fun Purchase.outsideLoadedMonths(state: PurchaseState): Boolean {
 }
 
 private fun PurchasePage.afterListRefresh(state: PurchaseState): PurchasePage {
-    if (this !is PurchasePage.Detail || details == null || deletion is Deletion.Submitting || deletion is Deletion.Unknown) {
-        return this
-    }
+    if (this !is PurchasePage.Detail || deletion is Deletion.Submitting || deletion is Deletion.Unknown) return this
+    val previous = details?.purchase ?: cached ?: return this
     val current = state.purchases.find { it.id == id }
-    if (current == details.purchase || (current == null && details.purchase.outsideLoadedMonths(state))) return this
+    if (current == previous || (current == null && previous.outsideLoadedMonths(state))) return this
     return copy(
+        cached = current,
         details = null,
         deletion = null,
         message =

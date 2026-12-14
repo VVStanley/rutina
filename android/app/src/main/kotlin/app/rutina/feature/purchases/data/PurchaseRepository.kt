@@ -334,6 +334,119 @@ internal class PurchaseRepository(
         PurchaseOperationResult(result, cacheWriteFailed = !cached)
     }
 
+    suspend fun taskPurchases(
+        taskId: Long,
+        onCached: (TaskPurchases) -> Unit,
+        onResult: (PurchaseOperationResult<TaskPurchases>) -> Unit,
+    ) = ordered(onResult, reportStale = true) { access, home ->
+        if (home.blocked) return@ordered PurchaseOperationResult(PurchaseResult.Unavailable)
+        val owner = access.owner()
+        val cached =
+            if (access.offlineAllowed) {
+                cacheOperation("read_task_purchases") { cache.taskPurchases(owner, taskId, now()) }
+                    ?.takeIf { isCurrent(access) && isCurrentGeneration(it.target.generation) }
+            } else {
+                null
+            }
+        if (cached != null) {
+            synchronized(homeAccess) {
+                if (homeAccess.value === home) onCached(cached)
+            }
+        }
+        val initial = remote.taskPurchases(taskId, cached?.digest)
+        val generation = (initial as? PurchaseResult.Success)?.value?.target?.generation
+        val position = cacheOperation("position") { cache.position(owner) }
+        val result =
+            if (generation != null && (position?.generation != generation || !isCurrentGeneration(generation))) {
+                when (val synced = synchronize(access, home, requestedMonth = null)) {
+                    is PurchaseResult.Success -> remote.taskPurchases(taskId)
+                    is PurchaseResult.Rejected -> synced
+                    else -> PurchaseResult.Unavailable
+                }
+            } else {
+                initial
+            }
+        if (result !is PurchaseResult.Success) return@ordered PurchaseOperationResult(result)
+        val current = cacheOperation("position") { cache.position(owner) }
+        val received = result.value.target.generation
+        if (!isCurrent(access) || homeAccess.value !== home || !isCurrentGeneration(received) || current?.generation != received) {
+            return@ordered PurchaseOperationResult(PurchaseResult.Unavailable)
+        }
+        if (result.value.unchanged) {
+            val confirmed =
+                cached?.takeIf { it.target.generation == received && it.digest == result.value.digest }
+                    ?: return@ordered PurchaseOperationResult(PurchaseResult.Unknown)
+            return@ordered PurchaseOperationResult(PurchaseResult.Success(confirmed))
+        }
+        val written = cacheOperation("save_task_purchases") { cache.saveTaskPurchases(owner, result.value, now()) } != null
+        PurchaseOperationResult(result, cacheWriteFailed = !written)
+    }
+
+    suspend fun taskPurchaseChoices(
+        taskId: Long,
+        after: Long,
+        generation: UUID,
+        onResult: (PurchaseOperationResult<PurchaseChoices>) -> Unit,
+    ) = ordered(onResult, reportStale = true) { access, home ->
+        val result = requestWhileConfigured(access, home) { remote.taskPurchaseChoices(taskId, after) }
+        if (result is PurchaseResult.Success && (result.value.generation != generation || !isCurrentGeneration(generation))) {
+            synchronize(access, home, requestedMonth = null)
+            PurchaseOperationResult(PurchaseResult.Rejected(ErrorCode.PURCHASE_VERSION_CONFLICT))
+        } else {
+            PurchaseOperationResult(result)
+        }
+    }
+
+    suspend fun compareTaskLinkPurchases(
+        ids: List<Long>,
+        generation: UUID,
+        onResult: (PurchaseOperationResult<Map<Long, PurchaseDetails?>>) -> Unit,
+    ) = ordered(onResult, reportStale = true) { access, home ->
+        val latest = mutableMapOf<Long, PurchaseDetails?>()
+        for (id in ids) {
+            when (val result = requestWhileConfigured(access, home) { remote.details(id) }) {
+                is PurchaseResult.Success -> {
+                    if (result.value.generation != generation || !isCurrentGeneration(generation)) {
+                        synchronize(access, home, requestedMonth = null)
+                        return@ordered PurchaseOperationResult(PurchaseResult.Rejected(ErrorCode.PURCHASE_VERSION_CONFLICT))
+                    }
+                    latest[id] = result.value
+                }
+
+                PurchaseResult.Rejected(ErrorCode.PURCHASE_NOT_FOUND) -> {
+                    latest[id] = null
+                }
+
+                is PurchaseResult.Rejected -> {
+                    return@ordered PurchaseOperationResult(result)
+                }
+
+                PurchaseResult.Unknown -> {
+                    return@ordered PurchaseOperationResult(PurchaseResult.Unknown)
+                }
+
+                PurchaseResult.Unavailable -> {
+                    return@ordered PurchaseOperationResult(PurchaseResult.Unavailable)
+                }
+            }
+        }
+        PurchaseOperationResult(PurchaseResult.Success(latest))
+    }
+
+    suspend fun changeTaskLinks(
+        id: UUID,
+        command: PurchaseLinkChange,
+        expectedHome: PurchaseHomeAccess,
+        onResult: (PurchaseOperationResult<Unit>) -> Unit,
+    ) = ordered(onResult, initiatedHome = expectedHome, reportStale = true) { access, home ->
+        if (home.blocked) return@ordered PurchaseOperationResult(PurchaseResult.Unavailable)
+        val result = remote.changeTaskLinks(id, command)
+        if (result is PurchaseResult.Success && isCurrent(access) && homeAccess.value === home) {
+            synchronize(access, home, requestedMonth = null)
+        }
+        PurchaseOperationResult(result)
+    }
+
     suspend fun create(
         id: UUID,
         purchase: NewPurchase,

@@ -92,6 +92,13 @@ internal interface TaskCache {
         scopes: Set<String>,
     ): List<CachedTask>
 
+    @Query("SELECT * FROM cached_tasks WHERE account_id = :account AND home_id = :home AND id = :id")
+    suspend fun task(
+        account: Long,
+        home: Long,
+        id: Long,
+    ): CachedTask?
+
     @Upsert
     suspend fun savePositions(positions: List<TaskPosition>)
 

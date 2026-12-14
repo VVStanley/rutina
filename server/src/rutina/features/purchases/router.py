@@ -1,13 +1,15 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Path, Response, Security, status
+from fastapi import APIRouter, Path, Query, Response, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from rutina.errors import ErrorResponse
 from rutina.features.purchases.schemas import (
+    ChangePurchaseLinks,
     ChangePurchaseStatusRequest,
     ChangePurchaseStatusResponse,
     ConfirmPurchaseRequest,
+    CreateLinkedPurchase,
     CreatePlanRequest,
     CreatePurchaseRequest,
     DeletePurchaseRequest,
@@ -15,16 +17,20 @@ from rutina.features.purchases.schemas import (
     EditPlanRequest,
     EditPurchaseRequest,
     EditPurchaseResponse,
+    LinkDigest,
+    PurchaseChoicesResponse,
     PurchaseDetailsResponse,
     PurchaseFormResponse,
+    PurchaseLinksResponse,
     PurchaseListResponse,
     PurchaseResponse,
     PurchaseSubmissionResponse,
     PurchaseSyncInput,
     PurchaseSyncResponse,
+    TaskPurchasesResponse,
 )
 from rutina.features.purchases.service import PurchaseService
-from rutina.features.purchases.types import MAX_AMOUNT_KOPECKS
+from rutina.features.purchases.types import MAX_AMOUNT_KOPECKS, PurchaseLinkCommand, PurchaseVersion
 from rutina.observability import REQUEST_ID_HEADER
 
 bearer = HTTPBearer(auto_error=False)
@@ -119,6 +125,65 @@ def build_purchase_router(service: PurchaseService) -> APIRouter:
             include_plans=include_plans,
         )
         return PurchaseResponse.model_validate(item)
+
+    @router.get("/by-task/{task_id}")
+    async def task_purchases(
+        task_id: PurchaseId,
+        credentials: Credentials,
+        response: Response,
+        select_free: bool = False,
+        known_digest: LinkDigest | None = None,
+    ) -> TaskPurchasesResponse:
+        result = await service.task_purchases(
+            token_from(credentials, response),
+            task_id,
+            select_free=select_free,
+            known_digest=known_digest,
+        )
+        return TaskPurchasesResponse.model_validate(result)
+
+    @router.get("/by-task/{task_id}/choices")
+    async def task_purchase_choices(
+        task_id: PurchaseId,
+        credentials: Credentials,
+        response: Response,
+        after: Annotated[int, Query(ge=0, le=MAX_AMOUNT_KOPECKS)] = 0,
+    ) -> PurchaseChoicesResponse:
+        result = await service.task_purchase_choices(
+            token_from(credentials, response), task_id, after
+        )
+        return PurchaseChoicesResponse.model_validate(result)
+
+    @router.post("/linked")
+    async def create_linked_purchase(
+        credentials: Credentials, response: Response, body: CreateLinkedPurchase
+    ) -> PurchaseResponse:
+        purchase = body.purchase
+        item = await service.create(
+            token_from(credentials, response),
+            purchase.submission_id,
+            purchase.draft(),
+            category_generation=purchase.category_generation,
+            include_plans=True,
+            linked_task=(body.task_id, body.generation),
+        )
+        return PurchaseResponse.model_validate(item)
+
+    @router.post("/task-links")
+    async def change_task_links(
+        credentials: Credentials, response: Response, body: ChangePurchaseLinks
+    ) -> PurchaseLinksResponse:
+        await service.set_task_links(
+            token_from(credentials, response),
+            PurchaseLinkCommand(
+                body.task_id,
+                body.submission_id,
+                body.generation,
+                tuple(PurchaseVersion(item.id, item.version) for item in body.purchases),
+                body.attach,
+            ),
+        )
+        return PurchaseLinksResponse()
 
     @router.get(
         "/{purchase_id}",

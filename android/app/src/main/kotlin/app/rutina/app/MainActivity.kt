@@ -46,8 +46,12 @@ import app.rutina.feature.home.ui.HomeScreen
 import app.rutina.feature.home.ui.HomeViewModel
 import app.rutina.feature.purchases.ui.CategoryScreen
 import app.rutina.feature.purchases.ui.CategoryViewModel
+import app.rutina.feature.purchases.ui.PurchaseLinksViewModel
+import app.rutina.feature.purchases.ui.PurchasePage
 import app.rutina.feature.purchases.ui.PurchaseScreen
 import app.rutina.feature.purchases.ui.PurchaseViewModel
+import app.rutina.feature.purchases.ui.PurchasesInTask
+import app.rutina.feature.purchases.ui.RelatedTask
 import app.rutina.feature.tasks.ui.TaskScreen
 import app.rutina.feature.tasks.ui.TaskViewModel
 import java.time.YearMonth
@@ -81,6 +85,7 @@ class MainActivity : ComponentActivity() {
     private val purchaseViewModel: PurchaseViewModel by viewModels {
         PurchaseViewModel.factory(rutina.purchases, rutina.auth.sessionAccess, categoryViewModel::refresh)
     }
+    private val purchaseLinks: PurchaseLinksViewModel by viewModels { PurchaseLinksViewModel.factory(rutina.purchases) }
     private val taskViewModel: TaskViewModel by viewModels { TaskViewModel.factory(rutina.tasks) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -94,6 +99,9 @@ class MainActivity : ComponentActivity() {
             val refund by refundViewModel.state.collectAsStateWithLifecycle()
             val report by reportViewModel.state.collectAsStateWithLifecycle()
             val tasks by taskViewModel.state.collectAsStateWithLifecycle()
+            val purchases by purchaseViewModel.state.collectAsStateWithLifecycle()
+            var purchaseFromTask by rememberSaveable { mutableStateOf(false) }
+            var taskFromPurchase by rememberSaveable { mutableStateOf<Long?>(null) }
             var section by rememberSaveable { mutableStateOf(Section.HOME) }
             var reportOrigin by rememberSaveable { mutableStateOf(Section.HOME) }
             var reportEntryMonth by rememberSaveable { mutableStateOf<String?>(null) }
@@ -117,6 +125,28 @@ class MainActivity : ComponentActivity() {
             }
             LaunchedEffect(showTaskSection, homeZone, purchaseAccess.epoch, sessionAccess) {
                 if (showTaskSection) taskViewModel.open(homeZone) else taskViewModel.close()
+            }
+            LaunchedEffect(showTaskSection, taskFromPurchase, tasks.list?.generation) {
+                val target = taskFromPurchase
+                if (showTaskSection && target != null && tasks.list != null) {
+                    taskViewModel.openRelated(target)
+                    taskFromPurchase = null
+                }
+            }
+            LaunchedEffect(purchaseFromTask, purchases.page, purchases.suspendedForm) {
+                if (purchaseFromTask && purchases.suspendedForm == null &&
+                    (purchases.page == PurchasePage.List || purchases.page == PurchasePage.Home)
+                ) {
+                    purchaseFromTask = false
+                    taskViewModel.refresh()
+                }
+            }
+            LaunchedEffect(signedIn, purchaseAccess.epoch, sessionAccess) {
+                purchaseLinks.clear()
+                if (!signedIn || purchaseAccess.blocked || sessionAccess.rejection != null) {
+                    purchaseFromTask = false
+                    taskFromPurchase = null
+                }
             }
             val openReport: (YearMonth?) -> Unit = { month ->
                 reportOrigin = section
@@ -174,7 +204,7 @@ class MainActivity : ComponentActivity() {
             }
             LaunchedEffect(refund?.saved) {
                 if (refund?.saved == true) {
-                    if (section == Section.PURCHASES) {
+                    if (section == Section.PURCHASES || purchaseFromTask) {
                         purchaseViewModel.refresh()
                         purchaseViewModel.refreshDetails()
                     } else if (section == Section.FINANCES) {
@@ -186,7 +216,7 @@ class MainActivity : ComponentActivity() {
                 if (finance.message == R.string.finance_category_unavailable) categoryViewModel.refresh()
             }
             RutinaScreen(bottom = {
-                if (canOpenTasks && !home.cabinet && refund == null && !categories.open &&
+                if (canOpenTasks && !home.cabinet && refund == null && !categories.open && !purchaseFromTask &&
                     section in setOf(Section.HOME, Section.PURCHASES, Section.TASKS)
                 ) {
                     MainNavigation(section, enabled = !tasks.saving, onSection = { section = it }, onCabinet = homeViewModel::openCabinet)
@@ -258,8 +288,29 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    showTaskSection -> {
-                        TaskScreen(tasks, taskViewModel, home.cards, home.home?.canManage == true) { section = Section.HOME }
+                    showTaskSection && !purchaseFromTask -> {
+                        TaskScreen(
+                            tasks,
+                            taskViewModel,
+                            home.cards,
+                            home.home?.canManage == true,
+                            linkedPurchases = { task, enabled ->
+                                PurchasesInTask(
+                                    task.id,
+                                    enabled,
+                                    tasks.loading,
+                                    purchaseLinks,
+                                    create = {
+                                        purchaseViewModel.openFormForTask(it)
+                                        purchaseFromTask = true
+                                    },
+                                    open = { purchase, target ->
+                                        purchaseViewModel.openDetail(purchase.id, purchase, target.generation)
+                                        purchaseFromTask = true
+                                    },
+                                )
+                            },
+                        ) { section = Section.HOME }
                     }
 
                     section == Section.HOME && !purchaseAccess.blocked && sessionAccess.rejection == null -> {
@@ -313,7 +364,9 @@ class MainActivity : ComponentActivity() {
                             purchaseViewModel.refreshOptions()
                         }
                         Column {
-                            TextButton(onClick = { section = Section.HOME }) { Text(stringResource(R.string.finance_home)) }
+                            if (!purchaseFromTask) {
+                                TextButton(onClick = { section = Section.HOME }) { Text(stringResource(R.string.finance_home)) }
+                            }
                             if (home.notice == HomeNotice.ALREADY_CONFIGURED) HomeNoticeText(HomeNotice.ALREADY_CONFIGURED)
                             PurchaseScreen(
                                 purchaseViewModel,
@@ -323,6 +376,23 @@ class MainActivity : ComponentActivity() {
                                 createCategory = categoryViewModel::openCreate,
                                 refreshCategories = categoryViewModel::refresh,
                                 openRefund = refundViewModel::openPurchase,
+                                relatedTask = { purchase, details ->
+                                    RelatedTask(
+                                        purchase,
+                                        details,
+                                        purchaseLinks,
+                                        openTask = { id ->
+                                            purchaseFromTask = false
+                                            if (section == Section.TASKS) {
+                                                taskViewModel.openRelated(id)
+                                            } else {
+                                                taskFromPurchase = id
+                                                section = Section.TASKS
+                                            }
+                                        },
+                                        refreshPurchase = purchaseViewModel::refreshDetails,
+                                    )
+                                },
                                 openSetup = {
                                     homeViewModel.refresh()
                                     purchaseViewModel.refresh()

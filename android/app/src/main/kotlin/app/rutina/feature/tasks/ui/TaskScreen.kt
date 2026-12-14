@@ -67,6 +67,7 @@ internal fun TaskScreen(
     viewModel: TaskViewModel,
     cards: List<FamilyCard>,
     canDelete: Boolean,
+    linkedPurchases: @Composable (TaskRecord, Boolean) -> Unit = { _, _ -> },
     goHome: () -> Unit,
 ) {
     val back = { if (!viewModel.closeLayer()) goHome() }
@@ -110,7 +111,7 @@ internal fun TaskScreen(
         when {
             state.comparison != null -> TaskCompare(state.comparison, cards, viewModel::resolveConflict)
             state.editor != null -> TaskForm(state, cards, viewModel)
-            state.selected != null -> TaskDetails(state.selected, state, canDelete, viewModel)
+            state.selected != null -> TaskDetails(state.selected, state, canDelete, viewModel, linkedPurchases)
             else -> TaskListView(state, viewModel)
         }
     }
@@ -264,6 +265,7 @@ private fun TaskDetails(
     state: TaskScreenState,
     canDelete: Boolean,
     viewModel: TaskViewModel,
+    linkedPurchases: @Composable (TaskRecord, Boolean) -> Unit,
 ) {
     var confirmDelete by remember(task.id) { mutableStateOf(false) }
     val enabled =
@@ -273,6 +275,7 @@ private fun TaskDetails(
     val context = LocalContext.current
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         TaskFacts(task)
+        linkedPurchases(task, enabled)
         state.previousEntry?.let {
             SectionLabel(R.string.task_entered_version)
             EnteredTask(it.change, task, emptyList())

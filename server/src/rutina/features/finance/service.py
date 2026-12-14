@@ -379,9 +379,8 @@ class FinanceService:
             applied = self._applied(submission, fingerprint)
             if applied is not None:
                 return applied
-            # Match purchase mutations: lock the purchase before taking the house revision lock.
-            row = await get_purchase(session, home.id, purchase_id, lock=True)
             state = await lock_purchase_sync_state(session, home.id, write=True)
+            row = await get_purchase(session, home.id, purchase_id, lock=True)
             if command.generation != state.generation:
                 raise FinanceVersionConflictError
             if row is None:

@@ -82,6 +82,10 @@ class Purchase(Base):
             ("family_cards.home_id", "family_cards.id"),
             name="fk_purchases_home_recipient",
         ),
+        ForeignKeyConstraint(
+            ("home_id", "task_id"), ("tasks.home_id", "tasks.id"), name="fk_purchases_home_task"
+        ),
+        Index("ix_purchases_home_task", "home_id", "task_id"),
         CheckConstraint("amount_kopecks >= 0", name="ck_purchases_amount_kopecks"),
         CheckConstraint("version > 0", name="ck_purchases_version_positive"),
         CheckConstraint(
@@ -112,6 +116,7 @@ class Purchase(Base):
     due_on: Mapped[date | None] = mapped_column(Date)
     category_id: Mapped[int] = mapped_column(BigInteger)
     recipient_id: Mapped[int | None] = mapped_column(BigInteger)
+    task_id: Mapped[int | None] = mapped_column(BigInteger)
     comment: Mapped[str | None] = mapped_column(Text)
     version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
 

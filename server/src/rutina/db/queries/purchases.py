@@ -71,6 +71,39 @@ async def list_purchases(
     return (await session.execute(query)).tuples().all()
 
 
+async def purchases_for_task(
+    session: AsyncSession, home_id: int, task_id: int | None
+) -> Sequence[tuple[Purchase, str, str | None]]:
+    query = _select_purchases(home_id).where(Purchase.task_id == task_id).order_by(Purchase.id)
+    return (await session.execute(query)).tuples().all()
+
+
+async def purchases_for_tasks(
+    session: AsyncSession, home_id: int, task_ids: list[int]
+) -> Sequence[tuple[Purchase, str, str | None]]:
+    query = _select_purchases(home_id).where(Purchase.task_id.in_(task_ids)).order_by(Purchase.id)
+    return (await session.execute(query)).tuples().all()
+
+
+async def available_purchases_page(
+    session: AsyncSession, home_id: int, after: int, limit: int
+) -> Sequence[tuple[Purchase, str, str | None]]:
+    query = (
+        _select_purchases(home_id)
+        .where(Purchase.task_id.is_(None), Purchase.id > after)
+        .order_by(Purchase.id)
+        .limit(limit)
+    )
+    return (await session.execute(query)).tuples().all()
+
+
+async def purchases_linked_to_task(
+    session: AsyncSession, home_id: int, task_id: int
+) -> Sequence[Purchase]:
+    query = select(Purchase).where(Purchase.home_id == home_id, Purchase.task_id == task_id)
+    return (await session.scalars(query)).all()
+
+
 async def lock_purchase_sync_state(
     session: AsyncSession, home_id: int, *, write: bool = False
 ) -> PurchaseSyncState:

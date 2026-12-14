@@ -1,3 +1,4 @@
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -9,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from rutina.db.queries.homes import get_home
 from rutina.db.queries.purchases import (
+    available_purchases_page,
     changed_month_purchases,
     find_reference,
     get_purchase,
@@ -19,12 +21,16 @@ from rutina.db.queries.purchases import (
     mark_purchase_sync_change,
     planned_purchases,
     purchase_month_snapshots,
+    purchases_for_task,
+    purchases_for_tasks,
+    purchases_linked_to_task,
     reference_options,
     remove_expired_submissions,
     removed_month_purchase_ids,
     removed_plan_ids,
 )
 from rutina.db.queries.refunds import mark_refund_change, refund_for_purchase, refund_links
+from rutina.db.queries.tasks import find_task, task_names
 from rutina.db.session import connect
 from rutina.features.auth.service import require_session
 from rutina.features.auth.types import AccountRole, SessionContext
@@ -48,10 +54,12 @@ from rutina.features.purchases.models import (
     PurchaseSyncState,
 )
 from rutina.features.purchases.types import (
+    PurchaseChoices,
     PurchaseDetails,
     PurchaseDraft,
     PurchaseForm,
     PurchaseItem,
+    PurchaseLinkCommand,
     PurchaseOption,
     PurchaseStatus,
     PurchaseSyncCursor,
@@ -60,10 +68,15 @@ from rutina.features.purchases.types import (
     PurchaseSyncRequest,
     PurchaseSyncResult,
     PurchaseTransition,
+    TaskLinkCursor,
+    TaskLinkSnapshot,
+    TaskPurchases,
 )
+from rutina.features.tasks.errors import TaskNotFoundError
 
 SUBMISSION_LIFETIME = timedelta(hours=24)
 SUBMISSION_CLEANUP_BATCH_SIZE = 100
+PURCHASE_CHOICES_PAGE_SIZE = 40
 
 
 def previous_month(month: date) -> date:
@@ -158,6 +171,7 @@ def purchase_item(
         recipient,
         purchase.comment,
         purchase.due_on,
+        task_id=purchase.task_id,
     )
 
 
@@ -170,6 +184,61 @@ async def with_refund_link(
         return item
     refund = await refund_for_purchase(session, home_id, item.id)
     return replace(item, refund_id=refund.id) if refund is not None else item
+
+
+async def change_task_link(
+    session: AsyncSession, state: PurchaseSyncState, purchase: Purchase, task_id: int | None
+) -> None:
+    purchase.task_id = task_id
+    purchase.version += 1
+    planned = purchase.status == PurchaseStatus.PLANNED
+    month = purchase_month(purchase)
+    await record_purchase_change(
+        session,
+        state,
+        purchase.id,
+        before=month,
+        after=month,
+        was_planned=planned,
+        is_planned=planned,
+    )
+
+
+async def detach_task_purchases(
+    session: AsyncSession, state: PurchaseSyncState, task_id: int
+) -> None:
+    for purchase in await purchases_linked_to_task(session, state.home_id, task_id):
+        await change_task_link(session, state, purchase, None)
+    await session.flush()
+
+
+async def sync_task_links(
+    session: AsyncSession, home_id: int, cursors: list[TaskLinkCursor]
+) -> list[TaskLinkSnapshot]:
+    known = {cursor.task_id: cursor.digest for cursor in cursors}
+    if not known:
+        return []
+    ids = list(known)
+    names = await task_names(session, home_id, ids)
+    rows = await purchases_for_tasks(session, home_id, list(names)) if names else []
+    links = await refund_links(session, home_id, [row[0].id for row in rows])
+    groups: dict[int, list[PurchaseItem]] = defaultdict(list)
+    for row in rows:
+        item = purchase_item(*row)
+        if item.task_id is not None:
+            groups[item.task_id].append(replace(item, refund_id=links.get(item.id)))
+    snapshots = []
+    for task_id, digest in known.items():
+        name = names.get(task_id)
+        purchases = groups[task_id]
+        current = task_link_digest(name, purchases) if name is not None else None
+        if current is None or current != digest:
+            snapshots.append(TaskLinkSnapshot(task_id, name, current, purchases))
+    return snapshots
+
+
+def task_link_digest(task_name: str, purchases: list[PurchaseItem]) -> str:
+    return sha256(repr((task_name, purchases)).encode()).hexdigest()
 
 
 class PurchaseService:
@@ -272,6 +341,9 @@ class PurchaseService:
                 plans,
                 finances,
                 time_zone.key,
+                task_links=await sync_task_links(session, account.home_id, request.task_links)
+                if request.task_links is not None
+                else None,
                 categories=await sync_catalog(session, state, request.category_cursor)
                 if request.include_categories
                 else None,
@@ -287,7 +359,90 @@ class PurchaseService:
             if row is None or (row[0].status == PurchaseStatus.PLANNED and not include_plans):
                 raise PurchaseNotFoundError
             item = await with_refund_link(session, account.home_id, purchase_item(*row))
-            return self._details(account, item, row[0].version, state.generation)
+            details = self._details(account, item, row[0].version, state.generation)
+            if item.task_id is None:
+                return details
+            task = await find_task(session, account.home_id, item.task_id)
+            return replace(details, task_name=task.name if task is not None else None)
+
+    async def task_purchases(
+        self, token: str | None, task_id: int, *, select_free: bool, known_digest: str | None = None
+    ) -> TaskPurchases:
+        async with connect(self._sessions) as session, session.begin():
+            account, _, _ = await self._access(session, token)
+            state = await lock_purchase_sync_state(session, account.home_id)
+            task = await find_task(session, account.home_id, task_id)
+            if task is None:
+                raise TaskNotFoundError
+            rows = await purchases_for_task(session, account.home_id, task_id)
+            choices = (
+                await purchases_for_task(session, account.home_id, None) if select_free else []
+            )
+            links = await refund_links(session, account.home_id, [row[0].id for row in rows])
+            purchases = [
+                replace(purchase_item(*row), refund_id=links.get(row[0].id)) for row in rows
+            ]
+            digest = task_link_digest(task.name, purchases)
+            unchanged = digest == known_digest
+            return TaskPurchases(
+                PurchaseOption(task.id, task.name),
+                state.generation,
+                [] if unchanged else purchases,
+                [
+                    self._details(account, purchase_item(*row), row[0].version, state.generation)
+                    for row in choices
+                ],
+                digest,
+                unchanged,
+            )
+
+    async def task_purchase_choices(
+        self, token: str | None, task_id: int, after: int
+    ) -> PurchaseChoices:
+        async with connect(self._sessions) as session, session.begin():
+            account, _, _ = await self._access(session, token)
+            state = await lock_purchase_sync_state(session, account.home_id)
+            if await find_task(session, account.home_id, task_id) is None:
+                raise TaskNotFoundError
+            rows = await available_purchases_page(
+                session, account.home_id, after, PURCHASE_CHOICES_PAGE_SIZE + 1
+            )
+            page = rows[:PURCHASE_CHOICES_PAGE_SIZE]
+            return PurchaseChoices(
+                state.generation,
+                [
+                    self._details(account, purchase_item(*row), row[0].version, state.generation)
+                    for row in page
+                ],
+                page[-1][0].id if len(rows) > PURCHASE_CHOICES_PAGE_SIZE else None,
+            )
+
+    async def set_task_links(self, token: str | None, command: PurchaseLinkCommand) -> None:
+        fingerprint = sha256(
+            f"task_links:{command.generation}:{command.task_id}:{command.attach}:{command.purchases}".encode()
+        ).digest()
+        async with connect(self._sessions) as session, session.begin():
+            account, _, _ = await self._access(session, token, lock_home=True)
+            submission = await self._submission(session, account, command.submission_id)
+            state = await lock_purchase_sync_state(session, account.home_id, write=True)
+            if state.generation != command.generation:
+                raise PurchaseVersionConflictError
+            if self._was_applied(submission, command.task_id, fingerprint):
+                return
+            if await find_task(session, account.home_id, command.task_id) is None:
+                raise TaskNotFoundError
+            expected_task = None if command.attach else command.task_id
+            target_task = command.task_id if command.attach else None
+            for item in command.purchases:
+                row = await get_purchase(session, account.home_id, item.id)
+                if row is None:
+                    raise PurchaseNotFoundError
+                purchase = row[0]
+                if purchase.version != item.version or purchase.task_id != expected_task:
+                    raise PurchaseVersionConflictError
+                await change_task_link(session, state, purchase, target_task)
+            submission.mutation_target_id = command.task_id
+            submission.fingerprint = fingerprint
 
     async def form(self, token: str | None) -> PurchaseForm:
         async with connect(self._sessions) as session:
@@ -323,6 +478,7 @@ class PurchaseService:
         *,
         category_generation: UUID | None = None,
         include_plans: bool = False,
+        linked_task: tuple[int, UUID] | None = None,
     ) -> PurchaseItem:
         async with connect(self._sessions) as session, session.begin():
             account, starts_on, time_zone = await self._access(session, token, lock_home=True)
@@ -334,10 +490,15 @@ class PurchaseService:
             fingerprint = draft.fingerprint()
             if category_generation is not None:
                 fingerprint = sha256(category_generation.bytes + fingerprint).digest()
+            if linked_task is not None:
+                task_key = f"task:{linked_task[0]}:{linked_task[1]}".encode()
+                fingerprint = sha256(task_key + fingerprint).digest()
             if submission.purchase_id is not None:
                 if submission.fingerprint != fingerprint:
                     raise ResultUnavailableError
-                await lock_purchase_sync_state(session, account.home_id)
+                state = await lock_purchase_sync_state(session, account.home_id)
+                if linked_task is not None and linked_task[1] != state.generation:
+                    raise PurchaseVersionConflictError
                 row = await get_purchase(session, account.home_id, submission.purchase_id)
                 if row is None or (
                     not include_plans
@@ -356,8 +517,16 @@ class PurchaseService:
             if category_generation is not None and state.generation != category_generation:
                 raise CategoryUnavailableError
 
+            task_id = None
+            if linked_task is not None:
+                task_id, generation = linked_task
+                if state.generation != generation:
+                    raise PurchaseVersionConflictError
+                if await find_task(session, account.home_id, task_id) is None:
+                    raise TaskNotFoundError
             purchase = Purchase(
                 home_id=account.home_id,
+                task_id=task_id,
                 name=draft.name,
                 status=draft.status,
                 amount_kopecks=draft.amount_kopecks,
@@ -399,12 +568,12 @@ class PurchaseService:
             account, starts_on, time_zone = await self._access(session, token, lock_home=True)
             submission = await self._submission(session, account, submission_id)
             applied = self._was_applied(submission, purchase_id, fingerprint)
+            state = await lock_purchase_sync_state(session, account.home_id, write=True)
             row = (
                 None
                 if applied
                 else await get_purchase(session, account.home_id, purchase_id, lock=True)
             )
-            state = await lock_purchase_sync_state(session, account.home_id, write=True)
             if expected_generation is not None and expected_generation != state.generation:
                 raise PurchaseVersionConflictError
             if applied:
@@ -481,12 +650,12 @@ class PurchaseService:
                 raise PurchaseDeleteForbiddenError
             submission = await self._submission(session, account, submission_id)
             applied = self._was_applied(submission, purchase_id, fingerprint)
+            state = await lock_purchase_sync_state(session, account.home_id, write=True)
             row = (
                 None
                 if applied
                 else await get_purchase(session, account.home_id, purchase_id, lock=True)
             )
-            state = await lock_purchase_sync_state(session, account.home_id, write=True)
             if expected_generation is not None and expected_generation != state.generation:
                 raise PurchaseVersionConflictError
             if applied:
@@ -529,12 +698,12 @@ class PurchaseService:
             account, starts_on, time_zone = await self._access(session, token, lock_home=True)
             submission = await self._submission(session, account, submission_id)
             applied = self._was_applied(submission, purchase_id, fingerprint)
+            state = await lock_purchase_sync_state(session, account.home_id, write=True)
             row = (
                 None
                 if applied
                 else await get_purchase(session, account.home_id, purchase_id, lock=True)
             )
-            state = await lock_purchase_sync_state(session, account.home_id, write=True)
             if expected_generation != state.generation:
                 raise PurchaseVersionConflictError
             if applied:

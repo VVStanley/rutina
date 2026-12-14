@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import (
@@ -25,6 +25,7 @@ from rutina.features.purchases.types import (
     PurchaseSyncCursor,
     PurchaseSyncRequest,
     PurchaseSyncResult,
+    TaskLinkCursor,
 )
 
 PositiveId = Annotated[int, Field(strict=True, gt=0, le=MAX_AMOUNT_KOPECKS)]
@@ -162,6 +163,32 @@ class PurchaseSubmissionResponse(BaseModel):
     submission_id: UUID
 
 
+class LinkedPurchaseTarget(BaseModel):
+    task_id: PositiveId
+    generation: UUID
+
+
+class CreateLinkedPurchase(LinkedPurchaseTarget):
+    purchase: CreatePlanRequest | CreatePurchaseRequest
+
+
+class PurchaseVersionInput(BaseModel):
+    id: PositiveId
+    version: PositiveId
+
+
+class ChangePurchaseLinks(LinkedPurchaseTarget):
+    submission_id: UUID
+    purchases: Annotated[list[PurchaseVersionInput], Field(min_length=1)]
+    attach: Annotated[bool, Field(strict=True)]
+
+    @model_validator(mode="after")
+    def unique_purchases(self) -> Self:
+        if len({item.id for item in self.purchases}) != len(self.purchases):
+            raise ValueError("Repeated purchase IDs")
+        return self
+
+
 class PurchaseResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -175,6 +202,7 @@ class PurchaseResponse(BaseModel):
     recipient: PurchaseOptionResponse | None
     comment: str | None
     refund_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    task_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PurchaseListResponse(BaseModel):
@@ -251,6 +279,14 @@ class CategorySyncResponse(BaseModel):
         )
 
 
+LinkDigest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+
+
+class TaskLinkCursorInput(BaseModel):
+    task_id: PositiveId
+    digest: LinkDigest | None = None
+
+
 class PurchaseSyncInput(BaseModel):
     cursors: list[PurchaseSyncCursorInput] = Field(
         default_factory=list, max_length=MAX_CALENDAR_MONTHS
@@ -269,6 +305,7 @@ class PurchaseSyncInput(BaseModel):
     )
 
     categories: CategorySyncInput | None = None
+    task_links: list[TaskLinkCursorInput] | None = None
 
     def request(self) -> PurchaseSyncRequest:
         category_cursor = self.categories.cursor if self.categories is not None else None
@@ -287,6 +324,9 @@ class PurchaseSyncInput(BaseModel):
             self.requested_range.months() if self.requested_range else None,
             include_categories=self.categories is not None,
             category_cursor=category_cursor.to_cursor() if category_cursor else None,
+            task_links=[TaskLinkCursor(item.task_id, item.digest) for item in self.task_links]
+            if self.task_links is not None
+            else None,
         )
 
 
@@ -389,6 +429,15 @@ class FinanceSyncResponse(BaseModel):
         )
 
 
+class TaskLinkSnapshotResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    task_id: int
+    task_name: str | None
+    digest: LinkDigest | None
+    purchases: list[PurchaseResponse]
+
+
 class PurchaseSyncResponse(BaseModel):
     home_id: int
     generation: UUID
@@ -409,9 +458,16 @@ class PurchaseSyncResponse(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    task_links: list[TaskLinkSnapshotResponse] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
     @classmethod
     def from_result(cls, result: PurchaseSyncResult) -> "PurchaseSyncResponse":
         return cls(
+            task_links=[TaskLinkSnapshotResponse.model_validate(item) for item in result.task_links]
+            if result.task_links is not None
+            else None,
             home_id=result.home_id,
             generation=result.generation,
             revision=result.revision,
@@ -454,6 +510,26 @@ class PurchaseDetailsResponse(BaseModel):
     version: int
     can_delete: bool
     generation: UUID
+    task_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class TaskPurchasesResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    task: PurchaseOptionResponse
+    generation: UUID
+    purchases: list[PurchaseResponse]
+    choices: list[PurchaseDetailsResponse]
+    digest: LinkDigest
+    unchanged: bool = False
+
+
+class PurchaseChoicesResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    generation: UUID
+    choices: list[PurchaseDetailsResponse]
+    next_after: int | None
 
 
 class EditPurchaseResponse(BaseModel):
@@ -466,3 +542,7 @@ class ChangePurchaseStatusResponse(EditPurchaseResponse):
 
 class DeletePurchaseResponse(BaseModel):
     deleted: Literal[True] = True
+
+
+class PurchaseLinksResponse(BaseModel):
+    applied: Literal[True] = True

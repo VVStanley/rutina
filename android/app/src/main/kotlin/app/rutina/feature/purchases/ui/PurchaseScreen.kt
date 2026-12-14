@@ -75,6 +75,7 @@ internal fun PurchaseScreen(
     refreshCategories: (() -> Unit)? = null,
     openSetup: (() -> Unit)? = null,
     openRefund: ((Purchase, PurchaseDetails?) -> Unit)? = null,
+    relatedTask: @Composable (Purchase, PurchaseDetails?) -> Unit = { _, _ -> },
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val page = state.page
@@ -157,8 +158,8 @@ internal fun PurchaseScreen(
             }
 
             is PurchasePage.Detail -> {
-                val purchase = page.details?.purchase ?: state.purchases.find { it.id == page.id }
-                PurchaseDetail(page, purchase, state.suspendedForm == null, viewModel, catalog, openRefund)
+                val purchase = page.details?.purchase ?: page.cached ?: state.purchases.find { it.id == page.id }
+                PurchaseDetail(page, purchase, state.suspendedForm == null, viewModel, catalog, openRefund, relatedTask)
             }
         }
     }
@@ -351,6 +352,7 @@ private fun PurchaseForm(
         modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        form.linkedTask?.let { Text(stringResource(R.string.link_target, it.task.name)) }
         if (form.transition == null) {
             if (form.baseline == null) {
                 PrimaryTabRow(selectedTabIndex = if (draft.planned) 0 else 1) {
@@ -616,6 +618,7 @@ private fun PurchaseDetail(
     viewModel: PurchaseViewModel,
     catalog: CategoryCatalog?,
     openRefund: ((Purchase, PurchaseDetails?) -> Unit)?,
+    relatedTask: @Composable (Purchase, PurchaseDetails?) -> Unit,
 ) {
     Column(
         modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
@@ -668,6 +671,7 @@ private fun PurchaseDetail(
                         Text(stringResource(if (cached.refundId != null) R.string.refund_title else R.string.refund_add))
                     }
                 }
+                if (cached != null && canEdit) relatedTask(cached, details)
                 if (cached?.refundId != null) Text(stringResource(R.string.refund_purchase_locked))
                 PurchaseDetailActions(page, hasPurchase = cached != null, canEdit = canEdit, viewModel = viewModel)
             }
@@ -770,7 +774,7 @@ private fun EarlierDrafts(
 }
 
 @Composable
-private fun PurchaseFacts(
+internal fun PurchaseFacts(
     purchase: Purchase,
     categoryPath: String? = null,
 ) {
@@ -870,6 +874,8 @@ private fun PurchaseMessage.resource(): Int =
         PurchaseMessage.EDIT_CONFLICT -> R.string.purchase_edit_conflict
         PurchaseMessage.EDIT_REFRESH_REQUIRED -> R.string.purchase_edit_refresh_required
         PurchaseMessage.EDIT_REMOVED -> R.string.purchase_edit_removed
+        PurchaseMessage.LINK_UNAVAILABLE -> R.string.link_unsupported
+        PurchaseMessage.LINK_TASK_REMOVED -> R.string.link_task_removed
         PurchaseMessage.GENERATION_CHANGED -> R.string.purchase_generation_changed
         PurchaseMessage.PURCHASE_REMOVED -> R.string.purchase_removed
         PurchaseMessage.DELETE_CHANGED -> R.string.purchase_delete_changed

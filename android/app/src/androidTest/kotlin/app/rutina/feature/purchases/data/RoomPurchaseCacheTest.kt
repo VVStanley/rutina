@@ -474,6 +474,7 @@ class RoomPurchaseCacheTest {
                     .bufferedReader()
                     .use { JSONObject(it.readText()).getJSONObject("database") }
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePurchaseLinks(legacy)
                 removeTaskTables(legacy)
                 removeTimeZoneColumn(legacy)
                 legacy.execSQL("DROP TABLE finance_refunds")
@@ -532,6 +533,7 @@ class RoomPurchaseCacheTest {
             val previous = cache.read(OWNER)
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePurchaseLinks(legacy)
                 removeTaskTables(legacy)
                 removeTimeZoneColumn(legacy)
                 legacy.execSQL("DROP TABLE finance_operations")
@@ -559,6 +561,7 @@ class RoomPurchaseCacheTest {
             val previous = cache.read(OWNER)
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePurchaseLinks(legacy)
                 removeTaskTables(legacy)
                 legacy.version = 10
             }
@@ -575,6 +578,7 @@ class RoomPurchaseCacheTest {
             val previous = cache.read(OWNER)
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePurchaseLinks(legacy)
                 legacy.execSQL("DROP TABLE cached_tasks")
                 legacy.execSQL(
                     "CREATE TABLE cached_tasks (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, id INTEGER NOT NULL, " +
@@ -646,6 +650,85 @@ class RoomPurchaseCacheTest {
             cache.apply(OWNER, snapshot(listOf(ITEM)), null, STAMP)
             assertEquals(listOf(ITEM), cache.read(OWNER).purchases)
         }
+
+    @Test
+    fun migrationFromTwelveRefreshesLinksAndKeepsTargetedArchiveAcrossReopen() =
+        runBlocking(Dispatchers.IO) {
+            val original = snapshot(listOf(ITEM))
+            cache.apply(OWNER, original, null, STAMP)
+            database.close()
+            context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePurchaseLinks(legacy)
+                legacy.version = 12
+            }
+            openDatabase()
+            assertEquals(listOf(ITEM), cache.read(OWNER).purchases)
+            assertNull(cache.position(OWNER).revision)
+            val linked = ITEM.copy(taskId = 42)
+            val archived = linked.copy(id = 99, purchasedOn = checkNotNull(linked.purchasedOn).minusMonths(4))
+            val exchanged = snapshot(listOf(linked)).copy(revision = 1)
+            cache.apply(OWNER, exchanged, null, STAMP)
+            val target = PurchaseTask(PurchaseOption(42, "Filter"), exchanged.generation)
+            cache.saveTaskPurchases(OWNER, TaskPurchases(target, listOf(linked, archived), emptyList()), STAMP)
+            database.close()
+            openDatabase()
+            assertEquals(1L, cache.position(OWNER).revision)
+            assertEquals(listOf(linked), cache.read(OWNER).purchases)
+            assertEquals(listOf(linked, archived), cache.taskPurchases(OWNER, 42, STAMP)?.purchases)
+            assertNull(cache.taskPurchases(PurchaseOwner(2, OWNER.homeId), 42, STAMP))
+
+            cache.apply(OWNER, snapshot(listOf(ITEM)).copy(revision = 2), null, STAMP.plusSeconds(8 * 86400))
+            assertNull(cache.taskPurchases(OWNER, 42, STAMP.plusSeconds(8 * 86400)))
+            assertEquals(listOf(ITEM), cache.read(OWNER).purchases)
+        }
+
+    @Test
+    fun exchangeUpdatesArchivedTaskLinksWithoutLoadingTheMonth() =
+        runBlocking(Dispatchers.IO) {
+            val initial = snapshot(listOf(ITEM.copy(taskId = 42)))
+            cache.apply(OWNER, initial, null, STAMP)
+            val target = PurchaseTask(PurchaseOption(42, "Filter"), initial.generation)
+            val archive = ITEM.copy(id = 99, taskId = 42, purchasedOn = CURRENT.minusMonths(4).atDay(1))
+            cache.saveTaskPurchases(OWNER, TaskPurchases(target, initial.months.flatMap { it.purchases } + archive, emptyList()), STAMP)
+
+            database.close()
+            context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                legacy.execSQL("ALTER TABLE task_purchase_views DROP COLUMN digest")
+                legacy.version = 13
+            }
+            openDatabase()
+            assertEquals(listOf(TaskLinkCursor(42, null)), cache.position(OWNER).taskLinks)
+            assertEquals(2, cache.taskPurchases(OWNER, 42, STAMP)?.purchases?.size)
+
+            val moved = ITEM.copy(taskId = 42, purchasedOn = CURRENT.minusMonths(5).atDay(1))
+            val exchanged =
+                snapshot(emptyList()).copy(
+                    revision = 1,
+                    taskLinks = listOf(TaskLinkSnapshot(42, "Filter", "updated", listOf(moved))),
+                )
+            cache.apply(OWNER, exchanged, null, STAMP)
+            val links = checkNotNull(cache.taskPurchases(OWNER, 42, STAMP))
+            assertEquals(listOf(moved), links.purchases)
+            assertTrue(links.complete)
+            assertEquals("updated", links.digest)
+            assertTrue(cache.read(OWNER).purchases.isEmpty())
+            assertTrue(cache.position(OWNER).periods.none { it.month == CURRENT.minusMonths(5) })
+
+            cache.apply(
+                OWNER,
+                exchanged.copy(revision = 2, taskLinks = listOf(TaskLinkSnapshot(42, null, null, emptyList()))),
+                null,
+                STAMP,
+            )
+            assertNull(cache.taskPurchases(OWNER, 42, STAMP))
+        }
+
+    private fun removePurchaseLinks(database: SQLiteDatabase) {
+        database.execSQL("DROP TABLE task_purchase_views")
+        database.execSQL("ALTER TABLE cached_purchases DROP COLUMN task_id")
+        database.execSQL("ALTER TABLE cached_purchases DROP COLUMN linked_viewed_at")
+        database.execSQL("ALTER TABLE purchase_sync_position DROP COLUMN links_need_snapshot")
+    }
 
     private fun removeTaskTables(database: SQLiteDatabase) {
         database.execSQL("DROP TABLE cached_tasks")

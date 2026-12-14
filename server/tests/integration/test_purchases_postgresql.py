@@ -1,5 +1,6 @@
 from asyncio import Event, TaskGroup, create_task, gather, run, sleep, wait_for
 from collections.abc import Awaitable, Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
@@ -17,7 +18,6 @@ from rutina.config import Settings
 from rutina.db.queries.categories import category_has_purchases, find_category
 from rutina.db.queries.purchases import (
     find_reference,
-    get_purchase,
     lock_purchase_sync_state,
     lock_submission,
     mark_purchase_category_renamed,
@@ -707,19 +707,19 @@ def test_parallel_edit_and_delete_respect_the_first_accepted_version(
         first_locked, second_reached, release = Event(), Event(), Event()
         backends: list[int] = []
 
-        async def coordinated_lookup(
-            session: AsyncSession, home_id: int, purchase_id: int, *, lock: bool = False
-        ) -> tuple[Purchase, str, str | None] | None:
+        async def coordinated_state(
+            session: AsyncSession, home_id: int, *, write: bool = False
+        ) -> PurchaseSyncState:
             backend = await session.scalar(text("SELECT pg_backend_pid()"))
             assert isinstance(backend, int)
             backends.append(backend)
             if len(backends) == 1:
-                row = await get_purchase(session, home_id, purchase_id, lock=lock)
+                state = await lock_purchase_sync_state(session, home_id, write=write)
                 first_locked.set()
                 await release.wait()
-                return row
+                return state
             second_reached.set()
-            return await get_purchase(session, home_id, purchase_id, lock=lock)
+            return await lock_purchase_sync_state(session, home_id, write=write)
 
         async def apply(operation: str) -> PurchaseDetails | None:
             if operation == "edit":
@@ -727,7 +727,7 @@ def test_parallel_edit_and_delete_respect_the_first_accepted_version(
             await service.delete(token, item.id, delete_id, 1)
             return None
 
-        monkeypatch.setattr(purchase_service, "get_purchase", coordinated_lookup)
+        monkeypatch.setattr(purchase_service, "lock_purchase_sync_state", coordinated_state)
         tasks = [create_task(apply(first))]
         try:
             await wait_for(first_locked.wait(), 5)
@@ -3135,3 +3135,308 @@ def test_existing_refund_serializes_with_incompatible_writes(
     purchases = [p for period in full.months for p in period.purchases if p.id == purchase.id]
     assert len(purchases) == 1
     assert purchases[0].refund_id == (refund_id if expected_refund else None)
+
+
+def test_linked_purchases_are_atomic_and_survive_repeat_removal(
+    purchase_api: PurchaseTestApi, database: Settings
+) -> None:
+    api = purchase_api
+    admin, member, other = (
+        api.login(account) for account in (DEMO_ADMIN, DEMO_MEMBER, DEMO_OTHER_ADMIN)
+    )
+    initial = api.sync(member)
+    generation = str(initial.generation)
+    category = api.form(member).categories[0].id
+
+    def task(token: str, *, recurring: bool = False) -> int:
+        body = {
+            "submission_id": str(api.issue(token)),
+            "generation": str(api.sync(token).generation),
+            "name": "Проверка связи",
+            "planned_on": "2026-12-01",
+        }
+        response = api.client.post(
+            "/tasks/recurring/create" if recurring else "/tasks",
+            headers=headers(token),
+            json=body | ({"repeat": "one_month"} if recurring else {}),
+        )
+        assert response.status_code == 201, response.json()
+        return int(response.json()["id"])
+
+    def mark(task_id: int, completed: bool, version: int, day: str | None = None) -> None:
+        response = api.client.post(
+            f"/tasks/{task_id}/recurring/mark",
+            headers=headers(member),
+            json={
+                "submission_id": str(api.issue(member)),
+                "generation": generation,
+                "version": version,
+                "completed": completed,
+                "date": day,
+            },
+        )
+        assert response.status_code == 200, response.json()
+
+    def details(purchase: int) -> PurchaseDetailsResponse:
+        response = api.client.get(
+            f"/purchases/{purchase}?include_plans=true", headers=headers(member)
+        )
+        assert response.status_code == 200, response.json()
+        return PurchaseDetailsResponse.model_validate(response.json())
+
+    def link(target: int, entries: list[tuple[int, int]]) -> dict[str, object]:
+        return {
+            "submission_id": str(api.issue(member)),
+            "generation": generation,
+            "task_id": target,
+            "attach": True,
+            "purchases": [
+                {"id": purchase_id, "version": version} for purchase_id, version in entries
+            ],
+        }
+
+    def apply_links(body: dict[str, object]) -> Response:
+        return api.client.post("/purchases/task-links", headers=headers(member), json=body)
+
+    first = task(admin, recurring=True)
+    competing = task(admin)
+    foreign = task(other)
+    mark(first, True, 1, "2026-11-30")
+    tasks = api.client.post("/tasks/sync", headers=headers(member), json={}).json()["portions"]
+    next_task = next(
+        item for group in tasks for item in group["tasks"] if item["planned_on"] == "2026-12-30"
+    )
+    following = int(next_task["id"])
+    assert (
+        api.client.get(f"/purchases/by-task/{following}", headers=headers(other)).status_code == 404
+    )
+    created_body = {
+        "task_id": following,
+        "generation": generation,
+        "purchase": {
+            "submission_id": str(api.issue(member)),
+            "name": "Связанный расход",
+            "category_id": category,
+            "purchased_on": str(HOME_TODAY),
+            "amount_kopecks": 12345,
+        },
+    }
+    created = api.client.post("/purchases/linked", headers=headers(member), json=created_body)
+    assert created.status_code == 200, created.json()
+    purchase = PurchaseResponse.model_validate(created.json())
+    assert purchase.task_id == following
+    assert (
+        api.client.post("/purchases/linked", headers=headers(member), json=created_body).json()
+        == created.json()
+    )
+    assert len([item for item in api.items(member) if item.id == purchase.id]) == 1
+
+    free = api.save(
+        member,
+        CreatePurchaseRequest(
+            submission_id=api.issue(member),
+            name="Обычный расход",
+            category_id=category,
+            purchased_on=HOME_TODAY,
+            amount_kopecks=100,
+        ),
+    )
+    spare = api.save(
+        member,
+        CreatePurchaseRequest(
+            submission_id=api.issue(member),
+            name="Ещё один расход",
+            category_id=category,
+            purchased_on=HOME_TODAY,
+            amount_kopecks=200,
+        ),
+    )
+    assert apply_links(link(foreign, [(free.id, 1)])).status_code == 404
+    assert apply_links(link(following, [(free.id, 1), (purchase.id, 1)])).status_code == 409
+    assert details(free.id).purchase.task_id is None
+    request = link(following, [(free.id, 1), (spare.id, 1)])
+    candidate = link(competing, [(free.id, 1)])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(apply_links, [request, candidate]))
+    assert sorted(result.status_code for result in outcomes) == [200, 409]
+    if outcomes[0].status_code == 200:
+        assert apply_links(request).status_code == 200
+        assert details(spare.id).purchase.task_id == following
+    else:
+        assert details(spare.id).purchase.task_id is None
+    assert details(free.id).version == 2
+
+    async def attempt_cross_home_link() -> None:
+        engine = build_engine(database)
+        try:
+            with pytest.raises(IntegrityError, match="fk_purchases_home_task"):
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        update(Purchase).where(Purchase.id == purchase.id).values(task_id=foreign)
+                    )
+        finally:
+            await engine.dispose()
+
+    run(attempt_cross_home_link())
+    mark(first, True, 2, "2026-11-29")
+    assert details(purchase.id).purchase.task_id == following
+    if outcomes[0].status_code == 200:
+        unlink = link(following, [(spare.id, 2)]) | {"attach": False}
+        assert apply_links(unlink).status_code == 200
+        assert apply_links(unlink).status_code == 200
+        assert details(spare.id).version == 3
+        assert details(spare.id).purchase.task_id is None
+    mark(first, False, 3)
+    assert (
+        api.client.get(f"/purchases/by-task/{following}", headers=headers(member)).status_code
+        == 404
+    )
+    saved = details(purchase.id)
+    assert saved.purchase.task_id is None
+    assert saved.purchase.amount_kopecks == purchase.amount_kopecks
+    assert saved.version == 2
+    changed = synced_month(api.sync(member, initial), "2026-11")
+    assert next(item for item in changed.purchases if item.id == purchase.id).task_id is None
+
+    def delete_task(task_id: int, token: str) -> Response:
+        return api.client.post(
+            f"/tasks/{task_id}/delete",
+            headers=headers(token),
+            json={"submission_id": str(api.issue(token)), "generation": generation, "version": 1},
+        )
+
+    def delete_purchase(purchase: PurchaseResponse, version: int) -> Response:
+        return api.client.post(
+            f"/purchases/{purchase.id}/delete?include_plans=true",
+            headers=headers(admin),
+            json={
+                "submission_id": str(api.issue(admin)),
+                "expected_generation": generation,
+                "expected_version": version,
+            },
+        )
+
+    removed_task = task(admin)
+    assert delete_task(removed_task, admin).status_code == 200
+    assert apply_links(link(removed_task, [(purchase.id, saved.version)])).status_code == 404
+
+    remaining_task = task(admin)
+    assert apply_links(link(remaining_task, [(purchase.id, saved.version)])).status_code == 200
+    assert delete_task(remaining_task, member).status_code == 403
+    assert delete_purchase(purchase, saved.version).status_code == 409
+    assert delete_task(remaining_task, admin).status_code == 200
+    detached = details(purchase.id)
+    assert detached.purchase.task_id is None and detached.purchase.amount_kopecks == 12345
+    assert delete_purchase(purchase, detached.version).status_code == 200
+    assert apply_links(link(competing, [(purchase.id, detached.version)])).status_code == 404
+
+
+def test_task_link_exchange_tracks_archived_rows_and_choice_pages(
+    purchase_api: PurchaseTestApi, database: Settings
+) -> None:
+    api = purchase_api
+    token = api.login(DEMO_ADMIN)
+    initial = api.sync(token)
+    generation = str(initial.generation)
+    category_id = api.form(token).categories[0].id
+    task = api.client.post(
+        "/tasks",
+        headers=headers(token),
+        json={
+            "submission_id": str(api.issue(token)),
+            "generation": generation,
+            "name": "Архивное дело",
+        },
+    )
+    assert task.status_code == 201, task.json()
+    task_id = task.json()["id"]
+    route = f"/purchases/by-task/{task_id}"
+    created = api.client.post(
+        "/purchases/linked",
+        headers=headers(token),
+        json={
+            "task_id": task_id,
+            "generation": generation,
+            "purchase": {
+                "submission_id": str(api.issue(token)),
+                "name": "Архивная покупка",
+                "category_id": category_id,
+                "purchased_on": str(DEMO_ACCOUNTING_START),
+                "amount_kopecks": 100,
+            },
+        },
+    )
+    assert created.status_code == 200, created.json()
+    purchase_id = created.json()["id"]
+    get = api.client.get(route, headers=headers(token))
+    assert get.status_code == 200, get.json()
+    original = get.json()
+    assert [purchase["id"] for purchase in original["purchases"]] == [purchase_id]
+    unchanged = api.client.get(
+        route, headers=headers(token), params={"known_digest": original["digest"]}
+    )
+    assert unchanged.status_code == 200
+    assert unchanged.json()["unchanged"] and unchanged.json()["purchases"] == []
+
+    def sync(digest: str | None) -> PurchaseSyncResponse:
+        response = api.client.post(
+            "/purchases/sync",
+            headers=headers(token),
+            json={"task_links": [{"task_id": task_id, "digest": digest}]},
+        )
+        assert response.status_code == 200, response.json()
+        assert all(month["month"] != "2025-01" for month in response.json()["months"])
+        return PurchaseSyncResponse.model_validate(response.json())
+
+    assert sync(original["digest"]).task_links == []
+    unlink = api.client.post(
+        "/purchases/task-links",
+        headers=headers(token),
+        json={
+            "task_id": task_id,
+            "generation": generation,
+            "submission_id": str(api.issue(token)),
+            "attach": False,
+            "purchases": [{"id": purchase_id, "version": 1}],
+        },
+    )
+    assert unlink.status_code == 200
+    changes = sync(original["digest"]).task_links
+    assert changes is not None
+    (new_snapshot,) = changes
+    assert new_snapshot.task_id == task_id and new_snapshot.purchases == []
+    assert new_snapshot.task_name == "Архивное дело" and new_snapshot.digest != original["digest"]
+    assert sync(new_snapshot.digest).task_links == []
+
+    async def seed_choices() -> None:
+        engine = build_engine(database)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    insert(Purchase),
+                    [
+                        {
+                            "home_id": initial.home_id,
+                            "name": f"Строка выбора {index}",
+                            "status": PurchaseStatus.PLANNED,
+                            "category_id": category_id,
+                        }
+                        for index in range(41)
+                    ],
+                )
+        finally:
+            await engine.dispose()
+
+    run(seed_choices())
+    first = api.client.get(
+        f"{route}/choices", params={"after": purchase_id}, headers=headers(token)
+    )
+    assert first.status_code == 200, first.json()
+    data = first.json()
+    assert len(data["choices"]) == 40
+    assert data["next_after"] == data["choices"][-1]["purchase"]["id"]
+    second = api.client.get(
+        f"{route}/choices", params={"after": data["next_after"]}, headers=headers(token)
+    )
+    assert second.status_code == 200, second.json()
+    assert len(second.json()["choices"]) == 1 and second.json()["next_after"] is None

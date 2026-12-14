@@ -24,6 +24,9 @@ from rutina.features.auth.errors import HomeForbiddenError
 from rutina.features.auth.service import require_session
 from rutina.features.auth.types import AccountRole, SessionContext
 from rutina.features.purchases.errors import HomeNotConfiguredError, ResultUnavailableError
+from rutina.features.purchases.models import PurchaseSyncState
+from rutina.features.purchases.service import detach_task_purchases
+from rutina.features.tasks.errors import TaskNotFoundError
 from rutina.features.tasks.models import Task
 from rutina.features.tasks.types import (
     PENDING_SCOPE,
@@ -37,10 +40,6 @@ from rutina.features.tasks.types import (
     TaskSync,
     TaskSyncRequest,
 )
-
-
-class TaskNotFoundError(AppError):
-    code = ErrorCode.TASK_NOT_FOUND
 
 
 class TaskConflictError(AppError):
@@ -110,7 +109,12 @@ def save_task_fields(task: Task, draft: TaskDraft) -> None:
 
 
 async def apply_task_mark(
-    session: AsyncSession, task: Task, completed_on: date | None, account_id: int, now: datetime
+    session: AsyncSession,
+    state: PurchaseSyncState,
+    task: Task,
+    completed_on: date | None,
+    account_id: int,
+    now: datetime,
 ) -> Task | None:
     next_task = None
     repeat = task.repeat
@@ -140,6 +144,7 @@ async def apply_task_mark(
             ):
                 raise TaskNextRepeatChangedError
             if completed_on is None:
+                await detach_task_purchases(session, state, next_task.id)
                 await session.delete(next_task)
             else:
                 next_task.planned_on = next_repeat_date(completed_on, repeat)
@@ -350,13 +355,14 @@ class TaskService:
                 if completed_on is not None and completed_on > today:
                     raise TaskDateError
                 next_task = await apply_task_mark(
-                    session, task, completed_on, account.account_id, now
+                    session, state, task, completed_on, account.account_id, now
                 )
             else:
                 next_to_keep = await find_next_task(session, task.home_id, task.id)
                 if next_to_keep is not None:
                     next_to_keep.previous_task_id = None
                     await session.flush()
+                await detach_task_purchases(session, state, task.id)
                 await session.delete(task)
             if change is not None:
                 task.version += 1

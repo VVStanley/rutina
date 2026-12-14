@@ -260,6 +260,52 @@ class PurchaseApiTest {
         }
 
     @Test
+    fun linkedCreateNeverFallsBackWhenTheServerDoesNotSupportLinks() =
+        runBlocking {
+            TestHttpServer().use { server ->
+                val client = server.client()
+                val target = PurchaseTask(PurchaseOption(42, "Filter"), UUID(0, 1))
+                val linkedDraft = DRAFT.copy(linkedTask = target)
+                server.reply(404, """{"detail":"Not Found"}""")
+                assertEquals(
+                    PurchaseResult.Rejected(ErrorCode.INVALID_REQUEST, routeMissing = true),
+                    client.create(SUBMISSION_ID, linkedDraft),
+                )
+                val request = server.request()
+                assertEquals("POST /purchases/linked", request.operation)
+                val body = JSONObject(request.body)
+                assertEquals(42L, body.getLong("task_id"))
+                assertEquals(target.generation.toString(), body.getString("generation"))
+                assertEquals(SUBMISSION_ID.toString(), body.getJSONObject("purchase").getString("submission_id"))
+
+                server.reply(404, """{"code":"task_not_found"}""")
+                assertEquals(PurchaseResult.Rejected(ErrorCode.TASK_NOT_FOUND), client.create(SUBMISSION_ID, linkedDraft))
+                assertEquals(request, server.request())
+            }
+        }
+
+    @Test
+    fun linkRetryUsesTheSameVersionsAndSubmissionAfterALostResponse() =
+        runBlocking {
+            TestHttpServer().use { server ->
+                val client = server.client()
+                val target = PurchaseTask(PurchaseOption(42, "Filter"), UUID(0, 1))
+                val change = PurchaseLinkChange(target, listOf(PurchaseVersion(18, 3), PurchaseVersion(20, 1)), attach = true)
+                server.dropResponse()
+                assertEquals(PurchaseResult.Unknown, client.changeTaskLinks(SUBMISSION_ID, change))
+                val request = server.request()
+                assertEquals("POST /purchases/task-links", request.operation)
+                val body = JSONObject(request.body)
+                assertEquals(SUBMISSION_ID.toString(), body.getString("submission_id"))
+                assertEquals(42L, body.getLong("task_id"))
+                assertEquals(3L, body.getJSONArray("purchases").getJSONObject(0).getLong("version"))
+                server.reply(200, """{"applied":true}""")
+                assertEquals(PurchaseResult.Success(Unit), client.changeTaskLinks(SUBMISSION_ID, change))
+                assertEquals(request, server.request())
+            }
+        }
+
+    @Test
     fun editRetrySendsTheSameVersionAndSubmissionAndReadsTheCurrentPurchase() =
         runBlocking {
             TestHttpServer().use { server ->

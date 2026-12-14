@@ -20,6 +20,7 @@ import app.rutina.feature.purchases.data.PurchaseCacheQueries
 import app.rutina.feature.purchases.data.PurchaseCacheUpdate
 import app.rutina.feature.purchases.data.PurchasePeriodRow
 import app.rutina.feature.purchases.data.PurchaseSyncPositionRow
+import app.rutina.feature.purchases.data.TaskPurchaseView
 import app.rutina.feature.tasks.data.CachedTask
 import app.rutina.feature.tasks.data.TaskCache
 import app.rutina.feature.tasks.data.TaskPosition
@@ -29,9 +30,9 @@ import app.rutina.feature.tasks.data.TaskPosition
         CachedPurchase::class, PurchaseCacheUpdate::class, PurchaseSyncPositionRow::class, PurchasePeriodRow::class,
         CachedFamilyCard::class, CachedCategory::class, CategorySyncPosition::class,
         FinanceBalanceRow::class, FinanceOperationRow::class, RefundRow::class,
-        CachedTask::class, TaskPosition::class,
+        CachedTask::class, TaskPosition::class, TaskPurchaseView::class,
     ],
-    version = 12,
+    version = 14,
     exportSchema = true,
 )
 internal abstract class RutinaDatabase : RoomDatabase() {
@@ -64,6 +65,8 @@ internal abstract class RutinaDatabase : RoomDatabase() {
                     EXPENSE_RECIPIENT_MIGRATION,
                     TASK_CACHE_MIGRATION,
                     TASK_REPEAT_MIGRATION,
+                    PURCHASE_TASK_MIGRATION,
+                    TASK_LINK_DIGEST_MIGRATION,
                 ).build()
     }
 }
@@ -231,5 +234,27 @@ private val TASK_REPEAT_MIGRATION =
             // The old APK cached tasks without their repeat interval, even at the latest revision.
             // An ahead-of-server cursor requests a snapshot while keeping the offline scopes readable.
             db.execSQL("UPDATE task_positions SET revision = ?", arrayOf<Any>(Long.MAX_VALUE))
+        }
+    }
+
+private val PURCHASE_TASK_MIGRATION =
+    object : Migration(12, 13) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE cached_purchases ADD COLUMN task_id INTEGER")
+            db.execSQL("ALTER TABLE cached_purchases ADD COLUMN linked_viewed_at INTEGER")
+            db.execSQL(
+                "CREATE TABLE task_purchase_views (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, " +
+                    "task_id INTEGER NOT NULL, generation TEXT NOT NULL, name TEXT NOT NULL, viewed_at INTEGER NOT NULL, " +
+                    "PRIMARY KEY(account_id, home_id, task_id))",
+            )
+            db.execSQL("ALTER TABLE purchase_sync_position ADD COLUMN links_need_snapshot INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("UPDATE purchase_sync_position SET links_need_snapshot = 1")
+        }
+    }
+
+private val TASK_LINK_DIGEST_MIGRATION =
+    object : Migration(13, 14) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE task_purchase_views ADD COLUMN digest TEXT")
         }
     }
