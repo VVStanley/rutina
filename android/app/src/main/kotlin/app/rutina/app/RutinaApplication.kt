@@ -30,7 +30,7 @@ class RutinaApplication : Application() {
             database.categories(),
             auth::purchaseSession,
             auth.purchaseHomeAccess,
-            purchases.replacementGeneration,
+            auth.homeGeneration,
             purchases::refreshCategories,
             { Log.e("RutinaCategories", "Category cache unavailable") },
         )
@@ -44,7 +44,7 @@ class RutinaApplication : Application() {
             auth::allowOfflineFamily,
             { token -> auth.rejectSession(token, ErrorCode.PURCHASE_HOME_NOT_CONFIGURED) },
             { Log.e("RutinaHome", "Family cache unavailable") },
-            purchases.replacementGeneration,
+            auth.homeGeneration,
         )
     }
     internal val purchases by lazy {
@@ -55,6 +55,8 @@ class RutinaApplication : Application() {
             setOfflineAccess = { session, allowed, access -> auth.setOfflineAccess(session, allowed, access, includeCategories = true) },
             logError = { Log.e("RutinaPurchases", it) },
             homeAccess = auth.purchaseHomeAccess,
+            replacementGeneration = auth.homeGeneration,
+            confirmGeneration = auth::confirmGeneration,
         )
     }
     internal val tasks by lazy {

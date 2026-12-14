@@ -15,6 +15,7 @@ import java.nio.file.Path
 import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.ProviderException
+import java.util.UUID
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -27,7 +28,8 @@ private const val OFFLINE_FILE_VERSION = 2
 private const val PURCHASE_BLOCK_FILE_VERSION = 3
 private const val FAMILY_OFFLINE_FILE_VERSION = 4
 private const val CATEGORY_OFFLINE_FILE_VERSION = 5
-private const val FILE_VERSION = 6
+private const val TASK_OFFLINE_FILE_VERSION = 6
+private const val FILE_VERSION = 7
 private const val NOT_LOADED = 0
 private const val OFFLINE_ALLOWED = 1
 private const val PURCHASES_BLOCKED = 2
@@ -51,6 +53,7 @@ internal data class LocalSession(
     val familyOfflineAllowed: Boolean = false,
     val categoryOfflineAllowed: Boolean = false,
     val taskOfflineAllowed: Boolean = false,
+    val generation: UUID? = null,
 ) {
     override fun toString(): String = "LocalSession(accountId=$accountId)"
 }
@@ -89,15 +92,30 @@ internal class SessionStore(
             val storedAccess = if (version >= OFFLINE_FILE_VERSION) reader.readUnsignedByte() else NOT_LOADED
             val maxAccess =
                 when (version) {
-                    FILE_VERSION -> TASK_OFFLINE_ALLOWED or CATEGORY_OFFLINE_ALLOWED or FAMILY_OFFLINE_ALLOWED or PURCHASES_BLOCKED
-                    CATEGORY_OFFLINE_FILE_VERSION -> CATEGORY_OFFLINE_ALLOWED or FAMILY_OFFLINE_ALLOWED or PURCHASES_BLOCKED
-                    FAMILY_OFFLINE_FILE_VERSION -> FAMILY_OFFLINE_ALLOWED or PURCHASES_BLOCKED
-                    PURCHASE_BLOCK_FILE_VERSION -> PURCHASES_BLOCKED
-                    else -> OFFLINE_ALLOWED
+                    FILE_VERSION, TASK_OFFLINE_FILE_VERSION -> {
+                        TASK_OFFLINE_ALLOWED or CATEGORY_OFFLINE_ALLOWED or FAMILY_OFFLINE_ALLOWED or PURCHASES_BLOCKED
+                    }
+
+                    CATEGORY_OFFLINE_FILE_VERSION -> {
+                        CATEGORY_OFFLINE_ALLOWED or FAMILY_OFFLINE_ALLOWED or PURCHASES_BLOCKED
+                    }
+
+                    FAMILY_OFFLINE_FILE_VERSION -> {
+                        FAMILY_OFFLINE_ALLOWED or PURCHASES_BLOCKED
+                    }
+
+                    PURCHASE_BLOCK_FILE_VERSION -> {
+                        PURCHASES_BLOCKED
+                    }
+
+                    else -> {
+                        OFFLINE_ALLOWED
+                    }
                 }
             val purchaseBits = storedAccess and (OFFLINE_ALLOWED or PURCHASES_BLOCKED)
+            val generation = if (version >= FILE_VERSION && reader.readBoolean()) UUID(reader.readLong(), reader.readLong()) else null
             if ((homeId != null && homeId <= 0) || storedAccess > maxAccess || purchaseBits == (OFFLINE_ALLOWED or PURCHASES_BLOCKED) ||
-                (homeId == null && storedAccess != NOT_LOADED)
+                (homeId == null && (storedAccess != NOT_LOADED || generation != null))
             ) {
                 throw IOException("Invalid home access")
             }
@@ -106,7 +124,7 @@ internal class SessionStore(
                 if (reader.readBoolean()) {
                     val iv = ByteArray(IV_LENGTH_BYTES).also(reader::readFully)
                     val ciphertext = ByteArray(CIPHERTEXT_LENGTH_BYTES).also(reader::readFully)
-                    decrypt(bindingBytes(version, accountId, homeId, storedAccess), iv, ciphertext)
+                    decrypt(bindingBytes(version, accountId, homeId, storedAccess, generation), iv, ciphertext)
                 } else {
                     null
                 }
@@ -126,9 +144,33 @@ internal class SessionStore(
                     storedAccess and FAMILY_OFFLINE_ALLOWED != 0,
                     storedAccess and CATEGORY_OFFLINE_ALLOWED != 0,
                     storedAccess and TASK_OFFLINE_ALLOWED != 0,
+                    generation,
                 )
             }
         }
+    }
+
+    @Synchronized
+    fun confirmGeneration(
+        expected: LocalSession,
+        generation: UUID,
+    ): Boolean {
+        val current = read()
+        if (!current.matchesBinding(expected)) return false
+        if (current.generation == generation) return true
+        if (current.generation != expected.generation) return false
+        saveAccess(
+            current,
+            current.copy(
+                generation = generation,
+                offlineAllowed = false,
+                familyOfflineAllowed = false,
+                categoryOfflineAllowed = false,
+                taskOfflineAllowed = false,
+            ),
+            denying = true,
+        )
+        return read().matchesGeneration(expected.copy(generation = generation))
     }
 
     @Synchronized
@@ -178,7 +220,7 @@ internal class SessionStore(
         includeCategories: Boolean = false,
     ): Boolean {
         val current = read()
-        if (!current.matchesBinding(expected)) return false
+        if (!current.matchesBinding(expected) || (allowed && !current.matchesGeneration(expected))) return false
         val blocked = !allowed && (purchasesBlocked || current.purchasesBlocked)
         val updated =
             current.copy(
@@ -198,7 +240,7 @@ internal class SessionStore(
         allowed: Boolean,
     ): Boolean {
         val current = read()
-        if (!current.matchesBinding(expected)) return false
+        if (!current.matchesBinding(expected) || (allowed && !current.matchesGeneration(expected))) return false
         saveAccess(current, current.copy(familyOfflineAllowed = allowed), denying = !allowed)
         return true
     }
@@ -209,7 +251,7 @@ internal class SessionStore(
         allowed: Boolean,
     ): Boolean {
         val current = read()
-        if (!current.matchesBinding(expected) || current.purchasesBlocked) return false
+        if (!current.matchesBinding(expected) || (allowed && !current.matchesGeneration(expected)) || current.purchasesBlocked) return false
         saveAccess(current, current.copy(taskOfflineAllowed = allowed), denying = !allowed)
         return true
     }
@@ -217,6 +259,9 @@ internal class SessionStore(
     private fun LocalSession.matchesBinding(expected: LocalSession): Boolean =
         token != null && accountId != null && homeId != null &&
             token == expected.token && accountId == expected.accountId && homeId == expected.homeId
+
+    private fun LocalSession.matchesGeneration(expected: LocalSession): Boolean =
+        matchesBinding(expected) && generation == expected.generation
 
     private fun saveAccess(
         current: LocalSession,
@@ -235,7 +280,7 @@ internal class SessionStore(
         val categoryBits = if (updated.categoryOfflineAllowed) CATEGORY_OFFLINE_ALLOWED else NOT_LOADED
         val taskBits = if (updated.taskOfflineAllowed) TASK_OFFLINE_ALLOWED else NOT_LOADED
         val access = purchaseBits or familyBits or categoryBits or taskBits
-        val save = { write(checkNotNull(current.accountId), token, current.homeId, offlineAccess = access) }
+        val save = { write(checkNotNull(current.accountId), token, current.homeId, access, updated.generation) }
         if (denying) persistDenial(token, save) else save()
     }
 
@@ -265,14 +310,20 @@ internal class SessionStore(
         token: String?,
         homeId: Long? = null,
         offlineAccess: Int = NOT_LOADED,
+        generation: UUID? = null,
     ) {
-        val encryptedToken = token?.let { encrypt(it, bindingBytes(FILE_VERSION, accountId, homeId, offlineAccess)) }
+        val encryptedToken = token?.let { encrypt(it, bindingBytes(FILE_VERSION, accountId, homeId, offlineAccess, generation)) }
         writeFile(file) { stream ->
             val writer = DataOutputStream(stream)
             writer.writeInt(FILE_VERSION)
             writer.writeLong(accountId)
             writer.writeLong(homeId ?: 0L)
             writer.writeByte(offlineAccess)
+            writer.writeBoolean(generation != null)
+            if (generation != null) {
+                writer.writeLong(generation.mostSignificantBits)
+                writer.writeLong(generation.leastSignificantBits)
+            }
             writer.writeBoolean(encryptedToken != null)
             encryptedToken?.let(writer::write)
             writer.flush()
@@ -314,17 +365,22 @@ internal class SessionStore(
         accountId: Long,
         homeId: Long?,
         offlineAccess: Int,
+        generation: UUID?,
     ): ByteArray =
         if (version == LEGACY_FILE_VERSION) {
             ByteBuffer.allocate(Long.SIZE_BYTES).putLong(accountId).array()
         } else {
-            ByteBuffer
-                .allocate(Int.SIZE_BYTES + 2 * Long.SIZE_BYTES + 1)
-                .putInt(version)
-                .putLong(accountId)
-                .putLong(homeId ?: 0L)
-                .put(offlineAccess.toByte())
-                .array()
+            val generationSize = if (version >= FILE_VERSION) 1 + if (generation != null) 2 * Long.SIZE_BYTES else 0 else 0
+            val binding =
+                ByteBuffer
+                    .allocate(Int.SIZE_BYTES + 2 * Long.SIZE_BYTES + 1 + generationSize)
+                    .putInt(version)
+                    .putLong(accountId)
+                    .putLong(homeId ?: 0L)
+                    .put(offlineAccess.toByte())
+            if (version >= FILE_VERSION) binding.put(if (generation != null) 1 else 0)
+            if (generation != null) binding.putLong(generation.mostSignificantBits).putLong(generation.leastSignificantBits)
+            binding.array()
         }
 }
 

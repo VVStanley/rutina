@@ -42,8 +42,6 @@ internal class HomeRepository(
 ) : HomeData {
     private val familyRefresh = Mutex()
 
-    @Volatile private var familySnapshotGeneration: UUID? = null
-
     override suspend fun state(): HomeResult<ConfirmedHome> = readState(api::state)
 
     override suspend fun setup(amount: Long): HomeResult<ConfirmedHome> = readState { api.setup(it, amount) }
@@ -62,7 +60,6 @@ internal class HomeRepository(
         val homeId = current.homeId ?: return emptyList()
         if (!current.familyOfflineAllowed) return emptyList()
         val generation = replacementGeneration?.value
-        if (generation != null && familySnapshotGeneration != generation) return emptyList()
         return try {
             val cards = cache.cards(accountId, homeId).map(CachedFamilyCard::toCard)
             val latest = session()
@@ -104,7 +101,6 @@ internal class HomeRepository(
             try {
                 cache.replaceCards(accountId, homeId, result.value.map { it.cached(accountId, homeId) })
                 if (replacementGeneration?.value == generation) {
-                    familySnapshotGeneration = generation
                     if (cacheOffline) allowOfflineFamily(current, epoch) { replacementGeneration?.value == generation }
                 }
             } catch (_: SQLiteException) {

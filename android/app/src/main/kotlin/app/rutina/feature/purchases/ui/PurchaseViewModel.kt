@@ -120,6 +120,7 @@ internal sealed interface PurchasePage {
         val loading: Boolean = false,
         val deletion: Deletion? = null,
         val message: PurchaseMessage? = null,
+        val cachedGeneration: UUID? = null,
     ) : PurchasePage
 
     data class Form(
@@ -219,7 +220,14 @@ internal class PurchaseViewModel(
         viewModelScope.launch {
             repository.replacementGeneration.collect { generation ->
                 val value = mutableState.value
-                if (generation != null && value.syncGeneration != generation && hasAccess() && !repository.homeAccess.value.blocked) {
+                val details = value.page as? PurchasePage.Detail
+                val form = (value.page as? PurchasePage.Form) ?: value.suspendedForm
+                val visibleGeneration =
+                    details?.details?.generation ?: details?.cachedGeneration ?: value.syncGeneration
+                        ?: form?.linkedTask?.generation ?: form?.baseline?.generation ?: form?.draft?.categoryGeneration
+                if (generation != null && visibleGeneration != null && visibleGeneration != generation &&
+                    hasAccess() && !repository.homeAccess.value.blocked
+                ) {
                     blockHome(generationChanged = true)
                 }
             }
@@ -398,7 +406,7 @@ internal class PurchaseViewModel(
         ) {
             return
         }
-        mutableState.update { it.copy(page = PurchasePage.Detail(id, cached = cached), notice = null) }
+        mutableState.update { it.copy(page = PurchasePage.Detail(id, cached = cached, cachedGeneration = generation), notice = null) }
         if (current.generationUnavailable) refresh() else refreshDetails()
     }
 
@@ -443,6 +451,7 @@ internal class PurchaseViewModel(
                             updateDetail {
                                 it.copy(
                                     cached = result.value.purchase,
+                                    cachedGeneration = result.value.generation,
                                     details = result.value,
                                     loading = false,
                                     message =
@@ -1094,7 +1103,13 @@ internal class PurchaseViewModel(
                     if (details !=
                         null
                     ) {
-                        PurchasePage.Detail(details.purchase.id, cached = details.purchase, details = details, message = notice)
+                        PurchasePage.Detail(
+                            details.purchase.id,
+                            cached = details.purchase,
+                            details = details,
+                            message = notice,
+                            cachedGeneration = details.generation,
+                        )
                     } else {
                         PurchasePage.List
                     },
@@ -1262,6 +1277,7 @@ private fun PurchasePage.afterListRefresh(state: PurchaseState): PurchasePage {
     if (current == previous || (current == null && previous.outsideLoadedMonths(state))) return this
     return copy(
         cached = current,
+        cachedGeneration = state.syncGeneration.takeIf { current != null },
         details = null,
         deletion = null,
         message =

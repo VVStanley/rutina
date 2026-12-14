@@ -259,6 +259,7 @@ class RefundViewModelTest {
         val remote = Remote()
         var now: Instant = Instant.EPOCH
         private val session = LocalSession(accountId = 7, token = "demo", homeId = 2, offlineAllowed = true)
+        private val generation = MutableStateFlow<UUID?>(null)
         private val repository =
             PurchaseRepository(
                 remote,
@@ -267,6 +268,11 @@ class RefundViewModelTest {
                 { _, _, _ -> true },
                 {},
                 MutableStateFlow(PurchaseHomeAccess()),
+                replacementGeneration = generation,
+                confirmGeneration = { _, _, confirmed ->
+                    generation.value = confirmed
+                    true
+                },
                 now = { now },
             )
         val model = RefundViewModel(repository) {}

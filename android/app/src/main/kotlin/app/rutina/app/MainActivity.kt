@@ -22,6 +22,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -52,6 +53,7 @@ import app.rutina.feature.purchases.ui.PurchaseScreen
 import app.rutina.feature.purchases.ui.PurchaseViewModel
 import app.rutina.feature.purchases.ui.PurchasesInTask
 import app.rutina.feature.purchases.ui.RelatedTask
+import app.rutina.feature.tasks.data.RelatedTaskTarget
 import app.rutina.feature.tasks.ui.TaskScreen
 import app.rutina.feature.tasks.ui.TaskViewModel
 import java.time.YearMonth
@@ -101,7 +103,6 @@ class MainActivity : ComponentActivity() {
             val tasks by taskViewModel.state.collectAsStateWithLifecycle()
             val purchases by purchaseViewModel.state.collectAsStateWithLifecycle()
             var purchaseFromTask by rememberSaveable { mutableStateOf(false) }
-            var taskFromPurchase by rememberSaveable { mutableStateOf<Long?>(null) }
             var section by rememberSaveable { mutableStateOf(Section.HOME) }
             var reportOrigin by rememberSaveable { mutableStateOf(Section.HOME) }
             var reportEntryMonth by rememberSaveable { mutableStateOf<String?>(null) }
@@ -109,6 +110,7 @@ class MainActivity : ComponentActivity() {
             val categories by categoryViewModel.state.collectAsStateWithLifecycle()
             val purchaseAccess by rutina.auth.purchaseHomeAccess.collectAsStateWithLifecycle()
             val sessionAccess by rutina.auth.sessionAccess.collectAsStateWithLifecycle()
+            var taskFromPurchase by remember(sessionAccess, purchaseAccess.epoch) { mutableStateOf<RelatedTaskTarget?>(null) }
             val signedIn = authState == AuthState.SignedIn
             val timeZone = home.home?.timeZone
             val homeZone = timeZone?.let(ZoneId::of)
@@ -119,12 +121,16 @@ class MainActivity : ComponentActivity() {
                 configured ||
                     (signedIn && home.home == null && offlineTasks && !purchaseAccess.blocked && sessionAccess.rejection == null)
             val showTaskSection = canOpenTasks && !home.cabinet && section == Section.TASKS
+            val keepTaskSection =
+                signedIn && !home.cabinet && section == Section.TASKS && !purchaseAccess.blocked && sessionAccess.rejection == null
             LaunchedEffect(signedIn, sessionAccess, purchaseAccess.epoch) {
                 offlineTasks = signedIn && rutina.auth.purchaseSession()?.taskOfflineAllowed == true
                 if (offlineTasks && !showTaskSection) taskViewModel.refreshCached()
             }
-            LaunchedEffect(showTaskSection, homeZone, purchaseAccess.epoch, sessionAccess) {
-                if (showTaskSection) taskViewModel.open(homeZone) else taskViewModel.close()
+            LaunchedEffect(purchaseAccess.epoch, sessionAccess) { taskViewModel.close() }
+            LaunchedEffect(showTaskSection, keepTaskSection, homeZone, purchaseAccess.epoch, sessionAccess) {
+                if (!keepTaskSection) taskViewModel.close()
+                if (showTaskSection) taskViewModel.open(homeZone)
             }
             LaunchedEffect(showTaskSection, taskFromPurchase, tasks.list?.generation) {
                 val target = taskFromPurchase
@@ -295,8 +301,10 @@ class MainActivity : ComponentActivity() {
                             home.cards,
                             home.home?.canManage == true,
                             linkedPurchases = { task, enabled ->
+                                val generation = tasks.list?.generation ?: return@TaskScreen
                                 PurchasesInTask(
                                     task.id,
+                                    generation,
                                     enabled,
                                     tasks.loading,
                                     purchaseLinks,
@@ -376,17 +384,18 @@ class MainActivity : ComponentActivity() {
                                 createCategory = categoryViewModel::openCreate,
                                 refreshCategories = categoryViewModel::refresh,
                                 openRefund = refundViewModel::openPurchase,
-                                relatedTask = { purchase, details ->
+                                relatedTask = { purchase, details, generation ->
                                     RelatedTask(
                                         purchase,
                                         details,
+                                        generation,
                                         purchaseLinks,
-                                        openTask = { id ->
+                                        openTask = { target ->
                                             purchaseFromTask = false
                                             if (section == Section.TASKS) {
-                                                taskViewModel.openRelated(id)
+                                                taskViewModel.openRelated(target)
                                             } else {
-                                                taskFromPurchase = id
+                                                taskFromPurchase = target
                                                 section = Section.TASKS
                                             }
                                         },

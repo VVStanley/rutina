@@ -8,9 +8,7 @@ import app.rutina.feature.finance.data.FinanceChange
 import app.rutina.feature.finance.data.RefundChange
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.Instant
@@ -36,22 +34,21 @@ internal class PurchaseRepository(
     private val setOfflineAccess: suspend (LocalSession, Boolean, PurchaseHomeAccess) -> Boolean,
     private val logError: (String) -> Unit,
     val homeAccess: StateFlow<PurchaseHomeAccess>,
+    val replacementGeneration: StateFlow<UUID?>,
+    private val confirmGeneration: suspend (LocalSession, PurchaseAccessEpoch, UUID) -> Boolean,
     private val now: () -> Instant = Instant::now,
 ) {
     // Order exchange and direct confirmations through their Room writes and UI publication.
     private val operations = Mutex()
 
-    // Record the confirmed replacement before writing Room so observers can retire their snapshots even on a write failure.
-    private val replacement = MutableStateFlow<UUID?>(null)
-    val replacementGeneration = replacement.asStateFlow()
-
-    fun isCurrentGeneration(generation: UUID?): Boolean = replacement.value?.let { it == generation } ?: true
+    fun isCurrentGeneration(generation: UUID?): Boolean = replacementGeneration.value?.let { it == generation } ?: true
 
     @Volatile private var completedRefresh: CompletedRefresh? = null
 
     private data class CompletedRefresh(
         val access: LocalSession,
         val homeEpoch: PurchaseAccessEpoch,
+        val generation: UUID?,
         val month: YearMonth?,
         val range: PurchaseMonthRange?,
         val result: PurchaseResult<Unit>,
@@ -65,7 +62,16 @@ internal class PurchaseRepository(
         onResult: (PurchaseOperationResult<PurchaseSnapshot>) -> Unit,
     ) {
         val observed = completedRefresh
-        ordered(onResult, reportStale = true) { access, expectedHome ->
+        ordered({ response ->
+            val snapshot = (response.result as? PurchaseResult.Success)?.value
+            onResult(
+                if (snapshot != null && !isCurrentGeneration(snapshot.position.generation)) {
+                    PurchaseOperationResult(PurchaseResult.Unavailable)
+                } else {
+                    response
+                },
+            )
+        }, reportStale = true) { access, expectedHome ->
             if (access.offlineAllowed && !expectedHome.blocked) {
                 if (requestedMonth != null) cacheOperation("viewed") { cache.viewed(access.owner(), requestedMonth, now()) }
                 if (loadCached) {
@@ -75,7 +81,7 @@ internal class PurchaseRepository(
                         isCurrentGeneration(snapshot.position.generation)
                     ) {
                         synchronized(homeAccess) {
-                            if (homeAccess.value === expectedHome) {
+                            if (homeAccess.value === expectedHome && isCurrentGeneration(snapshot.position.generation)) {
                                 onCached(if (latest.categoryOfflineAllowed) snapshot else snapshot.copy(categories = null))
                             }
                         }
@@ -84,12 +90,15 @@ internal class PurchaseRepository(
             }
             val shared =
                 completedRefresh?.takeIf {
-                    it !== observed && it.access.matches(access) && it.homeEpoch === expectedHome.epoch &&
-                        it.month == requestedMonth && it.range == requestedRange
+                    access.offlineAllowed && it !== observed && it.access.matches(access) && it.homeEpoch === expectedHome.epoch &&
+                        it.generation == replacementGeneration.value && it.month == requestedMonth && it.range == requestedRange
                 }
             val result =
                 shared?.result ?: synchronize(access, expectedHome, requestedMonth, requestedRange).also {
-                    completedRefresh = CompletedRefresh(access, expectedHome.epoch, requestedMonth, requestedRange, it)
+                    if (it is PurchaseResult.Success) {
+                        completedRefresh =
+                            CompletedRefresh(access, expectedHome.epoch, replacementGeneration.value, requestedMonth, requestedRange, it)
+                    }
                 }
             val snapshot: PurchaseResult<PurchaseSnapshot> =
                 when (result) {
@@ -148,7 +157,7 @@ internal class PurchaseRepository(
                     isCurrentGeneration(position.generation)
             PurchaseOperationResult(if (sameGeneration) PurchaseResult.Success(Unit) else PurchaseResult.Unavailable)
         }
-        return confirmed
+        return confirmed && isCurrentGeneration(snapshot.position.generation)
     }
 
     suspend fun cachedReportMonth(): YearMonth? {
@@ -210,11 +219,12 @@ internal class PurchaseRepository(
         val request =
             position.request(
                 owner,
-                access.offlineAllowed && !expectedHome.blocked,
+                access.offlineAllowed && !expectedHome.blocked && isCurrentGeneration(position.generation),
                 requestedMonth,
                 now(),
                 requestedRange,
-                allowCategoryDelta = access.categoryOfflineAllowed && !expectedHome.blocked,
+                allowCategoryDelta =
+                    access.categoryOfflineAllowed && !expectedHome.blocked && isCurrentGeneration(position.categoryCursor?.generation),
             )
         val result = remote.sync(request)
         if (!isCurrent(access)) return PurchaseResult.Unavailable
@@ -222,14 +232,14 @@ internal class PurchaseRepository(
             is PurchaseResult.Success -> {
                 if (homeAccess.value !== expectedHome) return PurchaseResult.Unavailable
                 if (!request.accepts(result.value, owner.homeId)) return PurchaseResult.Unknown
-                if ((position.generation != null && position.generation != result.value.generation) ||
-                    !isCurrentGeneration(result.value.generation)
-                ) {
-                    replacement.value = result.value.generation
-                    if (!setOfflineAccess(access, false, expectedHome)) return PurchaseResult.Unavailable
-                }
+                val generation = result.value.generation
+                if (!confirmGeneration(access, expectedHome.epoch, generation)) return PurchaseResult.Unavailable
                 val applied = cacheOperation("apply") { cache.apply(owner, result.value, requestedMonth, now(), requestedRange) } != null
-                if (applied && setOfflineAccess(access, true, expectedHome)) PurchaseResult.Success(Unit) else PurchaseResult.Unavailable
+                if (applied && setOfflineAccess(access.copy(generation = generation), true, expectedHome)) {
+                    PurchaseResult.Success(Unit)
+                } else {
+                    PurchaseResult.Unavailable
+                }
             }
 
             is PurchaseResult.Rejected -> {
@@ -270,9 +280,9 @@ internal class PurchaseRepository(
         if (access == null) return PurchaseResult.Unavailable
         if (homeAccess.value !== expectedHome) return currentResult(expectedHome, PurchaseResult.Unavailable)
         if (expectedHome.blocked) return PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
-        val generation = replacement.value
+        val generation = replacementGeneration.value
         val result = call()
-        if (!isCurrent(access) || replacement.value != generation) return PurchaseResult.Unavailable
+        if (!isCurrent(access) || replacementGeneration.value != generation) return PurchaseResult.Unavailable
         return currentResult(expectedHome, result)
     }
 
@@ -315,14 +325,31 @@ internal class PurchaseRepository(
     suspend fun details(
         purchaseId: Long,
         onResult: (PurchaseOperationResult<PurchaseDetails>) -> Unit,
-    ) = ordered(onResult) { access, expectedHome ->
+    ) = ordered({ response ->
+        val generation = (response.result as? PurchaseResult.Success)?.value?.generation
+        if (generation != null && !isCurrentGeneration(generation)) {
+            onResult(PurchaseOperationResult(PurchaseResult.Unavailable))
+        } else {
+            onResult(response)
+        }
+    }) { access, expectedHome ->
         if (expectedHome.blocked) {
             return@ordered PurchaseOperationResult(
                 PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED),
             )
         }
+        val before = replacementGeneration.value
         val result = remote.details(purchaseId)
         if (!isCurrent(access) || homeAccess.value !== expectedHome) {
+            return@ordered PurchaseOperationResult(PurchaseResult.Unavailable)
+        }
+        val generation = (result as? PurchaseResult.Success)?.value?.generation
+        if (before != replacementGeneration.value) return@ordered PurchaseOperationResult(PurchaseResult.Unavailable)
+        if (generation != null && before != null && generation != before) {
+            if (confirmGeneration(access, expectedHome.epoch, generation)) {
+                val current = session()?.takeIf { it.matches(access) }
+                if (current != null) synchronize(current, expectedHome, requestedMonth = null)
+            }
             return@ordered PurchaseOperationResult(PurchaseResult.Unavailable)
         }
         val cached =
@@ -338,7 +365,14 @@ internal class PurchaseRepository(
         taskId: Long,
         onCached: (TaskPurchases) -> Unit,
         onResult: (PurchaseOperationResult<TaskPurchases>) -> Unit,
-    ) = ordered(onResult, reportStale = true) { access, home ->
+    ) = ordered({ response ->
+        val generation = (response.result as? PurchaseResult.Success)?.value?.target?.generation
+        if (generation != null && !isCurrentGeneration(generation)) {
+            onResult(PurchaseOperationResult(PurchaseResult.Unavailable))
+        } else {
+            onResult(response)
+        }
+    }, reportStale = true) { access, home ->
         if (home.blocked) return@ordered PurchaseOperationResult(PurchaseResult.Unavailable)
         val owner = access.owner()
         val cached =
@@ -350,7 +384,7 @@ internal class PurchaseRepository(
             }
         if (cached != null) {
             synchronized(homeAccess) {
-                if (homeAccess.value === home) onCached(cached)
+                if (homeAccess.value === home && isCurrentGeneration(cached.target.generation)) onCached(cached)
             }
         }
         val initial = remote.taskPurchases(taskId, cached?.digest)
@@ -440,11 +474,18 @@ internal class PurchaseRepository(
         onResult: (PurchaseOperationResult<Unit>) -> Unit,
     ) = ordered(onResult, initiatedHome = expectedHome, reportStale = true) { access, home ->
         if (home.blocked) return@ordered PurchaseOperationResult(PurchaseResult.Unavailable)
+        if (!isCurrentGeneration(command.target.generation)) {
+            return@ordered PurchaseOperationResult(PurchaseResult.Rejected(ErrorCode.PURCHASE_VERSION_CONFLICT))
+        }
         val result = remote.changeTaskLinks(id, command)
         if (result is PurchaseResult.Success && isCurrent(access) && homeAccess.value === home) {
             synchronize(access, home, requestedMonth = null)
         }
-        PurchaseOperationResult(result)
+        if (isCurrentGeneration(command.target.generation)) {
+            PurchaseOperationResult(result)
+        } else {
+            PurchaseOperationResult(PurchaseResult.Rejected(ErrorCode.PURCHASE_VERSION_CONFLICT))
+        }
     }
 
     suspend fun create(
@@ -518,7 +559,9 @@ internal class PurchaseRepository(
                 }
             }
         if (admitted) {
-            operation(access, home)
+            val generation = replacementGeneration.value
+            val response = operation(access.copy(generation = generation), home)
+            if (replacementGeneration.value == generation) response else PurchaseOperationResult(PurchaseResult.Unknown)
         } else {
             PurchaseOperationResult(PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED))
         }
@@ -581,7 +624,7 @@ internal class PurchaseRepository(
         missingId: Long? = null,
         confirmed: (T) -> ConfirmedPurchase,
     ): PurchaseOperationResult<ConfirmedPurchase> {
-        if (!isCurrent(access) || homeAccess.value !== expectedHome) {
+        if (!isCurrent(access) || homeAccess.value !== expectedHome || replacementGeneration.value != access.generation) {
             return PurchaseOperationResult(PurchaseResult.Unavailable)
         }
         return when (result) {

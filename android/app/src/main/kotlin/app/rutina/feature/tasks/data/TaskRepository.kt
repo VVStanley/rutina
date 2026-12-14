@@ -3,12 +3,11 @@ package app.rutina.feature.tasks.data
 import android.database.sqlite.SQLiteException
 import androidx.room.withTransaction
 import app.rutina.app.RutinaDatabase
+import app.rutina.core.network.ErrorCode
 import app.rutina.feature.auth.data.AuthRepository
 import app.rutina.feature.auth.data.LocalSession
 import app.rutina.feature.auth.data.PurchaseAccessEpoch
 import app.rutina.feature.auth.data.SessionAccess
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.Clock
@@ -30,6 +29,17 @@ internal data class TaskList(
     val updatedAt: Instant,
 )
 
+internal data class RelatedTaskTarget(
+    val id: Long,
+    val generation: UUID,
+)
+
+internal data class RelatedTaskDetail(
+    val record: TaskRecord?,
+    val online: Boolean,
+    val removed: Boolean = false,
+)
+
 private data class TaskAccess(
     val binding: LocalSession,
     val account: Long,
@@ -48,8 +58,12 @@ internal class TaskRepository(
 ) {
     private val cache = database.tasks()
     private val exchange = Mutex()
-    private val replacement = MutableStateFlow<UUID?>(null)
-    val replacementGeneration = replacement.asStateFlow()
+    val replacementGeneration = auth.homeGeneration
+    val sessionAccess = auth.sessionAccess
+    val homeAccess = auth.purchaseHomeAccess
+
+    fun isCurrentGeneration(generation: UUID): Boolean = replacementGeneration.value?.let { it == generation } ?: true
+
     private val pendingOrder =
         compareBy<TaskRecord>({ it.fields.plannedOn == null }, { it.fields.plannedOn })
             .thenByDescending { it.fields.priority }
@@ -68,7 +82,8 @@ internal class TaskRepository(
                 database.withTransaction {
                     val positions = cache.positions(access.account, access.home)
                     val pending = positions.firstOrNull { it.scope == PENDING_TASKS } ?: return@withTransaction null
-                    if (replacement.value?.toString()?.let { it != pending.generation } == true) return@withTransaction null
+                    val generation = UUID.fromString(pending.generation)
+                    if (!isCurrentGeneration(generation)) return@withTransaction null
                     val zone = ZoneId.of(pending.homeZone)
                     val recent = recentScopes(LocalDate.now(clock.withZone(zone)))
                     val completedScopes = month?.atDay(1)?.let { setOf(it.toString()) } ?: recent
@@ -82,7 +97,7 @@ internal class TaskRepository(
                     val tasks = cache.tasks(access.account, access.home, scopes).map(CachedTask::record)
                     if (viewingCompleted && complete) cache.markViewed(access.account, access.home, completedScopes, now)
                     TaskList(
-                        UUID.fromString(pending.generation),
+                        generation,
                         zone,
                         tasks.filter { it.completedOn == null }.sortedWith(pendingOrder),
                         tasks.filter { it.completedOn != null }.sortedWith(
@@ -92,7 +107,7 @@ internal class TaskRepository(
                         Instant.ofEpochMilli(if (viewingCompleted && complete) covered.minOf { it.updatedAt } else pending.updatedAt),
                     )
                 }
-            result.takeIf { isCurrent(access) }
+            result?.takeIf { isCurrent(access) && isCurrentGeneration(it.generation) }
         }
 
     suspend fun refresh(
@@ -108,7 +123,6 @@ internal class TaskRepository(
         if (!exchange.tryLock()) return false
         return try {
             val access = access() ?: return false
-            if (!access.binding.taskOfflineAllowed) return false
             val last =
                 withCache(null) { cache.positions(access.account, access.home).firstOrNull { it.scope == PENDING_TASKS } }
                     ?: return false
@@ -127,16 +141,87 @@ internal class TaskRepository(
         generation: UUID,
     ): TaskResult<TaskRecord> {
         val access = access() ?: return TaskResult.Unavailable
+        if (!isCurrentGeneration(generation)) return TaskResult.Unavailable
         val result = api.details(access.token, id, generation)
-        return if (isCurrent(access)) result else TaskResult.Unavailable
+        return if (isCurrent(access) && isCurrentGeneration(generation)) result else TaskResult.Unavailable
     }
 
-    suspend fun cachedDetail(
+    suspend fun relatedDetails(
+        target: RelatedTaskTarget,
+        today: LocalDate,
+        onCached: (TaskRecord) -> Unit,
+        onResult: (RelatedTaskDetail) -> Unit,
+    ) {
+        val access = access()
+        if (access == null || !isCurrentGeneration(target.generation)) {
+            onResult(RelatedTaskDetail(null, online = false))
+            return
+        }
+        val cached = cachedDetail(access, target.id, target.generation)
+        if (cached != null) onCached(cached)
+        val details = api.details(access.token, target.id, target.generation)
+        val record = (details as? TaskResult.Success)?.value
+        val archive = record?.completedOn?.let(YearMonth::from)
+        var fallback = cached
+        val outcome =
+            if (cached == null && archive != null && isCurrent(access) && isCurrentGeneration(target.generation)) {
+                when (
+                    exchange.withLock {
+                        if (!isCurrent(access) || !isCurrentGeneration(target.generation)) return@withLock TaskResult.Unavailable
+                        withCache<TaskResult<Unit>>(TaskResult.Unavailable) { sync(access, today, archive) }
+                    }
+                ) {
+                    is TaskResult.Success -> {
+                        val latest = access()
+                        val updated = latest?.let { cachedDetail(it, target.id, target.generation) }
+                        if (updated != null) {
+                            TaskResult.Success(updated)
+                        } else if (isCurrent(access) && isCurrentGeneration(target.generation)) {
+                            api.details(access.token, target.id, target.generation)
+                        } else {
+                            TaskResult.Unavailable
+                        }
+                    }
+
+                    else -> {
+                        fallback = record
+                        TaskResult.Unavailable
+                    }
+                }
+            } else {
+                details
+            }
+        if (!isCurrent(access) || !isCurrentGeneration(target.generation)) {
+            onResult(RelatedTaskDetail(null, online = false))
+            return
+        }
+        onResult(
+            when (outcome) {
+                is TaskResult.Success -> {
+                    RelatedTaskDetail(outcome.value, online = true)
+                }
+
+                is TaskResult.Rejected -> {
+                    RelatedTaskDetail(
+                        null,
+                        online = false,
+                        removed = outcome.code == ErrorCode.TASK_NOT_FOUND,
+                    )
+                }
+
+                else -> {
+                    RelatedTaskDetail(fallback, online = false)
+                }
+            },
+        )
+    }
+
+    private suspend fun cachedDetail(
+        access: TaskAccess,
         id: Long,
         generation: UUID,
     ): TaskRecord? =
         withCache(null) {
-            val access = access() ?: return@withCache null
             if (!access.binding.taskOfflineAllowed) return@withCache null
             val record =
                 database.withTransaction {
@@ -154,7 +239,7 @@ internal class TaskRepository(
                     if (position.scope != PENDING_TASKS) cache.markViewed(access.account, access.home, setOf(position.scope), now)
                     task.record()
                 }
-            record.takeIf { isCurrent(access) && replacement.value?.let { it == generation } != false }
+            record.takeIf { isCurrent(access) && isCurrentGeneration(generation) }
         }
 
     suspend fun issue(): TaskResult<UUID> {
@@ -168,8 +253,9 @@ internal class TaskRepository(
         submission: UUID,
     ): TaskResult<TaskMutation> {
         val access = access() ?: return TaskResult.Unavailable
+        if (!isCurrentGeneration(action.generation)) return TaskResult.Unavailable
         val result = api.mutate(access.token, action, submission)
-        return if (isCurrent(access)) result else TaskResult.Unavailable
+        return if (isCurrent(access) && isCurrentGeneration(action.generation)) result else TaskResult.Unavailable
     }
 
     private suspend fun sync(
@@ -182,8 +268,10 @@ internal class TaskRepository(
         val now = clock.millis()
         val recent = recentScopes(today)
         val retained = positions.filter { it.scope == PENDING_TASKS || it.scope in recent || isRetained(it, now) }
+        val requestGeneration = generation?.takeIf { access.binding.taskOfflineAllowed && isCurrentGeneration(it) }
+        // The cursors also identify retained archive months when the generation forces full snapshots.
         val requestCursors = retained.filter { it.generation == generation?.toString() }
-        return when (val result = api.sync(access.token, generation, requestCursors, month)) {
+        return when (val result = api.sync(access.token, requestGeneration, requestCursors, month)) {
             is TaskResult.Success -> {
                 val response = result.value
                 if (response.homeId != access.home || !isCurrent(access)) return TaskResult.Unavailable
@@ -194,25 +282,21 @@ internal class TaskRepository(
                             .filter { it != PENDING_TASKS && it <= response.today.toString() } +
                         listOfNotNull(month?.atDay(1)?.takeIf { it <= response.today }?.toString())
                 val cursorByScope = requestCursors.associateBy(TaskPosition::scope)
-                val replacing = generation != null && generation != response.generation
-                if (replacing) {
-                    replacement.value = response.generation
-                    if (!auth.setTaskOfflineAccess(access.binding, access.epoch, false)) {
-                        return TaskResult.Unavailable
-                    }
-                }
                 if (response.portions.map(TaskPortion::scope).toSet() != expected ||
                     response.portions.any {
                         !it.snapshot && (
-                            generation != response.generation ||
+                            requestGeneration != response.generation ||
                                 (cursorByScope[it.scope]?.revision ?: Long.MAX_VALUE) > response.revision
                         )
                     }
                 ) {
                     return TaskResult.Unknown
                 }
+                if (!auth.confirmGeneration(access.binding, access.epoch, response.generation)) return TaskResult.Unavailable
                 applyExchange(access, response, retained, positions, now, month)
-                if (isCurrent(access) && auth.setTaskOfflineAccess(access.binding, access.epoch, true)) {
+                if (isCurrent(access) &&
+                    auth.setTaskOfflineAccess(access.binding.copy(generation = response.generation), access.epoch, true)
+                ) {
                     TaskResult.Success(Unit)
                 } else {
                     TaskResult.Unavailable
@@ -296,9 +380,12 @@ internal class TaskRepository(
         ).takeIf { isCurrent(it) }
     }
 
-    private suspend fun isCurrent(access: TaskAccess): Boolean =
-        auth.sessionAccess.value === access.session && auth.purchaseHomeAccess.value.epoch === access.epoch &&
-            !auth.purchaseHomeAccess.value.blocked && auth.storedToken() == access.token
+    private suspend fun isCurrent(access: TaskAccess): Boolean {
+        val binding = auth.purchaseSession()
+        return binding?.token == access.token && binding.accountId == access.account && binding.homeId == access.home &&
+            auth.sessionAccess.value === access.session && auth.purchaseHomeAccess.value.epoch === access.epoch &&
+            !auth.purchaseHomeAccess.value.blocked
+    }
 
     private suspend inline fun <T> withCache(
         fallback: T,

@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import app.rutina.core.network.ErrorCode
+import app.rutina.feature.tasks.data.RelatedTaskTarget
 import app.rutina.feature.tasks.data.TaskAction
 import app.rutina.feature.tasks.data.TaskChange
 import app.rutina.feature.tasks.data.TaskFields
@@ -74,6 +75,8 @@ internal class TaskViewModel(
     val state = mutableState.asStateFlow()
     private var refreshJob: Job? = null
     private var actionJob: Job? = null
+    private var relatedJob: Job? = null
+    private var relatedTarget: RelatedTaskTarget? = null
     private var zone: ZoneId? = null
     private var startNewOnLoad = false
     private var active = false
@@ -82,7 +85,12 @@ internal class TaskViewModel(
         viewModelScope.launch {
             repository.replacementGeneration.collect { generation ->
                 val current = state.value
-                if (generation != null && current.list?.generation?.let { it != generation } == true) {
+                if (generation != null && (
+                        current.list?.generation?.let { it != generation } == true ||
+                            relatedTarget?.generation?.let { it != generation } == true
+                    )
+                ) {
+                    cancelRelated()
                     mutableState.value =
                         current.copy(
                             list = null,
@@ -91,8 +99,11 @@ internal class TaskViewModel(
                             comparison = null,
                             conflicted = null,
                             previousEntry = null,
-                            notice = if (current.editor != null) TaskNotice.GENERATION_CHANGED else null,
+                            loading = refreshJob?.isActive == true,
+                            online = false,
+                            notice = if (current.editor != null || current.selected != null) TaskNotice.GENERATION_CHANGED else null,
                         )
+                    refresh()
                 }
             }
         }
@@ -109,6 +120,7 @@ internal class TaskViewModel(
     }
 
     fun close() {
+        cancelRelated()
         refreshJob?.cancel()
         actionJob?.cancel()
         refreshJob = null
@@ -119,7 +131,7 @@ internal class TaskViewModel(
     }
 
     fun refresh() {
-        if (!active || refreshJob?.isActive == true || actionJob?.isActive == true) return
+        if (!active || refreshJob?.isActive == true || actionJob?.isActive == true || relatedJob?.isActive == true) return
         refreshJob = viewModelScope.launch { refreshCurrent() }
     }
 
@@ -142,6 +154,7 @@ internal class TaskViewModel(
     }
 
     private fun refreshForSelection() {
+        cancelRelated()
         refreshJob?.cancel()
         refreshJob = null
         refresh()
@@ -151,12 +164,13 @@ internal class TaskViewModel(
         val old = state.value
         val date = today()
         val month = old.month.takeIf { old.completed }
-        val before = repository.read(month, old.completed)
+        val before = repository.read(month, old.completed)?.takeIf { repository.isCurrentGeneration(it.generation) }
         mutableState.value = state.value.copy(list = before, loading = true)
         val result = repository.refresh(date, month)
+        val loaded = repository.read(month, old.completed)?.takeIf { repository.isCurrentGeneration(it.generation) }
         val current = state.value
-        val loaded = repository.read(month, old.completed)
-        val generationChanged = before != null && loaded?.generation != before.generation
+        val previousGeneration = current.list?.generation ?: before?.generation
+        val generationChanged = previousGeneration != null && loaded?.generation != previousGeneration
         val visibleSelection =
             if (generationChanged || loaded == null) {
                 null
@@ -174,7 +188,7 @@ internal class TaskViewModel(
                 conflicted = if (generationChanged) null else current.conflicted,
                 pending = if (generationChanged) null else current.pending,
                 loading = false,
-                online = result is TaskResult.Success,
+                online = result is TaskResult.Success && loaded != null,
                 notice =
                     when {
                         generationChanged && (current.selected != null || current.editor != null) -> TaskNotice.GENERATION_CHANGED
@@ -197,34 +211,57 @@ internal class TaskViewModel(
     }
 
     fun openDetails(task: TaskRecord) {
-        mutableState.value = state.value.copy(selected = task, notice = null)
+        val current = state.value
+        val list = current.list ?: return
+        if (!repository.isCurrentGeneration(list.generation) || (task !in list.pending && task !in list.completed)) return
+        cancelRelated()
+        mutableState.value = current.copy(selected = task, notice = null, loading = refreshJob?.isActive == true)
     }
 
-    fun openRelated(taskId: Long) {
-        val generation = state.value.list?.generation ?: return
-        if (actionJob?.isActive == true) return
+    fun openRelated(target: RelatedTaskTarget) {
+        if (!active || actionJob?.isActive == true) return
+        if (state.value.list?.generation != target.generation || !repository.isCurrentGeneration(target.generation)) {
+            mutableState.value = state.value.copy(notice = TaskNotice.GENERATION_CHANGED)
+            return
+        }
+        cancelRelated()
         refreshJob?.cancel()
-        actionJob =
+        relatedTarget = target
+        val session = repository.sessionAccess.value
+        val epoch = repository.homeAccess.value.epoch
+
+        fun currentRoute(): Boolean =
+            relatedTarget === target && repository.isCurrentGeneration(target.generation) &&
+                repository.sessionAccess.value === session && repository.homeAccess.value.epoch === epoch &&
+                !repository.homeAccess.value.blocked
+
+        mutableState.value = state.value.copy(selected = null, editor = null, loading = true, notice = null)
+        relatedJob =
             viewModelScope.launch {
-                val cached = repository.cachedDetail(taskId, generation)
-                mutableState.value = state.value.copy(selected = cached, editor = null, loading = true, notice = null)
-                val result = repository.details(taskId, generation)
-                val record = (result as? TaskResult.Success)?.value
-                if (record != null) {
-                    val month = record.completedOn?.let(YearMonth::from)
-                    if (cached == null && month != null) repository.refresh(today(), month)
-                    mutableState.value = state.value.copy(selected = record, online = true, loading = false)
-                } else {
-                    val removed = result == TaskResult.Rejected(ErrorCode.TASK_NOT_FOUND)
+                repository.relatedDetails(target, today(), onCached = { cached ->
+                    if (currentRoute()) mutableState.value = state.value.copy(selected = cached)
+                }) { result ->
+                    if (!currentRoute()) return@relatedDetails
                     mutableState.value =
                         state.value.copy(
-                            selected = cached.takeUnless { removed },
-                            online = false,
+                            selected = result.record,
+                            online = result.online,
                             loading = false,
-                            notice = if (removed) TaskNotice.REMOVED else TaskNotice.REFRESH_FAILED,
+                            notice =
+                                when {
+                                    result.removed -> TaskNotice.REMOVED
+                                    result.online -> null
+                                    else -> TaskNotice.REFRESH_FAILED
+                                },
                         )
                 }
             }
+    }
+
+    private fun cancelRelated() {
+        relatedJob?.cancel()
+        relatedJob = null
+        relatedTarget = null
     }
 
     fun startEdit() {
@@ -314,7 +351,13 @@ internal class TaskViewModel(
                         }
                     }
                 val attempted = action.copy(submission = submission)
-                when (val result = repository.mutate(attempted, submission)) {
+                val result = repository.mutate(attempted, submission)
+                if (!repository.isCurrentGeneration(action.generation)) {
+                    mutableState.value = state.value.copy(saving = false, notice = TaskNotice.GENERATION_CHANGED)
+                    refreshCurrent()
+                    return@launch
+                }
+                when (result) {
                     is TaskResult.Success -> {
                         mutableState.value =
                             state.value.copy(
@@ -389,7 +432,13 @@ internal class TaskViewModel(
         mutableState.value = state.value.copy(saving = true)
         actionJob =
             viewModelScope.launch {
-                when (val result = repository.details(record.id, action.generation)) {
+                val result = repository.details(record.id, action.generation)
+                if (!repository.isCurrentGeneration(action.generation)) {
+                    mutableState.value = state.value.copy(saving = false, notice = TaskNotice.GENERATION_CHANGED)
+                    refreshCurrent()
+                    return@launch
+                }
+                when (result) {
                     is TaskResult.Success -> {
                         mutableState.value =
                             state.value.copy(
@@ -436,6 +485,11 @@ internal class TaskViewModel(
     fun closeLayer(): Boolean {
         val current = state.value
         if (current.saving) return true
+        if (relatedJob?.isActive == true) {
+            cancelRelated()
+            mutableState.value = current.copy(selected = null, loading = false)
+            return true
+        }
         if (current.pending != null || current.conflicted != null || current.editor != null || current.selected != null) {
             mutableState.value =
                 current.copy(

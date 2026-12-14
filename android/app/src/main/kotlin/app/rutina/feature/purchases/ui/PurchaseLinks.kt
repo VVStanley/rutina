@@ -31,10 +31,13 @@ import app.rutina.R
 import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.purchases.data.PurchaseDetails
 import app.rutina.feature.purchases.data.PurchaseTask
+import app.rutina.feature.tasks.data.RelatedTaskTarget
+import java.util.UUID
 
 @Composable
 internal fun PurchasesInTask(
     taskId: Long,
+    generation: UUID,
     enabled: Boolean,
     taskLoading: Boolean,
     viewModel: PurchaseLinksViewModel,
@@ -42,9 +45,16 @@ internal fun PurchasesInTask(
     open: (Purchase, PurchaseTask) -> Unit,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val current = state.takeIf { it.taskId == taskId } ?: PurchaseLinksState()
-    var menu by remember(taskId) { mutableStateOf(false) }
-    LaunchedEffect(taskId, taskLoading) {
+    val current =
+        state.takeIf {
+            it.taskId == taskId && it.loaded
+                ?.target
+                ?.generation
+                ?.let { loaded -> loaded == generation } != false
+        }
+            ?: PurchaseLinksState()
+    var menu by remember(taskId, generation) { mutableStateOf(false) }
+    LaunchedEffect(taskId, generation, taskLoading) {
         if (!taskLoading) viewModel.open(taskId)
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -236,8 +246,9 @@ private fun LinkPurchaseFacts(details: PurchaseDetails) {
 internal fun RelatedTask(
     purchase: Purchase,
     details: PurchaseDetails?,
+    generation: UUID?,
     viewModel: PurchaseLinksViewModel,
-    openTask: (Long) -> Unit,
+    openTask: (RelatedTaskTarget) -> Unit,
     refreshPurchase: () -> Unit,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -250,8 +261,8 @@ internal fun RelatedTask(
         }
     }
     val taskId = purchase.taskId
-    if (taskId != null) {
-        OutlinedButton(onClick = { openTask(taskId) }, enabled = !busy) {
+    if (taskId != null && generation != null) {
+        OutlinedButton(onClick = { openTask(RelatedTaskTarget(taskId, generation)) }, enabled = !busy) {
             val name = details?.taskName
             Text(if (name == null) stringResource(R.string.link_related_task) else stringResource(R.string.link_task_name, name))
         }

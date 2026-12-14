@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.ProviderException
+import java.util.UUID
 
 private const val LOG_TAG = "RutinaAuth"
 
@@ -50,6 +51,8 @@ internal class AuthRepository(
     val sessionAccess: StateFlow<SessionAccess> = mutableSessionAccess.asStateFlow()
     private val mutablePurchaseHomeAccess = MutableStateFlow(PurchaseHomeAccess())
     val purchaseHomeAccess: StateFlow<PurchaseHomeAccess> = mutablePurchaseHomeAccess.asStateFlow()
+    private val mutableHomeGeneration = MutableStateFlow<UUID?>(null)
+    val homeGeneration: StateFlow<UUID?> = mutableHomeGeneration.asStateFlow()
 
     suspend fun signIn(
         email: String,
@@ -60,6 +63,7 @@ internal class AuthRepository(
                 is AuthApiResult.Success -> {
                     synchronized(store) {
                         if (store.save(response.data)) {
+                            mutableHomeGeneration.value = null
                             updatePurchaseHomeAccess(PurchaseHomeAccess())
                             mutableSessionAccess.value = SessionAccess()
                             AuthOutcome.SIGNED_IN
@@ -89,11 +93,19 @@ internal class AuthRepository(
             val token = session.token ?: return@withSessionStorage AuthOutcome.NO_SESSION
             when (val response = requestSession(token, ::rejectSession)) {
                 is AuthApiResult.Success -> {
-                    if (store.confirmHome(token, response.data.accountId, response.data.homeId)) {
-                        AuthOutcome.SIGNED_IN
-                    } else {
-                        store.setOfflineAccess(session, false)
-                        AuthOutcome.UNEXPECTED_FAILURE
+                    synchronized(store) {
+                        val previousHome = store.read().homeId
+                        if (store.confirmHome(token, response.data.accountId, response.data.homeId)) {
+                            if (previousHome != null && previousHome != response.data.homeId) {
+                                mutableHomeGeneration.value = null
+                                updatePurchaseHomeAccess(PurchaseHomeAccess())
+                                mutableSessionAccess.value = SessionAccess()
+                            }
+                            AuthOutcome.SIGNED_IN
+                        } else {
+                            store.setOfflineAccess(session, false)
+                            AuthOutcome.UNEXPECTED_FAILURE
+                        }
                     }
                 }
 
@@ -129,8 +141,27 @@ internal class AuthRepository(
     private fun readPurchaseAccess(): LocalSession =
         synchronized(store) {
             store.read().also { session ->
+                mutableHomeGeneration.value = session.generation
                 if (session.purchasesBlocked && !purchaseHomeAccess.value.blocked) {
                     updatePurchaseHomeAccess(PurchaseHomeAccess(blocked = true))
+                }
+            }
+        }
+
+    suspend fun confirmGeneration(
+        expected: LocalSession,
+        epoch: PurchaseAccessEpoch,
+        generation: UUID,
+    ): Boolean =
+        withSessionStorage("confirm_home_generation", false) {
+            synchronized(store) {
+                if (purchaseHomeAccess.value.epoch !== epoch || sessionAccess.value.rejection != null) return@synchronized false
+                try {
+                    store.confirmGeneration(expected, generation)
+                } finally {
+                    if (readPurchaseAccess().token == null) {
+                        mutableSessionAccess.value = SessionAccess(rejection = AuthOutcome.INVALID_SESSION)
+                    }
                 }
             }
         }
@@ -214,6 +245,7 @@ internal class AuthRepository(
         // Called synchronously on the HTTP I/O dispatcher before the result can be lost to cancellation.
         sessionStorage("invalidate_token", Unit) {
             store.invalidate(token) {
+                mutableHomeGeneration.value = null
                 updatePurchaseHomeAccess(PurchaseHomeAccess())
                 mutableSessionAccess.value = SessionAccess(rejection = reason)
             }

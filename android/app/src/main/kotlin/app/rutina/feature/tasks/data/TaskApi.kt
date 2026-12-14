@@ -117,7 +117,7 @@ internal class TaskApi(
         token: String,
         id: Long,
         generation: UUID,
-    ): TaskResult<TaskRecord> = request(token, "/tasks/$id?generation=$generation", parse = ::parseTask)
+    ): TaskResult<TaskRecord> = request(token, "/tasks/$id?generation=$generation") { parseTask(it)?.takeIf { record -> record.id == id } }
 
     suspend fun issueSubmission(token: String): TaskResult<UUID> =
         request(token, "/purchases/submissions", JSONObject(), HttpURLConnection.HTTP_CREATED) {

@@ -244,7 +244,7 @@ class PurchaseViewModelTest {
             runCurrent()
             assertEquals(listOf(ITEM), viewModel.state.value.purchases)
             assertEquals(STAMP, viewModel.state.value.refreshedAt)
-            assertEquals(PurchaseSnapshot(listOf(ITEM), STAMP), cache.snapshot)
+            assertEquals(PurchaseSnapshot(listOf(ITEM), STAMP, PurchaseCachePosition(generation = remote.generation)), cache.snapshot)
             remote.listResult = { PurchaseResult.Unavailable }
             viewModel.refresh()
             runCurrent()
@@ -283,7 +283,7 @@ class PurchaseViewModelTest {
             assertEquals(listOf(ITEM), viewModel.state.value.purchases)
             assertEquals(STAMP, viewModel.state.value.refreshedAt)
             assertFalse(viewModel.state.value.refreshing)
-            assertEquals(PurchaseSnapshot(listOf(ITEM), STAMP), cache.snapshot)
+            assertEquals(PurchaseSnapshot(listOf(ITEM), STAMP, PurchaseCachePosition(generation = remote.generation)), cache.snapshot)
         }
 
     @Test
@@ -1681,8 +1681,9 @@ class PurchaseViewModelTest {
 
     private fun newRepository(
         permissions: MutableStateFlow<PurchaseHomeAccess> = MutableStateFlow(PurchaseHomeAccess()),
-    ): PurchaseRepository =
-        PurchaseRepository(
+    ): PurchaseRepository {
+        val generation = MutableStateFlow<UUID?>(null)
+        return PurchaseRepository(
             remote,
             cache,
             session = { session.takeIf { it.token != null } },
@@ -1700,8 +1701,17 @@ class PurchaseViewModelTest {
                 cacheErrors.add(it)
             },
             homeAccess = permissions,
+            replacementGeneration = generation,
+            confirmGeneration = { _, _, confirmed ->
+                if (generation.value != null && generation.value != confirmed) {
+                    session = session.copy(offlineAllowed = false, categoryOfflineAllowed = false)
+                }
+                generation.value = confirmed
+                true
+            },
             now = { STAMP },
         )
+    }
 
     private fun currentForm(): PurchasePage.Form = viewModel.state.value.page as PurchasePage.Form
 
@@ -1922,7 +1932,7 @@ class PurchaseViewModelTest {
                         response.months.map { PurchasePeriod(it.month, response.refreshedAt, null) },
                     )
                 } else {
-                    PurchaseCachePosition()
+                    PurchaseCachePosition(generation = response.generation)
                 }
             val finances =
                 response.finances?.let {

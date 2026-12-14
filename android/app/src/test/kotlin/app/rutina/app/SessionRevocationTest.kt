@@ -18,6 +18,7 @@ import app.rutina.feature.auth.ui.AuthViewModel
 import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.purchases.data.PurchaseApi
 import app.rutina.feature.purchases.data.PurchaseCache
+import app.rutina.feature.purchases.data.PurchaseCacheException
 import app.rutina.feature.purchases.data.PurchaseCachePosition
 import app.rutina.feature.purchases.data.PurchaseMonthRange
 import app.rutina.feature.purchases.data.PurchaseOption
@@ -46,6 +47,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -164,7 +166,16 @@ class SessionRevocationTest {
                 }
             val cache = OfflineCache { assertTrue(auth.purchaseHomeAccess.value.blocked) }
             val purchases =
-                PurchaseRepository(remote, cache, auth::purchaseSession, auth::setOfflineAccess, { error(it) }, auth.purchaseHomeAccess)
+                PurchaseRepository(
+                    remote,
+                    cache,
+                    auth::purchaseSession,
+                    auth::setOfflineAccess,
+                    { error(it) },
+                    auth.purchaseHomeAccess,
+                    auth.homeGeneration,
+                    auth::confirmGeneration,
+                )
             val denied = PurchaseResult.Rejected(ErrorCode.PURCHASE_HOME_NOT_CONFIGURED)
             purchases.form { assertEquals(denied, it) }
             assertEquals(denied, purchases.issueSubmission(auth.purchaseHomeAccess.value))
@@ -176,7 +187,71 @@ class SessionRevocationTest {
             serverAvailable = true
             purchases.refresh(loadCached = false, onCached = {}) { assertTrue(it.result is PurchaseResult.Success) }
             assertEquals(PurchaseResult.Success(submission), purchases.issueSubmission(auth.purchaseHomeAccess.value))
-            assertEquals(LocalSession(ACCOUNT_ID, TOKEN, HOME_ID, offlineAllowed = true), sessionStore().read())
+            assertEquals(
+                LocalSession(ACCOUNT_ID, TOKEN, HOME_ID, offlineAllowed = true, generation = UUID(0, 2)),
+                sessionStore().read(),
+            )
+        }
+
+    @Test
+    fun purchaseExchangeClosesTasksBeforeItsCacheWriteAndAfterRestart() =
+        runTest {
+            val store = sessionStore()
+            allowOfflineReading(store)
+            val auth = authRepository(store)
+            val first = UUID(0, 1)
+            val second = UUID(0, 2)
+            val epoch = auth.purchaseHomeAccess.value.epoch
+            assertTrue(auth.confirmGeneration(checkNotNull(auth.purchaseSession()), epoch, first))
+            val current = checkNotNull(auth.purchaseSession())
+            assertTrue(auth.setTaskOfflineAccess(current, epoch, true))
+            assertTrue(auth.setOfflineAccess(current, true, auth.purchaseHomeAccess.value, includeCategories = true))
+            assertTrue(auth.allowOfflineFamily(current, epoch))
+            val api =
+                PurchaseApi(
+                    ApiClient("http://session.test") { error("Unexpected HTTP request") },
+                    auth::storedToken,
+                    auth::recheckSession,
+                    auth::rejectSession,
+                )
+            val remote =
+                object : PurchaseRemote by api {
+                    override suspend fun sync(sync: PurchaseSyncRequest): PurchaseResult<PurchaseSyncResponse> {
+                        val month = YearMonth.of(2026, 11)
+                        return PurchaseResult.Success(
+                            PurchaseSyncResponse(
+                                HOME_ID,
+                                month,
+                                second,
+                                0,
+                                checkNotNull(SNAPSHOT.refreshedAt),
+                                recentPurchaseMonths(month).map { PurchaseSyncMonth(it, true, emptyList(), emptyList()) },
+                            ),
+                        )
+                    }
+                }
+            val cache =
+                OfflineCache(SNAPSHOT.copy(position = SNAPSHOT.position.copy(generation = first))) {
+                    assertEquals(second, auth.homeGeneration.value)
+                    assertFalse(sessionStore().read().taskOfflineAllowed)
+                    throw PurchaseCacheException(IllegalStateException("test cache failure"))
+                }
+            val purchases =
+                PurchaseRepository(
+                    remote,
+                    cache,
+                    auth::purchaseSession,
+                    auth::setOfflineAccess,
+                    { assertTrue("operation=apply" in it) },
+                    auth.purchaseHomeAccess,
+                    auth.homeGeneration,
+                    auth::confirmGeneration,
+                )
+            purchases.refresh(loadCached = false, onCached = {}) { assertEquals(PurchaseResult.Unavailable, it.result) }
+            assertEquals(
+                LocalSession(ACCOUNT_ID, TOKEN, HOME_ID, generation = second),
+                authRepository(sessionStore()).purchaseSession(),
+            )
         }
 
     private suspend fun assertFormRevocation(
@@ -203,7 +278,16 @@ class SessionRevocationTest {
             }
         val cache = OfflineCache()
         val purchases =
-            PurchaseRepository(remote, cache, auth::purchaseSession, auth::setOfflineAccess, { error(it) }, auth.purchaseHomeAccess)
+            PurchaseRepository(
+                remote,
+                cache,
+                auth::purchaseSession,
+                auth::setOfflineAccess,
+                { error(it) },
+                auth.purchaseHomeAccess,
+                auth.homeGeneration,
+                auth::confirmGeneration,
+            )
         val purchaseUi = PurchaseViewModel(purchases, auth.sessionAccess).also { modelScopes += it.viewModelScope }
         purchaseUi.refresh()
         purchaseUi.state.first { it.refreshFailed }
@@ -283,11 +367,14 @@ class SessionRevocationTest {
     }
 
     private class OfflineCache(
+        initial: PurchaseSnapshot = SNAPSHOT,
         private val onApply: () -> Unit = { error("Unexpected cache replacement") },
     ) : PurchaseCache {
-        override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot = SNAPSHOT
+        private var current = initial
 
-        override suspend fun position(owner: PurchaseOwner): PurchaseCachePosition = SNAPSHOT.position
+        override suspend fun read(owner: PurchaseOwner): PurchaseSnapshot = current
+
+        override suspend fun position(owner: PurchaseOwner): PurchaseCachePosition = current.position
 
         override suspend fun viewed(
             owner: PurchaseOwner,
@@ -301,7 +388,10 @@ class SessionRevocationTest {
             viewedMonth: YearMonth?,
             now: Instant,
             viewedRange: PurchaseMonthRange?,
-        ): Unit = onApply()
+        ) {
+            onApply()
+            current = current.copy(position = current.position.copy(generation = response.generation))
+        }
 
         override suspend fun save(
             owner: PurchaseOwner,

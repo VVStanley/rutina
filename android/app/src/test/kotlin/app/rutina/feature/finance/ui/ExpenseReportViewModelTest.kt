@@ -295,6 +295,7 @@ class ExpenseReportViewModelTest {
         val family = Family()
         val access = MutableStateFlow(PurchaseHomeAccess())
         var session = LocalSession(1, "test-token", 1, offlineAllowed = true, categoryOfflineAllowed = true)
+        private val generation = MutableStateFlow<UUID?>(null)
         val repository =
             PurchaseRepository(
                 remote,
@@ -306,6 +307,14 @@ class ExpenseReportViewModelTest {
                 },
                 {},
                 access,
+                replacementGeneration = generation,
+                confirmGeneration = { _, _, confirmed ->
+                    if (cache.position(PurchaseOwner(1, 1)).generation != confirmed) {
+                        session = session.copy(offlineAllowed = false, categoryOfflineAllowed = false)
+                    }
+                    generation.value = confirmed
+                    true
+                },
                 now = { STAMP },
             )
 

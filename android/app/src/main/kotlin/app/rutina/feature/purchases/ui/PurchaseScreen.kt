@@ -64,6 +64,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Currency
+import java.util.UUID
 
 @Composable
 internal fun PurchaseScreen(
@@ -75,7 +76,7 @@ internal fun PurchaseScreen(
     refreshCategories: (() -> Unit)? = null,
     openSetup: (() -> Unit)? = null,
     openRefund: ((Purchase, PurchaseDetails?) -> Unit)? = null,
-    relatedTask: @Composable (Purchase, PurchaseDetails?) -> Unit = { _, _ -> },
+    relatedTask: @Composable (Purchase, PurchaseDetails?, UUID?) -> Unit = { _, _, _ -> },
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val page = state.page
@@ -159,7 +160,8 @@ internal fun PurchaseScreen(
 
             is PurchasePage.Detail -> {
                 val purchase = page.details?.purchase ?: page.cached ?: state.purchases.find { it.id == page.id }
-                PurchaseDetail(page, purchase, state.suspendedForm == null, viewModel, catalog, openRefund, relatedTask)
+                val generation = page.details?.generation ?: if (page.cached != null) page.cachedGeneration else state.syncGeneration
+                PurchaseDetail(page, purchase, generation, state.suspendedForm == null, viewModel, catalog, openRefund, relatedTask)
             }
         }
     }
@@ -614,11 +616,12 @@ internal fun OptionPicker(
 private fun PurchaseDetail(
     page: PurchasePage.Detail,
     cached: Purchase?,
+    generation: UUID?,
     canEdit: Boolean,
     viewModel: PurchaseViewModel,
     catalog: CategoryCatalog?,
     openRefund: ((Purchase, PurchaseDetails?) -> Unit)?,
-    relatedTask: @Composable (Purchase, PurchaseDetails?) -> Unit,
+    relatedTask: @Composable (Purchase, PurchaseDetails?, UUID?) -> Unit,
 ) {
     Column(
         modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
@@ -671,7 +674,7 @@ private fun PurchaseDetail(
                         Text(stringResource(if (cached.refundId != null) R.string.refund_title else R.string.refund_add))
                     }
                 }
-                if (cached != null && canEdit) relatedTask(cached, details)
+                if (cached != null && canEdit) relatedTask(cached, details, generation)
                 if (cached?.refundId != null) Text(stringResource(R.string.refund_purchase_locked))
                 PurchaseDetailActions(page, hasPurchase = cached != null, canEdit = canEdit, viewModel = viewModel)
             }

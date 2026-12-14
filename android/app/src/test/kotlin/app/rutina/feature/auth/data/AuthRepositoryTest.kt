@@ -25,6 +25,7 @@ import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
+import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -414,7 +415,7 @@ class AuthRepositoryTest {
         runTest {
             val store = createStore()
             store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
-            for ((version, value) in listOf(2 to 0, 2 to 1, 3 to 0, 3 to 1, 3 to 2)) {
+            for ((version, value) in listOf(2 to 0, 2 to 1, 3 to 0, 3 to 1, 3 to 2, 6 to 29)) {
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.ENCRYPT_MODE, checkNotNull(key))
                 val access = value.toByte()
@@ -437,8 +438,66 @@ class AuthRepositoryTest {
                     writer.write(cipher.doFinal(FIRST_TOKEN.toByteArray()))
                 }
                 val blocked = value == 2 || (version == 2 && value == 0)
-                assertEquals(LocalSession(ACCOUNT_ID, FIRST_TOKEN, HOME_ID, value == 1, blocked), createStore().read())
+                assertEquals(
+                    LocalSession(
+                        ACCOUNT_ID,
+                        FIRST_TOKEN,
+                        HOME_ID,
+                        offlineAllowed = value and 1 != 0,
+                        purchasesBlocked = blocked,
+                        familyOfflineAllowed = value and 4 != 0,
+                        categoryOfflineAllowed = value and 8 != 0,
+                        taskOfflineAllowed = value and 16 != 0,
+                    ),
+                    createStore().read(),
+                )
             }
+        }
+
+    @Test
+    fun replacementClosesAllCopiesAcrossRestartAndOnlyTheCurrentGenerationCanReopenThem() =
+        runTest {
+            val store = createStore()
+            store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
+            store.confirmHome(FIRST_TOKEN, ACCOUNT_ID, HOME_ID)
+            val first = UUID(0, 1)
+            val second = UUID(0, 2)
+            val auth = repository(store)
+            val epoch = auth.purchaseHomeAccess.value.epoch
+            assertTrue(auth.confirmGeneration(checkNotNull(auth.purchaseSession()), epoch, first))
+            val before = checkNotNull(auth.purchaseSession())
+            assertTrue(auth.setOfflineAccess(before, true, auth.purchaseHomeAccess.value, includeCategories = true))
+            assertTrue(auth.allowOfflineFamily(before, epoch))
+            assertTrue(auth.setTaskOfflineAccess(before, epoch, true))
+
+            assertTrue(auth.confirmGeneration(before, epoch, second))
+            assertEquals(second, auth.homeGeneration.value)
+            assertFalse(auth.confirmGeneration(before, epoch, first))
+            assertFalse(auth.setOfflineAccess(before, true, auth.purchaseHomeAccess.value, includeCategories = true))
+            assertFalse(auth.setTaskOfflineAccess(before, epoch, true))
+            assertFalse(auth.allowOfflineFamily(before, epoch))
+            val restarted = repository(createStore())
+            val current = checkNotNull(restarted.purchaseSession())
+            assertEquals(LocalSession(ACCOUNT_ID, FIRST_TOKEN, HOME_ID, generation = second), current)
+            assertEquals(second, restarted.homeGeneration.value)
+
+            assertTrue(restarted.setTaskOfflineAccess(current, restarted.purchaseHomeAccess.value.epoch, true))
+            assertEquals(current.copy(taskOfflineAllowed = true), createStore().read())
+        }
+
+    @Test
+    fun aDelayedGenerationReplyCannotChangeTheReplacementSession() =
+        runTest {
+            val store = createStore()
+            store.save(LoginResponse(ACCOUNT_ID, FIRST_TOKEN))
+            store.confirmHome(FIRST_TOKEN, ACCOUNT_ID, HOME_ID)
+            val auth = repository(store, login = success(NEW_TOKEN))
+            val previous = checkNotNull(auth.purchaseSession())
+            val epoch = auth.purchaseHomeAccess.value.epoch
+            assertEquals(AuthOutcome.SIGNED_IN, auth.signIn(EMAIL, PASSWORD))
+            assertTrue(store.confirmHome(NEW_TOKEN, ACCOUNT_ID, HOME_ID))
+            assertFalse(auth.confirmGeneration(previous, epoch, UUID(0, 1)))
+            assertEquals(LocalSession(ACCOUNT_ID, NEW_TOKEN, HOME_ID), auth.purchaseSession())
         }
 
     @Test
