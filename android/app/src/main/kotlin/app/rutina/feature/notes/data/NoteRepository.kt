@@ -28,6 +28,7 @@ internal class NoteRepository(
 ) {
     private val cache = database.notes()
     private val exchange = Mutex()
+    val homeGeneration get() = auth.homeGeneration.value
 
     private data class Access(
         val binding: LocalSession,

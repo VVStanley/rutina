@@ -149,10 +149,10 @@ class MainActivity : ComponentActivity() {
                 if (!notesOpen) calendarViewModel.refresh(calendarMonth)
                 noteViewModel.refresh()
             }
-            LaunchedEffect(showCalendar, calendarMonth, notesOpen) {
+            LaunchedEffect(showCalendar, calendarMonth, notesOpen, generation) {
                 if (showCalendar && !notesOpen) calendarViewModel.refresh(calendarMonth)
             }
-            LaunchedEffect(showCalendar, notesOpen) {
+            LaunchedEffect(showCalendar, notesOpen, generation) {
                 if (showCalendar) noteViewModel.refresh()
             }
             if (showCalendar) LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refreshCalendar() }

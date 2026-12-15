@@ -19,7 +19,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.UUID
 
-internal enum class NoteProblem { CONNECTION, UNKNOWN, CONFLICT, DELETED, UNVERIFIED }
+internal enum class NoteProblem { CONNECTION, UNKNOWN, CONFLICT, DELETED, UNVERIFIED, GENERATION_CHANGED }
 
 internal data class NoteEditor(
     val original: Note?,
@@ -28,6 +28,7 @@ internal data class NoteEditor(
 )
 
 internal data class NoteState(
+    val generation: UUID? = null,
     val list: NoteList? = null,
     val selected: Long? = null,
     val editor: NoteEditor? = null,
@@ -46,6 +47,7 @@ internal class NoteViewModel(
     var state by mutableStateOf(NoteState())
         private set
     private var refresh: Job? = null
+    private var refreshGeneration: UUID? = null
     private var operation: Job? = null
 
     fun reset() {
@@ -55,18 +57,57 @@ internal class NoteViewModel(
     }
 
     fun refresh() {
-        if (refresh?.isActive == true || state.writing) return
+        val generation = repository.homeGeneration
+        if (reconcileGeneration(generation)) operation?.cancel()
+        if (state.writing || (refresh?.isActive == true && refreshGeneration == generation)) return
+        refresh?.cancel()
+        refreshGeneration = generation
         refresh =
             viewModelScope.launch {
-                val previous = state.list?.generation
                 state = state.copy(loading = true)
-                val cached = repository.read()
-                state = state.copy(list = cached)
+                publishList(repository.read())
                 val online = repository.refresh()
-                val list = repository.read()
-                if (previous != null && previous != list?.generation) state = NoteState()
-                state = state.copy(list = list, loading = false, online = online)
+                publishList(repository.read())
+                state = state.copy(loading = false, online = online && state.list != null)
             }
+    }
+
+    private fun publishList(list: NoteList?) {
+        val generation = repository.homeGeneration
+        reconcileGeneration(generation)
+        state = state.copy(list = list?.takeIf { it.generation == generation })
+    }
+
+    private fun reconcileGeneration(generation: UUID?): Boolean {
+        if (generation == null || state.generation == generation) return false
+        if (state.generation == null) {
+            state = state.copy(generation = generation)
+            return false
+        }
+        val editor = state.editor
+        val draft =
+            editor?.let {
+                val original = it.original
+                if (original != null && it.draft == NoteDraft(original.text, original.date)) it.previousDraft else it.draft
+            }
+        val problem =
+            if (state.pending != null || (state.writing && state.problem != NoteProblem.CONFLICT) ||
+                state.problem == NoteProblem.UNVERIFIED
+            ) {
+                NoteProblem.UNVERIFIED
+            } else if (state.selected != null || editor != null) {
+                NoteProblem.GENERATION_CHANGED
+            } else {
+                null
+            }
+        state =
+            NoteState(
+                generation = generation,
+                editor = draft?.let { NoteEditor(null, it, editor.previousDraft?.takeUnless { previous -> previous == it }) },
+                problem = problem,
+                loading = state.loading,
+            )
+        return true
     }
 
     fun open(id: Long) {
@@ -107,15 +148,18 @@ internal class NoteViewModel(
         note: Note?,
         draft: NoteDraft?,
     ) {
-        if (state.writing || state.loading || state.pending != null ||
-            state.problem == NoteProblem.UNVERIFIED || state.problem == NoteProblem.CONFLICT
+        if (generation != state.generation || generation != repository.homeGeneration ||
+            state.writing || state.loading || state.pending != null ||
+            state.problem in setOf(NoteProblem.UNVERIFIED, NoteProblem.CONFLICT, NoteProblem.GENERATION_CHANGED)
         ) {
             return
         }
         state = state.copy(writing = true, problem = null)
         operation =
             viewModelScope.launch {
-                when (val result = repository.issue(generation)) {
+                val result = repository.issue(generation)
+                if (reconcileGeneration(repository.homeGeneration)) return@launch
+                when (result) {
                     is NoteResult.Success -> submit(NoteAction(generation, note, draft, result.value))
                     else -> state = state.copy(writing = false, problem = NoteProblem.CONNECTION)
                 }
@@ -124,18 +168,22 @@ internal class NoteViewModel(
 
     fun retry() {
         val action = state.pending ?: return
-        if (state.writing) return
+        if (state.writing || state.loading || action.generation != repository.homeGeneration) return
         state = state.copy(writing = true)
         operation = viewModelScope.launch { submit(action) }
     }
 
     private suspend fun submit(action: NoteAction) {
-        when (val result = repository.mutate(action)) {
+        val result = repository.mutate(action)
+        if (reconcileGeneration(repository.homeGeneration)) return
+        when (result) {
             is NoteResult.Success -> {
                 val online = repository.refresh()
+                val list = repository.read()
+                if (reconcileGeneration(repository.homeGeneration)) return
                 state =
                     state.copy(
-                        list = repository.read(),
+                        list = list?.takeIf { it.generation == state.generation },
                         selected = result.value.takeIf { online && action.draft != null },
                         editor = null,
                         pending = null,
@@ -177,11 +225,13 @@ internal class NoteViewModel(
 
     fun compare(generation: UUID) {
         val note = state.editor?.original ?: state.list?.entries?.firstOrNull { it.id == state.selected } ?: return
-        if (state.writing) return
+        if (state.writing || state.loading || generation != repository.homeGeneration) return
         state = state.copy(writing = true)
         operation =
             viewModelScope.launch {
-                when (val result = repository.details(note, generation)) {
+                val result = repository.details(note, generation)
+                if (reconcileGeneration(repository.homeGeneration)) return@launch
+                when (result) {
                     is NoteResult.Success -> {
                         state = state.copy(latest = result.value, writing = false)
                     }

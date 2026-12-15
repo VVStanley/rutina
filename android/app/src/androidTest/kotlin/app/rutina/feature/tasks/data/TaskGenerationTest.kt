@@ -9,8 +9,16 @@ import app.rutina.feature.auth.data.AuthRepository
 import app.rutina.feature.auth.data.LoginResponse
 import app.rutina.feature.auth.data.SessionStore
 import app.rutina.feature.auth.data.TOKEN_LENGTH
+import app.rutina.feature.calendar.ui.CalendarViewModel
+import app.rutina.feature.purchases.data.PurchaseApi
+import app.rutina.feature.purchases.data.PurchaseRepository
+import app.rutina.feature.purchases.data.RoomPurchaseCache
+import app.rutina.feature.purchases.data.recentPurchaseMonths
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -239,6 +247,80 @@ class TaskGenerationTest {
             assertTrue(checkNotNull(tasks.readCalendar(month)).tasks.isEmpty())
         }
 
+    @Test
+    fun calendarReloadsPurchasesWhenFollowingTaskResponseReplacesGeneration() =
+        runBlocking(Dispatchers.Main) {
+            val auth = signedIn()
+            val tasks = tasks(auth)
+            loadTasks(tasks)
+            val purchases =
+                PurchaseRepository(
+                    PurchaseApi(client(), auth::storedToken, auth::recheckSession, auth::rejectSession),
+                    RoomPurchaseCache(database, database.purchases()),
+                    auth::purchaseSession,
+                    { session, allowed, access -> auth.setOfflineAccess(session, allowed, access) },
+                    { error(it) },
+                    auth.purchaseHomeAccess,
+                    auth.homeGeneration,
+                    auth::confirmGeneration,
+                )
+            val model = CalendarViewModel(tasks, purchases)
+            val month = YearMonth.from(TODAY)
+            val purchaseMonths =
+                recentPurchaseMonths(month).joinToString {
+                    """{"month":"$it","full":true,"purchases":[],"removed_ids":[]}"""
+                }
+            val taskSnapshot =
+                JSONObject()
+                    .put("home_id", HOME)
+                    .put("generation", SECOND.toString())
+                    .put("revision", 1)
+                    .put("home_time_zone", "UTC")
+                    .put("digest", "a".repeat(64))
+                    .put("tasks", JSONArray().put(task(1, "Replacement task").put("planned_on", TODAY.toString())))
+            responses.add(purchaseCalendar(FIRST, month, purchaseMonths))
+            responses.add(Reply("/tasks/calendar/$month", taskSnapshot.toString()))
+            responses.add(purchaseCalendar(SECOND, month, purchaseMonths))
+            responses.add(Reply("/tasks/calendar/$month", taskSnapshot.toString()))
+            val updates = launch { auth.homeGeneration.collect { model.refresh(month) } }
+            try {
+                withTimeout(10000) {
+                    while (model.state.loading || model.state.tasks?.generation != SECOND ||
+                        model.state.purchases
+                            ?.position
+                            ?.generation != SECOND
+                    ) {
+                        delay(10)
+                    }
+                }
+                val state = model.state
+                assertTrue(state.tasks?.complete == true)
+                assertTrue(
+                    state.purchases
+                        ?.position
+                        ?.periods
+                        ?.any { it.month == month } == true,
+                )
+                assertFalse(state.failed)
+                assertTrue(responses.isEmpty())
+            } finally {
+                updates.cancel()
+                model.clear()
+            }
+        }
+
+    private fun purchaseCalendar(
+        generation: UUID,
+        month: YearMonth,
+        periods: String,
+    ) = Reply(
+        "/purchases/sync",
+        """
+        {"home_id":$HOME,"generation":"$generation","revision":1,"refreshed_at":"${month.atDay(14)}T12:00:00Z",
+        "current_month":"$month","months":[$periods],"plans":{"full":true,"purchases":[],"removed_ids":[]}}
+        """.trimIndent(),
+    )
+
     private suspend fun related(tasks: TaskRepository): RelatedTaskDetail {
         var detail: RelatedTaskDetail? = null
         tasks.relatedDetails(
@@ -282,37 +364,37 @@ class TaskGenerationTest {
         return auth(store)
     }
 
-    private fun tasks(auth: AuthRepository): TaskRepository {
-        val client =
-            ApiClient("http://local-test.invalid") { uri ->
-                val reply = checkNotNull(responses.poll()) { "Unexpected request to ${uri.path}" }
-                assertEquals(reply.path, uri.path)
-                object : HttpURLConnection(uri.toURL()) {
-                    override fun connect() = Unit
+    private fun client(): ApiClient =
+        ApiClient("http://local-test.invalid") { uri ->
+            val reply = checkNotNull(responses.poll()) { "Unexpected request to ${uri.path}" }
+            assertEquals(reply.path, uri.path)
+            object : HttpURLConnection(uri.toURL()) {
+                override fun connect() = Unit
 
-                    override fun disconnect() = Unit
+                override fun disconnect() = Unit
 
-                    override fun usingProxy() = false
+                override fun usingProxy() = false
 
-                    override fun getOutputStream() = ByteArrayOutputStream()
+                override fun getOutputStream() = ByteArrayOutputStream()
 
-                    override fun getResponseCode() = reply.status
+                override fun getResponseCode() = reply.status
 
-                    override fun getContentType() = "application/json"
+                override fun getContentType() = "application/json"
 
-                    override fun getInputStream() = reply.body.byteInputStream()
+                override fun getInputStream() = reply.body.byteInputStream()
 
-                    override fun getErrorStream() = reply.body.byteInputStream()
-                }
+                override fun getErrorStream() = reply.body.byteInputStream()
             }
-        return TaskRepository(
-            TaskApi(client, auth::rejectSession, auth::recheckSession),
+        }
+
+    private fun tasks(auth: AuthRepository): TaskRepository =
+        TaskRepository(
+            TaskApi(client(), auth::rejectSession, auth::recheckSession),
             auth,
             database,
             { cacheErrors++ },
             Clock.fixed(Instant.parse("2026-12-14T12:00:00Z"), ZoneOffset.UTC),
         )
-    }
 
     private fun exchange(
         generation: UUID,

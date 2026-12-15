@@ -365,4 +365,5 @@
     <string name="calendar_purchase_done">Purchased</string>
     <string name="note_review_list">Refresh and view notes</string>
     <string name="note_copy_draft">Create a new note from the draft</string>
+    <string name="note_generation_changed">Household data has changed. Reopen the note from the updated list.</string>
 </resources>

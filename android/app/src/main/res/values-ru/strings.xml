@@ -365,4 +365,5 @@
     <string name="calendar_purchase_done">Купленная покупка</string>
     <string name="note_review_list">Обновить и открыть список заметок</string>
     <string name="note_copy_draft">Создать новую заметку из черновика</string>
+    <string name="note_generation_changed">Данные дома изменились. Откройте заметку из обновлённого списка.</string>
 </resources>

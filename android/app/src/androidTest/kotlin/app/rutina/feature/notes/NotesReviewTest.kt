@@ -17,6 +17,7 @@ import app.rutina.feature.notes.ui.NoteViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
@@ -129,6 +130,110 @@ class NotesReviewTest {
             }
         }
 
+    @Test
+    fun temporaryRoomFailurePreservesOpenNoteAndOriginalCommandOrConflict() =
+        runBlocking(Dispatchers.Main) {
+            val model = NoteViewModel(repository())
+            try {
+                replies.add(exchange(1, true, "Original"))
+                model.refresh()
+                withTimeout(5000) { while (!model.state.online) delay(10) }
+                val note = checkNotNull(model.state.list).entries.single()
+                val draft = NoteDraft("Unsaved text", null)
+                for (problem in listOf(null, NoteProblem.UNKNOWN, NoteProblem.CONFLICT)) {
+                    model.open(note.id)
+                    model.edit(note)
+                    model.update(draft)
+                    if (problem != null) {
+                        replies.add(Reply("/purchases/submissions", """{"submission_id":"${UUID(0, 5)}"}""", 201))
+                        replies.add(
+                            if (problem == NoteProblem.UNKNOWN) {
+                                Reply("/notes/3/edit", "{}", 200)
+                            } else {
+                                Reply("/notes/3/edit", """{"code":"note_version_conflict"}""", 409)
+                            },
+                        )
+                        model.save(GENERATION)
+                        withTimeout(5000) { while (model.state.writing) delay(10) }
+                    }
+                    if (problem == NoteProblem.CONFLICT) {
+                        replies.add(Reply("/notes/3", """{"id":3,"version":2,"text":"Updated"}"""))
+                        model.compare(GENERATION)
+                        withTimeout(5000) { while (model.state.writing) delay(10) }
+                        assertEquals("Updated", model.state.latest?.text)
+                    }
+                    assertEquals(problem, model.state.problem)
+                    val before = model.state
+                    withContext(Dispatchers.IO) {
+                        database.openHelper.writableDatabase.execSQL("ALTER TABLE note_positions RENAME TO unavailable_positions")
+                    }
+                    model.refresh()
+                    withTimeout(5000) { while (model.state.loading) delay(10) }
+                    assertEquals(before.copy(list = null, online = false), model.state)
+                    withContext(Dispatchers.IO) {
+                        database.openHelper.writableDatabase.execSQL("ALTER TABLE unavailable_positions RENAME TO note_positions")
+                    }
+                    replies.add(exchange(1, false, "Original"))
+                    model.refresh()
+                    withTimeout(5000) { while (model.state.loading) delay(10) }
+                    assertEquals(before.copy(list = model.state.list), model.state)
+                    assertEquals(draft, model.state.editor?.draft)
+                    assertTrue(replies.isEmpty())
+                }
+            } finally {
+                model.reset()
+            }
+        }
+
+    @Test
+    fun replacementDetachesDraftAndPreventsRetryAgainstReusedNoteId() =
+        runBlocking(Dispatchers.Main) {
+            val model = NoteViewModel(repository())
+            try {
+                replies.add(exchange(1, true, "Original"))
+                model.refresh()
+                withTimeout(5000) { while (!model.state.online) delay(10) }
+                val note = checkNotNull(model.state.list).entries.single()
+                model.open(note.id)
+                model.edit(note)
+                val draft = NoteDraft("Unsaved text", null)
+                model.update(draft)
+                replies.add(Reply("/purchases/submissions", """{"submission_id":"${UUID(0, 5)}"}""", 201))
+                replies.add(Reply("/notes/3/edit", "{}", 200))
+                model.save(GENERATION)
+                withTimeout(5000) { while (model.state.writing) delay(10) }
+                assertEquals(NoteProblem.UNKNOWN, model.state.problem)
+
+                val replacement = UUID(0, 4)
+                replies.add(exchange(1, true, "Different note with the same ID", replacement))
+                model.refresh()
+                withTimeout(5000) { while (model.state.loading) delay(10) }
+                assertEquals(replacement, model.state.list?.generation)
+                assertEquals(NoteProblem.UNVERIFIED, model.state.problem)
+                assertNull(model.state.selected)
+                assertNull(model.state.pending)
+                assertNull(model.state.editor?.original)
+                assertEquals(draft, model.state.editor?.draft)
+                model.retry()
+                model.save(replacement)
+                assertTrue(replies.isEmpty())
+                assertFalse(model.state.writing)
+
+                val replacementNote = checkNotNull(model.state.list).entries.single()
+                model.open(replacementNote.id)
+                model.edit(replacementNote)
+                replies.add(exchange(1, true, "Another replacement", UUID(0, 6)))
+                model.refresh()
+                withTimeout(5000) { while (model.state.loading) delay(10) }
+                assertEquals(NoteProblem.GENERATION_CHANGED, model.state.problem)
+                assertNull(model.state.editor)
+                assertNull(model.state.selected)
+                assertTrue(replies.isEmpty())
+            } finally {
+                model.reset()
+            }
+        }
+
     private fun repository(): NoteRepository {
         val key = KeyGenerator.getInstance("AES").generateKey()
         val store = SessionStore(temporary.root.toPath().resolve("session"), { key }, { key }, { error("Unexpected key removal") })
@@ -165,12 +270,13 @@ class NotesReviewTest {
         revision: Int,
         snapshot: Boolean,
         text: String,
+        generation: UUID = GENERATION,
     ): Reply {
         val note = JSONObject().put("id", 3).put("version", revision).put("text", text)
         val body =
             JSONObject()
                 .put("home_id", 2)
-                .put("generation", GENERATION.toString())
+                .put("generation", generation.toString())
                 .put("revision", revision)
                 .put("snapshot", snapshot)
                 .put("notes", JSONArray().put(note))

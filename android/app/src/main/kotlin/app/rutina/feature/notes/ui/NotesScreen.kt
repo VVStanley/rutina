@@ -81,7 +81,7 @@ internal fun NotesScreen(
             editor != null && currentGeneration != null -> {
                 NoteForm(
                     editor,
-                    available && state.problem !in setOf(NoteProblem.CONFLICT, NoteProblem.DELETED, NoteProblem.UNVERIFIED),
+                    available && state.problem in setOf(null, NoteProblem.CONNECTION),
                     today,
                     model,
                 ) {
@@ -219,14 +219,18 @@ private fun NoteNotice(
                 NoteProblem.CONFLICT -> R.string.note_conflict
                 NoteProblem.DELETED -> R.string.note_deleted
                 NoteProblem.UNVERIFIED -> R.string.home_outcome_unknown
+                NoteProblem.GENERATION_CHANGED -> R.string.note_generation_changed
             },
         ),
     )
     if (state.pending != null) {
-        TextButton(onClick = model::retry, enabled = !state.writing) { Text(stringResource(R.string.purchase_check_result)) }
+        TextButton(
+            onClick = model::retry,
+            enabled = !state.writing && !state.loading,
+        ) { Text(stringResource(R.string.purchase_check_result)) }
     }
     if (problem == NoteProblem.CONFLICT && state.latest == null) {
-        TextButton(onClick = { model.compare(generation) }, enabled = !state.writing) {
+        TextButton(onClick = { model.compare(generation) }, enabled = !state.writing && !state.loading) {
             Text(stringResource(R.string.note_view_latest))
         }
     }
@@ -256,6 +260,11 @@ private fun NoteNotice(
     }
     if (problem == NoteProblem.DELETED && state.editor != null) {
         TextButton(onClick = model::copyToNew) { Text(stringResource(R.string.note_new)) }
+    }
+    if (problem == NoteProblem.GENERATION_CHANGED && state.editor != null) {
+        TextButton(onClick = model::copyToNew, enabled = state.online && !state.loading) {
+            Text(stringResource(R.string.note_copy_draft))
+        }
     }
 }
 

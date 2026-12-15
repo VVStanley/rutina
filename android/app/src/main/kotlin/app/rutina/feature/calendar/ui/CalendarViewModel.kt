@@ -16,6 +16,7 @@ import app.rutina.feature.tasks.data.TaskRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.time.YearMonth
+import java.util.UUID
 
 internal data class CalendarState(
     val month: YearMonth? = null,
@@ -32,6 +33,7 @@ internal class CalendarViewModel(
     var state by mutableStateOf(CalendarState())
         private set
     private var loading: Job? = null
+    private var loadingGeneration: UUID? = null
 
     fun clear() {
         loading?.cancel()
@@ -39,8 +41,10 @@ internal class CalendarViewModel(
     }
 
     fun refresh(month: YearMonth) {
-        if (state.month == month && loading?.isActive == true) return
+        val generation = tasks.replacementGeneration.value
+        if (state.month == month && loading?.isActive == true && loadingGeneration == generation) return
         loading?.cancel()
+        loadingGeneration = generation
         state = if (state.month == month) state.copy(loading = true) else CalendarState(month = month, loading = true)
         loading =
             viewModelScope.launch {
