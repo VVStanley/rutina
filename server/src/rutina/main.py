@@ -14,6 +14,8 @@ from rutina.features.finance.service import FinanceService
 from rutina.features.health.router import build_health_router
 from rutina.features.homes.router import build_home_router
 from rutina.features.homes.service import HomeService
+from rutina.features.notes.router import build_note_router
+from rutina.features.notes.service import NoteService
 from rutina.features.purchases.categories import CategoryService
 from rutina.features.purchases.category_router import build_category_router
 from rutina.features.purchases.router import build_purchase_router
@@ -45,5 +47,6 @@ def create_app(
     app.include_router(build_finance_router(FinanceService(engine, clock)))
     app.include_router(build_purchase_router(PurchaseService(engine, clock)))
     app.include_router(build_category_router(CategoryService(engine, clock)))
+    app.include_router(build_note_router(NoteService(engine, clock)))
     app.include_router(build_task_router(TaskService(engine, clock)))
     return app

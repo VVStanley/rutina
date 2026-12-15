@@ -15,6 +15,7 @@ from rutina.db.queries.tasks import (
     find_next_task,
     find_task,
     mark_task_change,
+    scheduled_tasks,
     task_changes,
     task_snapshot,
 )
@@ -30,6 +31,7 @@ from rutina.features.tasks.errors import TaskNotFoundError
 from rutina.features.tasks.models import Task
 from rutina.features.tasks.types import (
     PENDING_SCOPE,
+    ScheduledTasks,
     TaskCommand,
     TaskDraft,
     TaskItem,
@@ -244,6 +246,34 @@ class TaskService:
                     portions.append(portion)
             return TaskSync(
                 account.home_id, state.generation, state.revision, today, zone.key, portions
+            )
+
+    async def calendar(
+        self,
+        token: str | None,
+        month: date,
+        generation: UUID | None,
+        revision: int | None,
+        known_digest: str | None,
+    ) -> ScheduledTasks:
+        async with connect(self._sessions) as session, session.begin():
+            account, zone = await self._access(session, token, self._clock())
+            state = await lock_purchase_sync_state(session, account.home_id)
+            if generation == state.generation and revision == state.revision:
+                return ScheduledTasks(
+                    account.home_id, state.generation, state.revision, zone.key, None, known_digest
+                )
+            rows = await scheduled_tasks(session, account.home_id, month)
+            tasks = [task_item(row, name) for row, name in rows]
+            digest = sha256(repr(tasks).encode()).hexdigest()
+            unchanged = generation == state.generation and digest == known_digest
+            return ScheduledTasks(
+                account.home_id,
+                state.generation,
+                state.revision,
+                zone.key,
+                None if unchanged else tasks,
+                digest,
             )
 
     async def details(self, token: str | None, task_id: int, generation: UUID) -> TaskItem:

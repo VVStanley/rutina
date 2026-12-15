@@ -17,6 +17,8 @@ import java.time.YearMonth
 import java.time.ZoneId
 import java.util.UUID
 
+private val CALENDAR_DIGEST = Regex("[a-f0-9]{64}")
+
 internal const val PENDING_TASKS = "pending"
 
 internal data class TaskFields(
@@ -47,6 +49,15 @@ internal data class TaskPortion(
     val snapshot: Boolean,
     val tasks: List<TaskRecord>,
     val removedIds: List<Long>,
+)
+
+internal data class CalendarTasksExchange(
+    val homeId: Long,
+    val generation: UUID,
+    val revision: Long,
+    val homeZone: ZoneId,
+    val tasks: List<TaskRecord>?,
+    val digest: String?,
 )
 
 internal data class TaskExchange(
@@ -111,6 +122,38 @@ internal class TaskApi(
                 .put("archive_month", archive?.atDay(1)?.toString())
                 .put("cursors", JSONArray(cursors.map { JSONObject().put("scope", it.scope).put("revision", it.revision) }))
         return request(token, "/tasks/sync", body, parse = ::parseExchange)
+    }
+
+    suspend fun calendar(
+        token: String,
+        month: YearMonth,
+        saved: CalendarTaskMonth?,
+    ): TaskResult<CalendarTasksExchange> {
+        val cursor =
+            saved
+                ?.let {
+                    val position = it.position
+                    val digest = it.digest?.let { value -> "&digest=$value" }.orEmpty()
+                    "?generation=${position.generation}&revision=${position.revision}$digest"
+                }.orEmpty()
+        return request(token, "/tasks/calendar/$month$cursor") { body ->
+            val rows = body.optJSONArray("tasks")
+            if (!body.has("tasks") || (rows == null && !body.isNull("tasks"))) return@request null
+            CalendarTasksExchange(
+                body.readId("home_id") ?: return@request null,
+                UUID.fromString(body.opt("generation") as? String ?: return@request null),
+                body.readInteger("revision")?.takeIf { it >= 0 } ?: return@request null,
+                ZoneId.of(body.opt("home_time_zone") as? String ?: return@request null),
+                rows?.let {
+                    List(it.length()) { index ->
+                        val record = parseTask(it.optJSONObject(index) ?: return@request null) ?: return@request null
+                        if (record.fields.plannedOn?.let(YearMonth::from) != month) return@request null
+                        record
+                    }
+                },
+                (body.opt("digest") as? String)?.takeIf { CALENDAR_DIGEST.matches(it) },
+            )
+        }
     }
 
     suspend fun details(

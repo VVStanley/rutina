@@ -59,6 +59,7 @@ class Task(Base):
         CheckConstraint("repeat IS NULL OR planned_on IS NOT NULL", name="ck_tasks_repeat_date"),
         CheckConstraint("previous_task_id <> id", name="ck_tasks_previous_distinct"),
         Index("ix_tasks_home_completed", "home_id", "completed_on"),
+        Index("ix_tasks_home_planned", "home_id", "planned_on"),
         Index("ix_tasks_home_recipient", "home_id", "recipient_id"),
     )
 

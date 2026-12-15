@@ -10,6 +10,8 @@ import app.rutina.feature.auth.data.AuthRepository
 import app.rutina.feature.auth.data.SessionStore
 import app.rutina.feature.home.data.HomeApi
 import app.rutina.feature.home.data.HomeRepository
+import app.rutina.feature.notes.data.NoteApi
+import app.rutina.feature.notes.data.NoteRepository
 import app.rutina.feature.purchases.data.CategoryRepository
 import app.rutina.feature.purchases.data.PurchaseApi
 import app.rutina.feature.purchases.data.PurchaseRepository
@@ -58,6 +60,9 @@ class RutinaApplication : Application() {
             replacementGeneration = auth.homeGeneration,
             confirmGeneration = auth::confirmGeneration,
         )
+    }
+    internal val notes by lazy {
+        NoteRepository(NoteApi(api, auth::rejectSession, auth::recheckSession), auth, database)
     }
     internal val tasks by lazy {
         TaskRepository(

@@ -68,13 +68,21 @@ internal fun TaskScreen(
     cards: List<FamilyCard>,
     canDelete: Boolean,
     linkedPurchases: @Composable (TaskRecord, Boolean) -> Unit = { _, _ -> },
+    fromCalendar: Boolean = false,
     goHome: () -> Unit,
 ) {
-    val back = { if (!viewModel.closeLayer()) goHome() }
+    val back = {
+        if (fromCalendar && state.editor == null && state.pending == null && !state.saving) {
+            viewModel.close()
+            goHome()
+        } else if (!viewModel.closeLayer()) {
+            goHome()
+        }
+    }
     BackHandler(onBack = back)
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (state.editor != null || state.selected != null) {
+            if (state.editor != null || state.selected != null || fromCalendar) {
                 TextButton(onClick = back, enabled = !state.saving) { Text(stringResource(R.string.task_back)) }
             }
             val title =

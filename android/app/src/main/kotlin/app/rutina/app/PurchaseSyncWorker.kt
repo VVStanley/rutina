@@ -24,7 +24,8 @@ internal class PurchaseSyncWorker(
         if (app.purchaseScreenVisible) return Result.success()
         val retryPurchases = app.purchases.retryBackgroundRefresh()
         val retryTasks = app.tasks.refreshInBackground()
-        return if (retryPurchases || retryTasks) Result.retry() else Result.success()
+        val retryNotes = app.notes.retryBackgroundRefresh()
+        return if (retryPurchases || retryTasks || retryNotes) Result.retry() else Result.success()
     }
 }
 

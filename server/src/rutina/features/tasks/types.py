@@ -112,3 +112,13 @@ class TaskSync:
     today: date
     home_time_zone: str
     portions: list[TaskPortion]
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduledTasks:
+    home_id: int
+    generation: UUID
+    revision: int
+    home_time_zone: str
+    tasks: list[TaskItem] | None
+    digest: str | None

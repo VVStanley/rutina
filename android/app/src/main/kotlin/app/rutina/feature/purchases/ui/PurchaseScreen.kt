@@ -77,15 +77,31 @@ internal fun PurchaseScreen(
     openSetup: (() -> Unit)? = null,
     openRefund: ((Purchase, PurchaseDetails?) -> Unit)? = null,
     relatedTask: @Composable (Purchase, PurchaseDetails?, UUID?) -> Unit = { _, _, _ -> },
+    returnToCalendar: (() -> Unit)? = null,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val page = state.page
     val back: (() -> Unit)? =
         when (page) {
-            PurchasePage.Home -> null
-            PurchasePage.List -> viewModel::backFromList
-            is PurchasePage.Form -> if (page.submitting) null else viewModel::closeForm
-            is PurchasePage.Detail -> if (page.deletion is Deletion.Submitting) null else viewModel::closeDetail
+            PurchasePage.Home -> {
+                null
+            }
+
+            PurchasePage.List -> {
+                viewModel::backFromList
+            }
+
+            is PurchasePage.Form -> {
+                if (page.submitting) null else viewModel::closeForm
+            }
+
+            is PurchasePage.Detail -> {
+                if (page.deletion is Deletion.Submitting) {
+                    null
+                } else {
+                    returnToCalendar ?: viewModel::closeDetail
+                }
+            }
         }
     BackHandler(enabled = page != PurchasePage.Home) { back?.invoke() }
 

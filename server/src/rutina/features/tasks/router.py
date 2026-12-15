@@ -8,6 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from rutina.features.purchases.router import Credentials, PurchaseId, token_from
 from rutina.features.purchases.schemas import (
     CalendarDate,
+    LinkDigest,
+    MonthValue,
     PositiveId,
     PurchaseComment,
     PurchaseName,
@@ -109,6 +111,15 @@ class SyncView(BaseModel):
     portions: list[PortionView]
 
 
+class CalendarView(BaseModel):
+    home_id: int
+    generation: UUID
+    revision: int
+    home_time_zone: str
+    tasks: list[TaskView] | None
+    digest: str | None
+
+
 class MutationInput(BaseModel):
     submission_id: UUID
     generation: UUID
@@ -191,6 +202,33 @@ def build_task_router(service: TaskService) -> APIRouter:
             today=result.today,
             home_time_zone=result.home_time_zone,
             portions=[PortionView.from_portion(portion) for portion in result.portions],
+        )
+
+    @router.get("/calendar/{month}")
+    async def calendar(
+        month: MonthValue,
+        credentials: Credentials,
+        response: Response,
+        generation: UUID | None = None,
+        revision: Annotated[int | None, Field(ge=0)] = None,
+        digest: LinkDigest | None = None,
+    ) -> CalendarView:
+        result = await service.calendar(
+            token_from(credentials, response),
+            date.fromisoformat(f"{month}-01"),
+            generation,
+            revision,
+            digest,
+        )
+        return CalendarView(
+            home_id=result.home_id,
+            generation=result.generation,
+            revision=result.revision,
+            home_time_zone=result.home_time_zone,
+            digest=result.digest,
+            tasks=[TaskView.from_item(task) for task in result.tasks]
+            if result.tasks is not None
+            else None,
         )
 
     @router.get("/{task_id}")

@@ -32,6 +32,8 @@ class ErrorCode(StrEnum):
     PURCHASE_DELETE_FORBIDDEN = "purchase_delete_forbidden"
     INCOME_NOT_FOUND = "income_not_found"
     FINANCE_VERSION_CONFLICT = "finance_version_conflict"
+    NOTE_NOT_FOUND = "note_not_found"
+    NOTE_VERSION_CONFLICT = "note_version_conflict"
     TASK_NOT_FOUND = "task_not_found"
     TASK_VERSION_CONFLICT = "task_version_conflict"
     TASK_RECIPIENT_UNAVAILABLE = "task_recipient_unavailable"

@@ -5,6 +5,7 @@ from datetime import date
 from sqlalchemy import and_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from rutina.features.homes.models import FamilyCard
 from rutina.features.tasks.models import Task, TaskSyncChange
@@ -41,6 +42,19 @@ async def task_snapshot(
         end = start.replace(day=monthrange(start.year, start.month)[1])
         condition = Task.completed_on.between(start, end)
 
+    return await task_rows(session, home_id, condition)
+
+
+async def scheduled_tasks(
+    session: AsyncSession, home_id: int, month: date
+) -> Sequence[tuple[Task, str | None]]:
+    end = month.replace(day=monthrange(month.year, month.month)[1])
+    return await task_rows(session, home_id, Task.planned_on.between(month, end))
+
+
+async def task_rows(
+    session: AsyncSession, home_id: int, condition: ColumnElement[bool]
+) -> Sequence[tuple[Task, str | None]]:
     query = (
         select(Task, FamilyCard.name)
         .outerjoin(

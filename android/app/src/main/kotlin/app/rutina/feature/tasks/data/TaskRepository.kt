@@ -29,9 +29,18 @@ internal data class TaskList(
     val updatedAt: Instant,
 )
 
+internal data class CalendarTasks(
+    val tasks: List<TaskRecord>,
+    val generation: UUID,
+    val homeZone: ZoneId,
+    val complete: Boolean,
+    val updatedAt: Instant,
+)
+
 internal data class RelatedTaskTarget(
     val id: Long,
     val generation: UUID,
+    val calendarFallback: TaskRecord? = null,
 )
 
 internal data class RelatedTaskDetail(
@@ -57,6 +66,7 @@ internal class TaskRepository(
     private val clock: Clock = Clock.systemUTC(),
 ) {
     private val cache = database.tasks()
+    private val calendar = database.calendarTasks()
     private val exchange = Mutex()
     val replacementGeneration = auth.homeGeneration
     val sessionAccess = auth.sessionAccess
@@ -110,6 +120,125 @@ internal class TaskRepository(
             result?.takeIf { isCurrent(access) && isCurrentGeneration(it.generation) }
         }
 
+    suspend fun readCalendar(month: YearMonth): CalendarTasks? =
+        withCache(null) {
+            val access = access() ?: return@withCache null
+            if (!access.binding.taskOfflineAllowed) return@withCache null
+            val scope = month.atDay(1).toString()
+            val list =
+                database.withTransaction {
+                    val saved = calendar.months(access.account, access.home).find { it.position.scope == scope }
+                    if (saved == null) {
+                        return@withTransaction calendarFromTaskCache(access, month)
+                    }
+                    val position = saved.position
+                    val generation = UUID.fromString(position.generation)
+                    if (!isCurrentGeneration(generation)) return@withTransaction calendarFromTaskCache(access, month)
+                    val zone = ZoneId.of(position.homeZone)
+                    val now = clock.millis()
+                    val retained = isRetained(position, now)
+                    val firstRecentDay = YearMonth.now(clock.withZone(zone)).minusMonths(2).atDay(1)
+                    val records = calendar.tasks(access.account, access.home, scope).map { it.task.record() }
+                    val visible = if (retained) records else records.filter { it.completedOn == null || it.completedOn >= firstRecentDay }
+                    val full = saved.complete && (retained || (month.atDay(1) >= firstRecentDay && visible.size == records.size))
+                    if (full) calendar.save(saved.copy(position = position.copy(lastViewedAt = now)))
+                    CalendarTasks(visible, generation, zone, full, Instant.ofEpochMilli(position.updatedAt))
+                }
+            list?.takeIf { isCurrent(access) && isCurrentGeneration(it.generation) }
+        }
+
+    private suspend fun calendarFromTaskCache(
+        access: TaskAccess,
+        month: YearMonth,
+    ): CalendarTasks? {
+        val positions = cache.positions(access.account, access.home)
+        val pending = positions.firstOrNull { it.scope == PENDING_TASKS } ?: return null
+        val generation = UUID.fromString(pending.generation)
+        if (!isCurrentGeneration(generation)) return null
+        val zone = ZoneId.of(pending.homeZone)
+        val recent = recentScopes(LocalDate.now(clock.withZone(zone)))
+        val now = clock.millis()
+        val scopes =
+            positions
+                .filter {
+                    it.generation == pending.generation && (it.scope == PENDING_TASKS || it.scope in recent || isRetained(it, now))
+                }.map(TaskPosition::scope)
+                .toSet()
+        val records =
+            cache
+                .tasks(access.account, access.home, scopes)
+                .map(CachedTask::record)
+                .filter { it.fields.plannedOn?.let(YearMonth::from) == month }
+        return CalendarTasks(records, generation, zone, complete = false, Instant.ofEpochMilli(pending.updatedAt))
+    }
+
+    suspend fun refreshCalendar(month: YearMonth): Boolean =
+        exchange.withLock {
+            withCache(false) {
+                val access = access() ?: return@withCache false
+                val scope = month.atDay(1).toString()
+                val now = clock.millis()
+                val months = calendar.months(access.account, access.home)
+                val cursor =
+                    months
+                        .find {
+                            it.position.scope == scope && it.complete && isRetained(it.position, now) &&
+                                it.position.generation == access.binding.generation?.toString() && access.binding.taskOfflineAllowed
+                        }
+                val response = (api.calendar(access.token, month, cursor) as? TaskResult.Success)?.value ?: return@withCache false
+                if (response.homeId != access.home || !isCurrent(access) ||
+                    (
+                        response.tasks == null &&
+                            !matchesCalendarCursor(cursor, response)
+                    )
+                ) {
+                    return@withCache false
+                }
+                if (!auth.confirmGeneration(access.binding, access.epoch, response.generation)) return@withCache false
+                val generation = response.generation.toString()
+                val firstRecent =
+                    YearMonth
+                        .now(clock.withZone(response.homeZone))
+                        .minusMonths(2)
+                        .atDay(1)
+                        .toString()
+                database.withTransaction {
+                    for (saved in months) {
+                        val position = saved.position
+                        if (position.generation != generation) {
+                            calendar.clear(access.account, access.home, position.scope)
+                            calendar.removeMonth(access.account, access.home, position.scope)
+                        } else if (position.scope != scope && !isRetained(position, now)) {
+                            val expired = calendar.expireCompleted(access.account, access.home, position.scope, firstRecent)
+                            if (expired > 0 || position.scope < firstRecent) calendar.save(saved.copy(complete = false))
+                        }
+                    }
+                    response.tasks?.let { records ->
+                        calendar.clear(access.account, access.home, scope)
+                        calendar.save(records.map { CachedCalendarTask(it.cached(access.account, access.home, scope)) })
+                    }
+                    calendar.save(
+                        CalendarTaskMonth(
+                            TaskPosition(access.account, access.home, scope, generation, response.revision, response.homeZone.id, now, now),
+                            complete = true,
+                            digest = response.digest,
+                        ),
+                    )
+                }
+                isCurrent(access) &&
+                    auth.setTaskOfflineAccess(access.binding.copy(generation = response.generation), access.epoch, true)
+            }
+        }
+
+    private fun matchesCalendarCursor(
+        cursor: CalendarTaskMonth?,
+        response: CalendarTasksExchange,
+    ): Boolean {
+        val position = cursor?.position ?: return false
+        if (position.generation != response.generation.toString() || response.revision < position.revision) return false
+        return position.revision == response.revision || (cursor.digest != null && cursor.digest == response.digest)
+    }
+
     suspend fun refresh(
         today: LocalDate,
         month: YearMonth?,
@@ -157,7 +286,9 @@ internal class TaskRepository(
             onResult(RelatedTaskDetail(null, online = false))
             return
         }
-        val cached = cachedDetail(access, target.id, target.generation)
+        val stored = cachedDetail(access, target.id, target.generation)
+        val fallbackRecord = target.calendarFallback?.takeIf { access.binding.taskOfflineAllowed }
+        val cached = listOfNotNull(stored, fallbackRecord).maxByOrNull(TaskRecord::version)
         if (cached != null) onCached(cached)
         val details = api.details(access.token, target.id, target.generation)
         val record = (details as? TaskResult.Success)?.value
@@ -329,6 +460,7 @@ internal class TaskRepository(
         now: Long,
         viewedMonth: YearMonth?,
     ) = database.withTransaction {
+        reconcileCalendar(access, response, now)
         val retainedScopes = retained.associateBy(TaskPosition::scope)
         val kept = response.portions.map(TaskPortion::scope).toSet()
         val generation = response.generation.toString()
@@ -363,6 +495,69 @@ internal class TaskRepository(
                 )
             },
         )
+    }
+
+    private suspend fun reconcileCalendar(
+        access: TaskAccess,
+        response: TaskExchange,
+        now: Long,
+    ) {
+        val generation = response.generation.toString()
+        val records = response.portions.flatMap(TaskPortion::tasks).associateBy(TaskRecord::id)
+        val plannedByMonth = records.values.filter { it.fields.plannedOn != null }.groupBy { taskScope(it.fields.plannedOn) }
+        val removedByScope =
+            response.portions.filter { it.removedIds.isNotEmpty() }.associate { portion ->
+                portion.scope to portion.removedIds.toSet()
+            }
+        val unresolvedRemoval = removedByScope.values.any { ids -> ids.any { it !in records } }
+        val snapshots =
+            response.portions
+                .filter(TaskPortion::snapshot)
+                .map(TaskPortion::scope)
+                .toSet()
+        val firstRecent = recentScopes(response.today).min()
+        for (saved in calendar.months(access.account, access.home)) {
+            val position = saved.position
+            val scope = position.scope
+            if (position.generation != generation) {
+                calendar.clear(access.account, access.home, scope)
+                calendar.removeMonth(access.account, access.home, scope)
+                continue
+            }
+            val expired = !isRetained(position, now) && calendar.expireCompleted(access.account, access.home, scope, firstRecent) > 0
+            val hasNewerCalendar = position.revision > response.revision || (position.revision == response.revision && saved.complete)
+            if (hasNewerCalendar || (records.isEmpty() && removedByScope.isEmpty() && snapshots.isEmpty())) {
+                if (expired) calendar.save(saved.copy(complete = false, digest = null))
+                continue
+            }
+            val previous = calendar.tasks(access.account, access.home, scope).associateBy { it.task.id }
+            val updates =
+                plannedByMonth[scope]
+                    .orEmpty()
+                    .map { record ->
+                        CachedCalendarTask(record.cached(access.account, access.home, scope))
+                    }.filter {
+                        val prior = previous[it.task.id]
+                        prior != it && (prior == null || prior.task.version <= it.task.version)
+                    }
+            val removedHere =
+                previous.values
+                    .filter { cached ->
+                        val task = cached.task
+                        val updated = records[task.id]
+                        if (updated != null) {
+                            updated.version >= task.version && updated.fields.plannedOn?.let(::taskScope) != scope
+                        } else {
+                            val normalScope = taskScope(task.completedOn?.let(LocalDate::parse))
+                            normalScope in snapshots || removedByScope[normalScope]?.contains(task.id) == true
+                        }
+                    }.map { it.task.id }
+            if (updates.isNotEmpty() || removedHere.isNotEmpty() || expired || unresolvedRemoval) {
+                removedHere.chunked(500).forEach { calendar.removeTasks(access.account, access.home, scope, it) }
+                calendar.save(updates)
+                calendar.save(saved.copy(position = position.copy(revision = response.revision), complete = false, digest = null))
+            }
+        }
     }
 
     private suspend fun access(): TaskAccess? {

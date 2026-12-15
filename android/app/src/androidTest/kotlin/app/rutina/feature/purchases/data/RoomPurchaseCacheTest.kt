@@ -15,8 +15,11 @@ import app.rutina.feature.finance.data.IncomeMonth
 import app.rutina.feature.finance.data.Refund
 import app.rutina.feature.finance.data.RefundMonth
 import app.rutina.feature.finance.data.report
+import app.rutina.feature.notes.data.CachedNote
+import app.rutina.feature.tasks.data.CalendarTaskMonth
 import app.rutina.feature.tasks.data.PENDING_TASKS
 import app.rutina.feature.tasks.data.TaskFields
+import app.rutina.feature.tasks.data.TaskPosition
 import app.rutina.feature.tasks.data.TaskPriority
 import app.rutina.feature.tasks.data.TaskRecord
 import app.rutina.feature.tasks.data.TaskRepeat
@@ -693,6 +696,7 @@ class RoomPurchaseCacheTest {
 
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removeCalendarTables(legacy)
                 legacy.execSQL("ALTER TABLE task_purchase_views DROP COLUMN digest")
                 legacy.version = 13
             }
@@ -723,7 +727,54 @@ class RoomPurchaseCacheTest {
             assertNull(cache.taskPurchases(OWNER, 42, STAMP))
         }
 
+    @Test
+    fun migrationFromFourteenKeepsLinkedPurchasesAndOpensNewNotesCache() =
+        runBlocking(Dispatchers.IO) {
+            val linked = ITEM.copy(taskId = 42)
+            cache.apply(OWNER, snapshot(listOf(linked)), null, STAMP)
+            val old = cache.read(OWNER)
+            database.close()
+            context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removeCalendarTables(legacy)
+                legacy.version = 14
+            }
+            openDatabase()
+            assertEquals(old, cache.read(OWNER))
+            val entry = CachedNote(OWNER.accountId, OWNER.homeId, 7, 1, "Размер полки", null, "Алексей")
+            database.notes().write(listOf(entry))
+            database.close()
+            openDatabase()
+            assertEquals(listOf(entry), database.notes().read(OWNER.accountId, OWNER.homeId))
+            assertTrue(database.notes().read(OWNER.accountId + 1, OWNER.homeId).isEmpty())
+        }
+
+    @Test
+    fun migrationFromFifteenPreservesCalendarCoverageWithoutRequiringADigest() =
+        runBlocking(Dispatchers.IO) {
+            val month =
+                CalendarTaskMonth(
+                    TaskPosition(OWNER.accountId, OWNER.homeId, CURRENT.atDay(1).toString(), UUID(0, 1).toString(), 12, "UTC", 30, 30),
+                    complete = true,
+                )
+            database.calendarTasks().save(month)
+            database.close()
+            context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                legacy.execSQL("ALTER TABLE calendar_task_months DROP COLUMN digest")
+                legacy.version = 15
+            }
+            openDatabase()
+            assertEquals(listOf(month), database.calendarTasks().months(OWNER.accountId, OWNER.homeId))
+        }
+
+    private fun removeCalendarTables(database: SQLiteDatabase) {
+        database.execSQL("DROP TABLE cached_notes")
+        database.execSQL("DROP TABLE note_positions")
+        database.execSQL("DROP TABLE calendar_tasks")
+        database.execSQL("DROP TABLE calendar_task_months")
+    }
+
     private fun removePurchaseLinks(database: SQLiteDatabase) {
+        removeCalendarTables(database)
         database.execSQL("DROP TABLE task_purchase_views")
         database.execSQL("ALTER TABLE cached_purchases DROP COLUMN task_id")
         database.execSQL("ALTER TABLE cached_purchases DROP COLUMN linked_viewed_at")

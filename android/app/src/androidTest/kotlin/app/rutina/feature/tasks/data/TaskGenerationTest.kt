@@ -179,6 +179,66 @@ class TaskGenerationTest {
             assertTrue(responses.isEmpty())
         }
 
+    @Test
+    fun regularTaskExchangeUpdatesAnAlreadyDownloadedCalendarAndInvalidatesItsDigest() =
+        runBlocking(Dispatchers.IO) {
+            val tasks = tasks(signedIn())
+            val month = YearMonth.from(TODAY)
+            val original = task(1, "Calendar task").put("planned_on", TODAY.toString())
+            val snapshot =
+                JSONObject()
+                    .put("home_id", HOME)
+                    .put("generation", FIRST.toString())
+                    .put("revision", 1)
+                    .put("home_time_zone", "UTC")
+                    .put("digest", "a".repeat(64))
+                    .put("tasks", JSONArray().put(original))
+            responses.add(Reply("/tasks/calendar/$month", snapshot.toString()))
+            assertTrue(tasks.refreshCalendar(month))
+            assertTrue(checkNotNull(tasks.readCalendar(month)).complete)
+
+            snapshot.put("revision", 2).put("tasks", JSONObject.NULL)
+            responses.add(Reply("/tasks/calendar/$month", snapshot.toString()))
+            assertTrue(tasks.refreshCalendar(month))
+            assertEquals(
+                TODAY,
+                tasks
+                    .readCalendar(month)
+                    ?.tasks
+                    ?.single()
+                    ?.fields
+                    ?.plannedOn,
+            )
+
+            val moved = TODAY.plusDays(1)
+            val updated = task(1, "Calendar task").put("version", 2).put("planned_on", moved.toString())
+            val regular = JSONObject(exchange(FIRST).body).put("revision", 3)
+            regular.getJSONArray("portions").put(0, portion(PENDING_TASKS, JSONArray().put(updated)))
+            responses.add(Reply("/tasks/sync", regular.toString()))
+            assertEquals(TaskResult.Success(Unit), tasks.refresh(TODAY, null))
+            val local = checkNotNull(tasks.readCalendar(month))
+            assertFalse(local.complete)
+            assertEquals(
+                moved,
+                local.tasks
+                    .single()
+                    .fields.plannedOn,
+            )
+            assertNull(
+                database
+                    .calendarTasks()
+                    .months(ACCOUNT, HOME)
+                    .single()
+                    .digest,
+            )
+
+            val deletion = JSONObject(exchange(FIRST).body).put("revision", 4)
+            deletion.getJSONArray("portions").put(0, portion(PENDING_TASKS, JSONArray()))
+            responses.add(Reply("/tasks/sync", deletion.toString()))
+            assertEquals(TaskResult.Success(Unit), tasks.refresh(TODAY, null))
+            assertTrue(checkNotNull(tasks.readCalendar(month)).tasks.isEmpty())
+        }
+
     private suspend fun related(tasks: TaskRepository): RelatedTaskDetail {
         var detail: RelatedTaskDetail? = null
         tasks.relatedDetails(

@@ -12,6 +12,9 @@ import app.rutina.feature.finance.data.FinanceOperationRow
 import app.rutina.feature.finance.data.RefundRow
 import app.rutina.feature.home.data.CachedFamilyCard
 import app.rutina.feature.home.data.HomeCache
+import app.rutina.feature.notes.data.CachedNote
+import app.rutina.feature.notes.data.NoteCache
+import app.rutina.feature.notes.data.NotePosition
 import app.rutina.feature.purchases.data.CachedCategory
 import app.rutina.feature.purchases.data.CachedPurchase
 import app.rutina.feature.purchases.data.CategoryCache
@@ -21,7 +24,10 @@ import app.rutina.feature.purchases.data.PurchaseCacheUpdate
 import app.rutina.feature.purchases.data.PurchasePeriodRow
 import app.rutina.feature.purchases.data.PurchaseSyncPositionRow
 import app.rutina.feature.purchases.data.TaskPurchaseView
+import app.rutina.feature.tasks.data.CachedCalendarTask
 import app.rutina.feature.tasks.data.CachedTask
+import app.rutina.feature.tasks.data.CalendarTaskCache
+import app.rutina.feature.tasks.data.CalendarTaskMonth
 import app.rutina.feature.tasks.data.TaskCache
 import app.rutina.feature.tasks.data.TaskPosition
 
@@ -31,8 +37,9 @@ import app.rutina.feature.tasks.data.TaskPosition
         CachedFamilyCard::class, CachedCategory::class, CategorySyncPosition::class,
         FinanceBalanceRow::class, FinanceOperationRow::class, RefundRow::class,
         CachedTask::class, TaskPosition::class, TaskPurchaseView::class,
+        CachedNote::class, NotePosition::class, CachedCalendarTask::class, CalendarTaskMonth::class,
     ],
-    version = 14,
+    version = 16,
     exportSchema = true,
 )
 internal abstract class RutinaDatabase : RoomDatabase() {
@@ -45,6 +52,10 @@ internal abstract class RutinaDatabase : RoomDatabase() {
     abstract fun finances(): FinanceCache
 
     abstract fun tasks(): TaskCache
+
+    abstract fun notes(): NoteCache
+
+    abstract fun calendarTasks(): CalendarTaskCache
 
     companion object {
         fun open(
@@ -67,6 +78,8 @@ internal abstract class RutinaDatabase : RoomDatabase() {
                     TASK_REPEAT_MIGRATION,
                     PURCHASE_TASK_MIGRATION,
                     TASK_LINK_DIGEST_MIGRATION,
+                    NOTES_MIGRATION,
+                    CALENDAR_DIGEST_MIGRATION,
                 ).build()
     }
 }
@@ -256,5 +269,37 @@ private val TASK_LINK_DIGEST_MIGRATION =
     object : Migration(13, 14) {
         override fun migrate(db: SupportSQLiteDatabase) {
             db.execSQL("ALTER TABLE task_purchase_views ADD COLUMN digest TEXT")
+        }
+    }
+
+private val NOTES_MIGRATION =
+    object : Migration(14, 15) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                "CREATE TABLE cached_notes (account INTEGER NOT NULL, home INTEGER NOT NULL, id INTEGER NOT NULL, " +
+                    "version INTEGER NOT NULL, text TEXT NOT NULL, date TEXT, author TEXT, PRIMARY KEY(account, home, id))",
+            )
+            db.execSQL(
+                "CREATE TABLE note_positions (account INTEGER NOT NULL, home INTEGER NOT NULL, accessDigest TEXT NOT NULL, " +
+                    "generation TEXT NOT NULL, revision INTEGER NOT NULL, refreshedAt INTEGER NOT NULL, PRIMARY KEY(account, home))",
+            )
+            db.execSQL(
+                "CREATE TABLE calendar_tasks (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, id INTEGER NOT NULL, " +
+                    "scope TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, comment TEXT NOT NULL, " +
+                    "planned_on TEXT, planned_at TEXT, recipient_id INTEGER, recipient_name TEXT, priority TEXT NOT NULL, " +
+                    "completed_on TEXT, repeat TEXT, PRIMARY KEY(account_id, home_id, scope, id))",
+            )
+            db.execSQL(
+                "CREATE TABLE calendar_task_months (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, " +
+                    "scope TEXT NOT NULL, generation TEXT NOT NULL, revision INTEGER NOT NULL, home_zone TEXT NOT NULL, " +
+                    "updated_at INTEGER NOT NULL, last_viewed_at INTEGER, complete INTEGER NOT NULL, PRIMARY KEY(account_id, home_id, scope))",
+            )
+        }
+    }
+
+private val CALENDAR_DIGEST_MIGRATION =
+    object : Migration(15, 16) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE calendar_task_months ADD COLUMN digest TEXT")
         }
     }

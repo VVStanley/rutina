@@ -218,6 +218,19 @@ internal class TaskViewModel(
         mutableState.value = current.copy(selected = task, notice = null, loading = refreshJob?.isActive == true)
     }
 
+    fun openCalendar(
+        target: RelatedTaskTarget,
+        zone: ZoneId,
+    ) {
+        this.zone = zone
+        active = true
+        mutableState.value =
+            TaskScreenState(
+                list = TaskList(target.generation, zone, emptyList(), emptyList(), false, java.time.Instant.now()),
+            )
+        openRelated(target)
+    }
+
     fun openRelated(target: RelatedTaskTarget) {
         if (!active || actionJob?.isActive == true) return
         if (state.value.list?.generation != target.generation || !repository.isCurrentGeneration(target.generation)) {
