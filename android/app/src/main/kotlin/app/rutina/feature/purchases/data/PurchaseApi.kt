@@ -44,6 +44,7 @@ internal data class Purchase(
     val dueOn: LocalDate? = null,
     val refundId: Long? = null,
     val taskId: Long? = null,
+    val scheduleId: Long? = null,
 ) {
     val planned: Boolean get() = purchasedOn == null
 }
@@ -416,7 +417,7 @@ internal class PurchaseApi(
                 .put("expected_generation", expectedGeneration?.toString()),
         ) { if (it.opt("deleted") == true) Unit else null }
 
-    private suspend fun <T> request(
+    internal suspend fun <T> request(
         path: String,
         body: JSONObject? = null,
         expectedStatus: Int = HttpURLConnection.HTTP_OK,
@@ -829,7 +830,8 @@ private fun parsePurchase(body: JSONObject): Purchase? {
     val refund = if (body.isNull("refund_id")) null else body.readId("refund_id") ?: return null
     if (refund != null && status != PurchaseStatus.PURCHASED) return null
     val task = if (body.isNull("task_id")) null else body.readId("task_id") ?: return null
-    return Purchase(id, name, amount, date, category, recipient, comment, due, refund, task)
+    val schedule = if (body.isNull("schedule_id")) null else body.readId("schedule_id") ?: return null
+    return Purchase(id, name, amount, date, category, recipient, comment, due, refund, task, schedule)
 }
 
 private fun JSONObject.readDate(field: String): LocalDate? {

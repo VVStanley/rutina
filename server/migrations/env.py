@@ -14,6 +14,9 @@ from rutina.features.homes import (
 from rutina.features.notes import (
     models as note_models,  # noqa: F401  # Register models on shared metadata.
 )
+from rutina.features.payments import (
+    models as payment_models,  # noqa: F401  # Register models on shared metadata.
+)
 from rutina.features.purchases.models import Purchase
 from rutina.features.tasks import (
     models as task_models,  # noqa: F401  # Register models on shared metadata.

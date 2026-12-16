@@ -203,6 +203,7 @@ class PurchaseResponse(BaseModel):
     comment: str | None
     refund_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
     task_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    schedule_id: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PurchaseListResponse(BaseModel):

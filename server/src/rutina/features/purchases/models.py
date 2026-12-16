@@ -86,6 +86,20 @@ class Purchase(Base):
             ("home_id", "task_id"), ("tasks.home_id", "tasks.id"), name="fk_purchases_home_task"
         ),
         Index("ix_purchases_home_task", "home_id", "task_id"),
+        ForeignKeyConstraint(
+            ("home_id", "schedule_id"),
+            ("payment_schedules.home_id", "payment_schedules.id"),
+            name="fk_purchases_home_schedule",
+        ),
+        UniqueConstraint(
+            "home_id", "schedule_id", "schedule_month", name="uq_purchases_schedule_occurrence"
+        ),
+        CheckConstraint(
+            "(schedule_id IS NULL AND schedule_month IS NULL) OR "
+            "(schedule_id IS NOT NULL AND schedule_month IS NOT NULL "
+            "AND EXTRACT(DAY FROM schedule_month) = 1 AND due_on IS NOT NULL AND task_id IS NULL)",
+            name="ck_purchases_schedule_fields",
+        ),
         CheckConstraint("amount_kopecks >= 0", name="ck_purchases_amount_kopecks"),
         CheckConstraint("version > 0", name="ck_purchases_version_positive"),
         CheckConstraint(
@@ -117,6 +131,8 @@ class Purchase(Base):
     category_id: Mapped[int] = mapped_column(BigInteger)
     recipient_id: Mapped[int | None] = mapped_column(BigInteger)
     task_id: Mapped[int | None] = mapped_column(BigInteger)
+    schedule_id: Mapped[int | None] = mapped_column(BigInteger)
+    schedule_month: Mapped[date | None] = mapped_column(Date)
     comment: Mapped[str | None] = mapped_column(Text)
     version: Mapped[int] = mapped_column(BigInteger, server_default=text("1"))
 

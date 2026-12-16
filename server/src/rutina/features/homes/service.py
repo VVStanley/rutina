@@ -15,6 +15,7 @@ from rutina.db.queries.homes import (
     get_home,
     list_cards,
 )
+from rutina.db.queries.payments import recipient_has_schedules
 from rutina.db.queries.tasks import card_has_tasks
 from rutina.db.session import connect
 from rutina.features.auth.credentials import (
@@ -137,6 +138,7 @@ class HomeService:
                 card.account_id is not None
                 or await card_has_purchases(session, home.id, card_id)
                 or await card_has_tasks(session, home.id, card_id)
+                or await recipient_has_schedules(session, home.id, card_id)
             ):
                 raise FamilyCardInUseError
             await session.delete(card)

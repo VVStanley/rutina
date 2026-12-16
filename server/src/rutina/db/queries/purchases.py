@@ -90,7 +90,7 @@ async def available_purchases_page(
 ) -> Sequence[tuple[Purchase, str, str | None]]:
     query = (
         _select_purchases(home_id)
-        .where(Purchase.task_id.is_(None), Purchase.id > after)
+        .where(Purchase.task_id.is_(None), Purchase.schedule_id.is_(None), Purchase.id > after)
         .order_by(Purchase.id)
         .limit(limit)
     )
@@ -285,7 +285,9 @@ async def mark_purchase_plan_change(
 async def planned_purchases(
     session: AsyncSession, home_id: int, after_revision: int | None
 ) -> Sequence[tuple[Purchase, str, str | None]]:
-    query = _select_purchases(home_id).where(Purchase.status == PurchaseStatus.PLANNED)
+    query = _select_purchases(home_id).where(
+        Purchase.status == PurchaseStatus.PLANNED, Purchase.schedule_id.is_(None)
+    )
     if after_revision is not None:
         query = query.join(
             PurchasePlanSyncChange,

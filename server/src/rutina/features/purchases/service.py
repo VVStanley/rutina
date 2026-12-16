@@ -172,6 +172,7 @@ def purchase_item(
         purchase.comment,
         purchase.due_on,
         task_id=purchase.task_id,
+        schedule_id=purchase.schedule_id,
     )
 
 
@@ -438,7 +439,11 @@ class PurchaseService:
                 if row is None:
                     raise PurchaseNotFoundError
                 purchase = row[0]
-                if purchase.version != item.version or purchase.task_id != expected_task:
+                if (
+                    purchase.version != item.version
+                    or purchase.task_id != expected_task
+                    or purchase.schedule_id is not None
+                ):
                     raise PurchaseVersionConflictError
                 await change_task_link(session, state, purchase, target_task)
             submission.mutation_target_id = command.task_id
@@ -592,6 +597,8 @@ class PurchaseService:
             purchase = row[0]
             if purchase.version != expected_version or purchase.status != draft.status:
                 raise PurchaseVersionConflictError
+            if purchase.schedule_id is not None and draft.status == PurchaseStatus.PLANNED:
+                raise PurchaseVersionConflictError
             if draft.purchased_on is not None and not (
                 starts_on <= draft.purchased_on <= self._clock().astimezone(time_zone).date()
             ):
@@ -668,7 +675,10 @@ class PurchaseService:
             if purchase.version != expected_version:
                 raise PurchaseVersionConflictError
 
-            if await refund_for_purchase(session, account.home_id, purchase_id) is not None:
+            if (
+                purchase.schedule_id is not None
+                or await refund_for_purchase(session, account.home_id, purchase_id) is not None
+            ):
                 raise PurchaseDeleteForbiddenError
             await session.delete(purchase)
             submission.mutation_target_id = purchase_id
@@ -713,6 +723,8 @@ class PurchaseService:
                     return PurchaseTransition(None)
                 raise PurchaseNotFoundError
             purchase = row[0]
+            if purchase.schedule_id is not None:
+                raise PurchaseVersionConflictError
             already_purchased = (
                 not applied
                 and confirmation is not None
@@ -802,6 +814,8 @@ class PurchaseService:
         return PurchaseDetails(
             purchase,
             version,
-            account.role == AccountRole.ADMINISTRATOR and purchase.refund_id is None,
+            account.role == AccountRole.ADMINISTRATOR
+            and purchase.refund_id is None
+            and purchase.schedule_id is None,
             generation,
         )

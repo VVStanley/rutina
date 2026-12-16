@@ -71,6 +71,7 @@ class PurchaseItem:
     due_on: date | None
     refund_id: int | None = None
     task_id: int | None = None
+    schedule_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

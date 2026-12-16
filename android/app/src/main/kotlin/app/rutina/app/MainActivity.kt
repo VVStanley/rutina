@@ -49,6 +49,11 @@ import app.rutina.feature.home.ui.HomeScreen
 import app.rutina.feature.home.ui.HomeViewModel
 import app.rutina.feature.notes.ui.NoteViewModel
 import app.rutina.feature.notes.ui.NotesScreen
+import app.rutina.feature.payments.data.PaymentWindow
+import app.rutina.feature.payments.ui.PaymentPage
+import app.rutina.feature.payments.ui.PaymentScreen
+import app.rutina.feature.payments.ui.PaymentViewModel
+import app.rutina.feature.payments.ui.detail
 import app.rutina.feature.purchases.ui.CategoryScreen
 import app.rutina.feature.purchases.ui.CategoryViewModel
 import app.rutina.feature.purchases.ui.PurchaseLinksViewModel
@@ -98,6 +103,10 @@ class MainActivity : ComponentActivity() {
     private val noteViewModel: NoteViewModel by viewModels { NoteViewModel.factory(rutina.notes) }
     private val calendarViewModel: CalendarViewModel by viewModels { CalendarViewModel.factory(rutina.tasks, rutina.purchases) }
 
+    private val paymentViewModel: PaymentViewModel by viewModels {
+        PaymentViewModel.factory(rutina.payments, rutina.purchases)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         schedulePurchaseSync(this)
@@ -125,6 +134,7 @@ class MainActivity : ComponentActivity() {
             val purchaseAccess by rutina.auth.purchaseHomeAccess.collectAsStateWithLifecycle()
             val sessionAccess by rutina.auth.sessionAccess.collectAsStateWithLifecycle()
             var taskFromPurchase by remember(sessionAccess, purchaseAccess.epoch) { mutableStateOf<RelatedTaskTarget?>(null) }
+            var paymentPage by remember(sessionAccess, purchaseAccess.epoch, generation) { mutableStateOf<PaymentPage?>(null) }
             val signedIn = authState == AuthState.SignedIn
             val timeZone = home.home?.timeZone
             val homeZone = timeZone?.let(ZoneId::of)
@@ -146,11 +156,17 @@ class MainActivity : ComponentActivity() {
             val selectedDate = calendarSelection?.let(LocalDate::parse) ?: today
             val calendarMonth = YearMonth.from(selectedDate)
             val refreshCalendar = {
-                if (!notesOpen) calendarViewModel.refresh(calendarMonth)
+                if (!notesOpen && paymentPage == null) {
+                    calendarViewModel.refresh(calendarMonth)
+                    paymentViewModel.load(PaymentWindow(calendarMonth))
+                }
                 noteViewModel.refresh()
             }
-            LaunchedEffect(showCalendar, calendarMonth, notesOpen, generation) {
-                if (showCalendar && !notesOpen) calendarViewModel.refresh(calendarMonth)
+            LaunchedEffect(showCalendar, calendarMonth, notesOpen, paymentPage, generation) {
+                if (showCalendar && !notesOpen && paymentPage == null) {
+                    calendarViewModel.refresh(calendarMonth)
+                    paymentViewModel.load(PaymentWindow(calendarMonth))
+                }
             }
             LaunchedEffect(showCalendar, notesOpen, generation) {
                 if (showCalendar) noteViewModel.refresh()
@@ -159,6 +175,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(purchaseAccess.epoch, sessionAccess) {
                 noteViewModel.reset()
                 calendarViewModel.clear()
+                paymentViewModel.clear()
                 if (showCalendar) refreshCalendar()
             }
             LaunchedEffect(showTaskSection, taskFromCalendar, calendarZone) {
@@ -169,7 +186,7 @@ class MainActivity : ComponentActivity() {
             }
             LaunchedEffect(purchaseFromCalendar, section, purchases.page, purchases.suspendedForm) {
                 if (purchaseFromCalendar && section == Section.PURCHASES &&
-                    purchases.suspendedForm == null && purchases.page == PurchasePage.List
+                    purchases.suspendedForm == null && (purchases.page == PurchasePage.List || purchases.page == PurchasePage.Home)
                 ) {
                     purchaseFromCalendar = false
                     section = Section.CALENDAR
@@ -355,7 +372,34 @@ class MainActivity : ComponentActivity() {
                     }
 
                     showCalendar -> {
-                        if (notesOpen) {
+                        val page = paymentPage
+                        if (page != null) {
+                            PaymentScreen(
+                                page,
+                                paymentViewModel,
+                                generation,
+                                selectedDate,
+                                today,
+                                navigate = {
+                                    paymentViewModel.clearForm()
+                                    paymentPage = it
+                                },
+                                openPurchase = { id, sourceGeneration ->
+                                    purchaseViewModel.openDetail(id, null, sourceGeneration)
+                                    purchaseFromCalendar = true
+                                    section = Section.PURCHASES
+                                },
+                                saved = {
+                                    paymentPage = it
+                                    calendarViewModel.refresh(calendarMonth)
+                                    if (it == null) {
+                                        paymentViewModel.load(PaymentWindow(calendarMonth))
+                                    } else {
+                                        paymentViewModel.refresh()
+                                    }
+                                },
+                            )
+                        } else if (notesOpen) {
                             NotesScreen(noteViewModel, generation, today, home.home?.canManage == true, noteFromDay) {
                                 notesOpen = false
                                 noteFromDay = false
@@ -370,9 +414,20 @@ class MainActivity : ComponentActivity() {
                                 noteViewModel.state.list,
                                 noteViewModel.state.loading,
                                 noteViewModel.state.online,
+                                paymentViewModel.load,
                                 changeDate = { calendarSelection = it.toString() },
                                 refresh = refreshCalendar,
                                 openNotes = { notesOpen = true },
+                                openSummary = { paymentPage = PaymentPage.Summary(PaymentWindow(calendarMonth)) },
+                                openSchedules = { paymentPage = PaymentPage.Schedules },
+                                addPurchase = {
+                                    purchaseViewModel.openForm()
+                                    if (purchaseViewModel.state.value.page is PurchasePage.Form) {
+                                        purchaseFromCalendar = true
+                                        section = Section.PURCHASES
+                                    }
+                                },
+                                openPayment = { paymentPage = it.detail() },
                                 openTask = { task, sourceGeneration ->
                                     calendarSelection = selectedDate.toString()
                                     taskFromCalendar = RelatedTaskTarget(task.id, sourceGeneration, task)

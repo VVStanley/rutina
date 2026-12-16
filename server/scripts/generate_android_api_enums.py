@@ -13,6 +13,7 @@ KOTLIN_PACKAGES = {
     "AccountRole": "app.rutina.feature.auth.data",
     "ErrorCode": "app.rutina.core.network",
     "FamilyCardKind": "app.rutina.feature.home.data",
+    "PaymentCadence": "app.rutina.feature.payments.data",
     "PurchaseStatus": "app.rutina.feature.purchases.data",
     "TaskPriority": "app.rutina.feature.tasks.data",
     "TaskRepeat": "app.rutina.feature.tasks.data",

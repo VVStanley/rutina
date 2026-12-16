@@ -105,6 +105,7 @@ internal data class CachedPurchase(
     @ColumnInfo(name = "refund_id") val refundId: Long? = null,
     @ColumnInfo(name = "task_id") val taskId: Long? = null,
     @ColumnInfo(name = "linked_viewed_at") val linkedViewedAt: Long? = null,
+    @ColumnInfo(name = "schedule_id") val scheduleId: Long? = null,
 ) {
     fun toPurchase(): Purchase =
         Purchase(
@@ -118,6 +119,7 @@ internal data class CachedPurchase(
             dueOnEpochDay?.let(LocalDate::ofEpochDay),
             refundId,
             taskId,
+            scheduleId,
         )
 }
 
@@ -729,4 +731,5 @@ private fun Purchase.cachedFor(owner: PurchaseOwner): CachedPurchase =
         dueOn?.toEpochDay(),
         refundId,
         taskId,
+        scheduleId = scheduleId,
     )

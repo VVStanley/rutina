@@ -15,6 +15,8 @@ import app.rutina.feature.home.data.HomeCache
 import app.rutina.feature.notes.data.CachedNote
 import app.rutina.feature.notes.data.NoteCache
 import app.rutina.feature.notes.data.NotePosition
+import app.rutina.feature.payments.data.CachedPaymentPlan
+import app.rutina.feature.payments.data.PaymentCache
 import app.rutina.feature.purchases.data.CachedCategory
 import app.rutina.feature.purchases.data.CachedPurchase
 import app.rutina.feature.purchases.data.CategoryCache
@@ -38,8 +40,9 @@ import app.rutina.feature.tasks.data.TaskPosition
         FinanceBalanceRow::class, FinanceOperationRow::class, RefundRow::class,
         CachedTask::class, TaskPosition::class, TaskPurchaseView::class,
         CachedNote::class, NotePosition::class, CachedCalendarTask::class, CalendarTaskMonth::class,
+        CachedPaymentPlan::class,
     ],
-    version = 16,
+    version = 17,
     exportSchema = true,
 )
 internal abstract class RutinaDatabase : RoomDatabase() {
@@ -52,6 +55,8 @@ internal abstract class RutinaDatabase : RoomDatabase() {
     abstract fun finances(): FinanceCache
 
     abstract fun tasks(): TaskCache
+
+    abstract fun payments(): PaymentCache
 
     abstract fun notes(): NoteCache
 
@@ -80,6 +85,7 @@ internal abstract class RutinaDatabase : RoomDatabase() {
                     TASK_LINK_DIGEST_MIGRATION,
                     NOTES_MIGRATION,
                     CALENDAR_DIGEST_MIGRATION,
+                    PAYMENT_PLAN_MIGRATION,
                 ).build()
     }
 }
@@ -301,5 +307,23 @@ private val CALENDAR_DIGEST_MIGRATION =
     object : Migration(15, 16) {
         override fun migrate(db: SupportSQLiteDatabase) {
             db.execSQL("ALTER TABLE calendar_task_months ADD COLUMN digest TEXT")
+        }
+    }
+
+private val PAYMENT_PLAN_MIGRATION =
+    object : Migration(16, 17) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("ALTER TABLE cached_purchases ADD COLUMN schedule_id INTEGER")
+            db.execSQL(
+                """
+                CREATE TABLE payment_plans (
+                    account INTEGER NOT NULL, home INTEGER NOT NULL, period TEXT NOT NULL,
+                    first TEXT NOT NULL, last TEXT NOT NULL, generation TEXT NOT NULL,
+                    accessDigest TEXT NOT NULL, digest TEXT, complete INTEGER NOT NULL,
+                    document TEXT NOT NULL, refreshedAt INTEGER NOT NULL,
+                    PRIMARY KEY(account, home, period)
+                )
+                """.trimIndent(),
+            )
         }
     }

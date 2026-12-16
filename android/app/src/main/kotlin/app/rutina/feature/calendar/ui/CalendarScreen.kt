@@ -36,6 +36,8 @@ import app.rutina.core.ui.formatMonth
 import app.rutina.feature.notes.data.Note
 import app.rutina.feature.notes.data.NoteList
 import app.rutina.feature.notes.ui.noteDate
+import app.rutina.feature.payments.data.Payment
+import app.rutina.feature.payments.ui.PaymentLoad
 import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.tasks.data.TaskRecord
 import java.time.DayOfWeek
@@ -66,6 +68,13 @@ private sealed interface DayEntry {
         override val title get() = record.name
     }
 
+    data class Scheduled(
+        val record: Payment,
+    ) : DayEntry {
+        override val date get() = record.displayDate
+        override val title get() = record.name
+    }
+
     data class Memo(
         val record: Note,
         override val date: LocalDate,
@@ -84,9 +93,14 @@ internal fun CalendarScreen(
     notes: NoteList?,
     notesLoading: Boolean,
     notesOnline: Boolean,
+    paymentLoad: PaymentLoad?,
     changeDate: (LocalDate) -> Unit,
     refresh: () -> Unit,
     openNotes: () -> Unit,
+    openSummary: () -> Unit,
+    openSchedules: () -> Unit,
+    addPurchase: () -> Unit,
+    openPayment: (Payment) -> Unit,
     openTask: (TaskRecord, UUID) -> Unit,
     openPurchase: (Purchase, UUID) -> Unit,
     openNote: (Long) -> Unit,
@@ -96,12 +110,18 @@ internal fun CalendarScreen(
     val tasks = active?.tasks?.takeIf { it.generation == generation }
     val purchases = active?.purchases?.takeIf { it.position.generation == generation && generation != null }
     val memo = notes?.takeIf { it.generation == generation }
+    val paymentPlan = paymentLoad?.takeIf { !it.window.yearly && it.window.month == month }
+    val snapshot = paymentPlan?.snapshot?.takeIf { it.plan.generation == generation }
+    val payments = snapshot?.plan?.payments.orEmpty()
+    val paymentIds = payments.mapNotNull(Payment::purchaseId).toSet()
     val byDate =
         buildList {
             tasks?.tasks?.forEach { task -> task.fields.plannedOn?.let { add(DayEntry.Task(task, it)) } }
             purchases?.purchases?.forEach { purchase ->
+                if (purchase.id in paymentIds || (snapshot?.complete == true && purchase.scheduleId != null)) return@forEach
                 (purchase.purchasedOn ?: purchase.dueOn)?.let { add(DayEntry.Shopping(purchase, it)) }
             }
+            payments.forEach { add(DayEntry.Scheduled(it)) }
             memo?.entries?.forEach { note -> note.date?.let { add(DayEntry.Memo(note, it)) } }
         }.filter { YearMonth.from(it.date) == month }.groupBy(DayEntry::date)
     val loading = active == null || active.loading || notesLoading
@@ -110,6 +130,7 @@ internal fun CalendarScreen(
     val future = zone != null && month > YearMonth.from(today)
     val purchaseCovered = purchasePosition?.plansRefreshedAt != null && (future || purchasePeriod != null)
     val complete = tasks?.complete == true && purchaseCovered && memo != null
+    val completePayments = snapshot?.complete == true || paymentPlan?.unsupported == true
     val updated =
         if (complete) {
             listOfNotNull(tasks.updatedAt, purchasePosition.plansRefreshedAt, purchasePeriod?.refreshedAt, memo.refreshedAt).minOrNull()
@@ -128,7 +149,12 @@ internal fun CalendarScreen(
             TextButton(onClick = openNotes) { Text(stringResource(R.string.notes_title)) }
             TextButton(onClick = refresh, enabled = !loading) { Text(stringResource(R.string.purchase_refresh)) }
         }
-        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        Row {
+            TextButton(onClick = openSummary) { Text(stringResource(R.string.payment_summary)) }
+            TextButton(onClick = openSchedules) { Text(stringResource(R.string.payment_schedules)) }
+        }
+        TextButton(onClick = addPurchase) { Text(stringResource(R.string.purchase_add)) }
+        if (loading || paymentPlan?.loading == true) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (!loading && (active.failed || !notesOnline)) Text(stringResource(R.string.purchase_refresh_failed))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             val previous = stringResource(R.string.purchase_previous_month)
@@ -147,8 +173,10 @@ internal fun CalendarScreen(
         }
         MonthGrid(month, selected, today, byDate.keys, changeDate)
         Text(selected.noteDate(), style = MaterialTheme.typography.titleMedium)
-        if (!loading && !complete) Text(stringResource(R.string.calendar_incomplete))
-        if (complete && entries.isEmpty()) Text(stringResource(R.string.calendar_empty))
+        if (!loading && (!complete || (!completePayments && paymentPlan?.loading != true))) {
+            Text(stringResource(R.string.calendar_incomplete))
+        }
+        if (complete && completePayments && entries.isEmpty()) Text(stringResource(R.string.calendar_empty))
         if (generation != null) {
             entries.forEach { entry ->
                 OutlinedCard(
@@ -157,6 +185,7 @@ internal fun CalendarScreen(
                             is DayEntry.Task -> openTask(entry.record, generation)
                             is DayEntry.Shopping -> openPurchase(entry.record, generation)
                             is DayEntry.Memo -> openNote(entry.record.id)
+                            is DayEntry.Scheduled -> openPayment(entry.record)
                         }
                     },
                     modifier = Modifier.fillMaxWidth(),
@@ -253,6 +282,10 @@ private fun DayEntry.subtitle(): String =
 
         is DayEntry.Shopping -> {
             stringResource(if (record.planned) R.string.calendar_purchase_planned else R.string.calendar_purchase_done)
+        }
+
+        is DayEntry.Scheduled -> {
+            stringResource(if (record.purchasedOn == null) R.string.payment_due else R.string.payment_paid)
         }
 
         is DayEntry.Memo -> {

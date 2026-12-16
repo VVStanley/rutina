@@ -16,6 +16,8 @@ import app.rutina.feature.finance.data.Refund
 import app.rutina.feature.finance.data.RefundMonth
 import app.rutina.feature.finance.data.report
 import app.rutina.feature.notes.data.CachedNote
+import app.rutina.feature.payments.data.CachedPaymentPlan
+import app.rutina.feature.payments.data.parsePaymentPlan
 import app.rutina.feature.tasks.data.CalendarTaskMonth
 import app.rutina.feature.tasks.data.PENDING_TASKS
 import app.rutina.feature.tasks.data.TaskFields
@@ -477,6 +479,7 @@ class RoomPurchaseCacheTest {
                     .bufferedReader()
                     .use { JSONObject(it.readText()).getJSONObject("database") }
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePaymentSchema(legacy)
                 removePurchaseLinks(legacy)
                 removeTaskTables(legacy)
                 removeTimeZoneColumn(legacy)
@@ -536,6 +539,7 @@ class RoomPurchaseCacheTest {
             val previous = cache.read(OWNER)
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePaymentSchema(legacy)
                 removePurchaseLinks(legacy)
                 removeTaskTables(legacy)
                 removeTimeZoneColumn(legacy)
@@ -564,6 +568,7 @@ class RoomPurchaseCacheTest {
             val previous = cache.read(OWNER)
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePaymentSchema(legacy)
                 removePurchaseLinks(legacy)
                 removeTaskTables(legacy)
                 legacy.version = 10
@@ -581,6 +586,7 @@ class RoomPurchaseCacheTest {
             val previous = cache.read(OWNER)
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePaymentSchema(legacy)
                 removePurchaseLinks(legacy)
                 legacy.execSQL("DROP TABLE cached_tasks")
                 legacy.execSQL(
@@ -631,6 +637,7 @@ class RoomPurchaseCacheTest {
         runBlocking(Dispatchers.IO) {
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePaymentSchema(legacy)
                 legacy.execSQL(
                     "CREATE TABLE cached_purchases (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, purchase_id INTEGER NOT NULL, " +
                         "name TEXT NOT NULL, amount_kopecks INTEGER NOT NULL, purchased_on_epoch_day INTEGER NOT NULL, comment TEXT, " +
@@ -661,6 +668,7 @@ class RoomPurchaseCacheTest {
             cache.apply(OWNER, original, null, STAMP)
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePaymentSchema(legacy)
                 removePurchaseLinks(legacy)
                 legacy.version = 12
             }
@@ -696,6 +704,7 @@ class RoomPurchaseCacheTest {
 
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePaymentSchema(legacy)
                 removeCalendarTables(legacy)
                 legacy.execSQL("ALTER TABLE task_purchase_views DROP COLUMN digest")
                 legacy.version = 13
@@ -735,6 +744,7 @@ class RoomPurchaseCacheTest {
             val old = cache.read(OWNER)
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePaymentSchema(legacy)
                 removeCalendarTables(legacy)
                 legacy.version = 14
             }
@@ -759,12 +769,75 @@ class RoomPurchaseCacheTest {
             database.calendarTasks().save(month)
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePaymentSchema(legacy)
                 legacy.execSQL("ALTER TABLE calendar_task_months DROP COLUMN digest")
                 legacy.version = 15
             }
             openDatabase()
             assertEquals(listOf(month), database.calendarTasks().months(OWNER.accountId, OWNER.homeId))
         }
+
+    @Test
+    fun migrationFromSixteenKeepsPurchasesAndEarlyPaymentPlanSurvivesArchiveEviction() =
+        runBlocking(Dispatchers.IO) {
+            val oldMonth = CURRENT.minusMonths(3)
+            val paid = ITEM.copy(purchasedOn = oldMonth.atDay(1))
+            cache.apply(OWNER, snapshot(listOf(paid), STAMP, oldMonth), oldMonth, STAMP)
+            database.close()
+            context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
+                removePaymentSchema(legacy)
+                legacy.version = 16
+            }
+            openDatabase()
+            assertEquals(paid, cache.read(OWNER).purchases.single())
+
+            val month = CURRENT.plusMonths(1)
+            val generation = UUID(0, 1).toString()
+            val plan =
+                JSONObject(
+                    """
+                    {
+                      "home_id": ${OWNER.homeId}, "generation": "$generation", "revision": 1,
+                      "digest": "${"a".repeat(64)}", "today": "${CURRENT.atDay(1)}",
+                      "schedules": [{"id": 3, "name": "Страхование", "cadence": "yearly",
+                        "first_on": "${month.atDay(1)}", "category": "Дом"}],
+                      "payments": [{"schedule_id": 3, "month": "${month.atDay(1)}", "due_on": "${month.atDay(1)}",
+                        "name": "Страхование", "category": "Дом", "amount_kopecks": 10000,
+                        "purchase_id": ${paid.id}, "purchased_on": "${paid.purchasedOn}", "version": 1}]
+                    }
+                    """.trimIndent(),
+                )
+            database.payments().write(
+                CachedPaymentPlan(
+                    OWNER.accountId,
+                    OWNER.homeId,
+                    month.toString(),
+                    month.atDay(1).toString(),
+                    month.atEndOfMonth().toString(),
+                    generation,
+                    "test-account",
+                    plan.getString("digest"),
+                    true,
+                    plan.toString(),
+                    STAMP.toEpochMilli(),
+                ),
+            )
+            val expired = STAMP.plusSeconds(8 * 24 * 60 * 60L)
+            cache.apply(OWNER, snapshot(emptyList(), expired), null, expired)
+            database.close()
+            openDatabase()
+
+            assertTrue(cache.read(OWNER).purchases.none { it.id == paid.id })
+            val retained = database.payments().plan(OWNER.accountId, OWNER.homeId, month.toString())
+            assertTrue(retained?.complete == true)
+            assertEquals(paid.purchasedOn, parsePaymentPlan(JSONObject(retained?.document.orEmpty()))?.payments?.single()?.purchasedOn)
+            assertNull(database.payments().plan(OWNER.accountId + 1, OWNER.homeId, month.toString()))
+        }
+
+    private fun removePaymentSchema(database: SQLiteDatabase) {
+        database.execSQL("DROP TABLE payment_plans")
+        database.execSQL("ALTER TABLE cached_purchases DROP COLUMN schedule_id")
+    }
 
     private fun removeCalendarTables(database: SQLiteDatabase) {
         database.execSQL("DROP TABLE cached_notes")

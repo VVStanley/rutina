@@ -690,7 +690,7 @@ private fun PurchaseDetail(
                         Text(stringResource(if (cached.refundId != null) R.string.refund_title else R.string.refund_add))
                     }
                 }
-                if (cached != null && canEdit) relatedTask(cached, details, generation)
+                if (cached != null && canEdit && cached.scheduleId == null) relatedTask(cached, details, generation)
                 if (cached?.refundId != null) Text(stringResource(R.string.refund_purchase_locked))
                 PurchaseDetailActions(page, hasPurchase = cached != null, canEdit = canEdit, viewModel = viewModel)
             }
@@ -713,7 +713,7 @@ private fun PurchaseDetailActions(
 
         details != null -> {
             if (canEdit) {
-                if (details.generation != null && details.purchase.refundId == null) {
+                if (details.generation != null && details.purchase.refundId == null && details.purchase.scheduleId == null) {
                     Button(onClick = viewModel::openTransition, modifier = Modifier.fillMaxWidth()) {
                         Text(stringResource(if (details.purchase.planned) R.string.purchase_mark_bought else R.string.purchase_unconfirm))
                     }

@@ -12,6 +12,8 @@ import app.rutina.feature.home.data.HomeApi
 import app.rutina.feature.home.data.HomeRepository
 import app.rutina.feature.notes.data.NoteApi
 import app.rutina.feature.notes.data.NoteRepository
+import app.rutina.feature.payments.data.PaymentApi
+import app.rutina.feature.payments.data.PaymentRepository
 import app.rutina.feature.purchases.data.CategoryRepository
 import app.rutina.feature.purchases.data.PurchaseApi
 import app.rutina.feature.purchases.data.PurchaseRepository
@@ -61,6 +63,7 @@ class RutinaApplication : Application() {
             confirmGeneration = auth::confirmGeneration,
         )
     }
+    internal val payments by lazy { PaymentRepository(PaymentApi(purchaseApi), auth, database) }
     internal val notes by lazy {
         NoteRepository(NoteApi(api, auth::rejectSession, auth::recheckSession), auth, database)
     }
