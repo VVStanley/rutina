@@ -154,7 +154,7 @@ class PaymentService:
             for row in rows:
                 for month in months_between(first, last):
                     due = due_date(row[0], month)
-                    if due is not None:
+                    if due is not None and first <= due <= last:
                         saved.setdefault((row[0].id, month), planned_payment(row, month, due))
             items = sorted(
                 saved.values(), key=lambda item: (item.due_on, item.schedule_id, item.month)

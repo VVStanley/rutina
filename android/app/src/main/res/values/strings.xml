@@ -397,6 +397,10 @@
     <string name="payment_open_schedule">Open schedule</string>
     <string name="payment_date_invalid">Check the dates.</string>
     <string name="payment_recipient_invalid">Choose an available recipient.</string>
+    <string name="payment_result_unavailable">The server can no longer verify this request. The change may have been saved.</string>
+    <string name="payment_leave_form">Leave form</string>
+    <string name="payment_refresh_schedules">Refresh schedules</string>
+    <string name="payment_start_new_schedule">Start a new schedule</string>
     <string name="payment_show_current">View current payment</string>
     <string name="payment_use_current">Edit current payment</string>
     <string name="payment_missing">This payment is no longer in this period.</string>

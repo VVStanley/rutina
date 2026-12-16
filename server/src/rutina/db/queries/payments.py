@@ -67,7 +67,6 @@ async def period_payments(
 ) -> Sequence[PaymentRow]:
     query = payment_query(home_id).where(
         or_(
-            Purchase.schedule_month.between(first, last),
             Purchase.due_on.between(first, last),
             Purchase.purchased_on.between(first, last),
         )

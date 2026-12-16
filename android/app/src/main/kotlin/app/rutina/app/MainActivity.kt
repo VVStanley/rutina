@@ -134,7 +134,7 @@ class MainActivity : ComponentActivity() {
             val purchaseAccess by rutina.auth.purchaseHomeAccess.collectAsStateWithLifecycle()
             val sessionAccess by rutina.auth.sessionAccess.collectAsStateWithLifecycle()
             var taskFromPurchase by remember(sessionAccess, purchaseAccess.epoch) { mutableStateOf<RelatedTaskTarget?>(null) }
-            var paymentPage by remember(sessionAccess, purchaseAccess.epoch, generation) { mutableStateOf<PaymentPage?>(null) }
+            val paymentPage = paymentViewModel.page.takeIf { paymentViewModel.isBound(sessionAccess, purchaseAccess.epoch, generation) }
             val signedIn = authState == AuthState.SignedIn
             val timeZone = home.home?.timeZone
             val homeZone = timeZone?.let(ZoneId::of)
@@ -162,6 +162,9 @@ class MainActivity : ComponentActivity() {
                 }
                 noteViewModel.refresh()
             }
+            LaunchedEffect(sessionAccess, purchaseAccess.epoch, generation) {
+                paymentViewModel.bind(sessionAccess, purchaseAccess.epoch, generation)
+            }
             LaunchedEffect(showCalendar, calendarMonth, notesOpen, paymentPage, generation) {
                 if (showCalendar && !notesOpen && paymentPage == null) {
                     calendarViewModel.refresh(calendarMonth)
@@ -171,11 +174,14 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(showCalendar, notesOpen, generation) {
                 if (showCalendar) noteViewModel.refresh()
             }
-            if (showCalendar) LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refreshCalendar() }
+            if (showCalendar) {
+                LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                    if (paymentPage == null) refreshCalendar() else paymentViewModel.refresh()
+                }
+            }
             LaunchedEffect(purchaseAccess.epoch, sessionAccess) {
                 noteViewModel.reset()
                 calendarViewModel.clear()
-                paymentViewModel.clear()
                 if (showCalendar) refreshCalendar()
             }
             LaunchedEffect(showTaskSection, taskFromCalendar, calendarZone) {
@@ -380,17 +386,14 @@ class MainActivity : ComponentActivity() {
                                 generation,
                                 selectedDate,
                                 today,
-                                navigate = {
-                                    paymentViewModel.clearForm()
-                                    paymentPage = it
-                                },
+                                navigate = { paymentViewModel.navigate(it) },
                                 openPurchase = { id, sourceGeneration ->
                                     purchaseViewModel.openDetail(id, null, sourceGeneration)
                                     purchaseFromCalendar = true
                                     section = Section.PURCHASES
                                 },
                                 saved = {
-                                    paymentPage = it
+                                    paymentViewModel.navigate(it)
                                     calendarViewModel.refresh(calendarMonth)
                                     if (it == null) {
                                         paymentViewModel.load(PaymentWindow(calendarMonth))
@@ -418,8 +421,8 @@ class MainActivity : ComponentActivity() {
                                 changeDate = { calendarSelection = it.toString() },
                                 refresh = refreshCalendar,
                                 openNotes = { notesOpen = true },
-                                openSummary = { paymentPage = PaymentPage.Summary(PaymentWindow(calendarMonth)) },
-                                openSchedules = { paymentPage = PaymentPage.Schedules },
+                                openSummary = { paymentViewModel.navigate(PaymentPage.Summary(PaymentWindow(calendarMonth))) },
+                                openSchedules = { paymentViewModel.navigate(PaymentPage.Schedules) },
                                 addPurchase = {
                                     purchaseViewModel.openForm()
                                     if (purchaseViewModel.state.value.page is PurchasePage.Form) {
@@ -427,7 +430,7 @@ class MainActivity : ComponentActivity() {
                                         section = Section.PURCHASES
                                     }
                                 },
-                                openPayment = { paymentPage = it.detail() },
+                                openPayment = { paymentViewModel.navigate(it.detail()) },
                                 openTask = { task, sourceGeneration ->
                                     calendarSelection = selectedDate.toString()
                                     taskFromCalendar = RelatedTaskTarget(task.id, sourceGeneration, task)

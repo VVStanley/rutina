@@ -9,6 +9,8 @@ import app.rutina.feature.auth.data.LocalSession
 import app.rutina.feature.auth.data.PurchaseAccessEpoch
 import app.rutina.feature.auth.data.SessionAccess
 import app.rutina.feature.purchases.data.PurchaseResult
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -22,6 +24,8 @@ import java.util.UUID
 internal data class PaymentSnapshot(
     val plan: PaymentPlan,
     val complete: Boolean,
+    val coverageRevision: Long? = plan.revision.takeIf { complete },
+    val paymentRevisions: Map<Pair<Long, YearMonth>, Long> = emptyMap(),
 )
 
 internal class PaymentRepository(
@@ -77,53 +81,21 @@ internal class PaymentRepository(
             null
         }
 
+    fun observe(window: PaymentWindow): Flow<PaymentSnapshot?> =
+        database.invalidationTracker.createFlow("payment_plans").map { read(window) }
+
     suspend fun read(window: PaymentWindow): PaymentSnapshot? =
         stored(null) {
             val access = access() ?: return@stored null
-            val exact = cache.plan(access.account, access.home, window.key)?.takeIf { valid(access, it) }?.let(::decode)
-            val result =
-                exact?.takeIf { it.complete }
-                    ?: readFromOtherWindows(access, window)
-                    ?: exact
-            result?.takeIf { current(access) && it.plan.generation == auth.homeGeneration.value }
-        }
-
-    private suspend fun readFromOtherWindows(
-        access: Access,
-        window: PaymentWindow,
-    ): PaymentSnapshot? {
-        if (!window.yearly) {
-            val row =
-                cache
-                    .plan(access.account, access.home, PaymentWindow(window.month, true).key)
-                    ?.takeIf { valid(access, it) && it.complete } ?: return null
-            val snapshot = decode(row) ?: return null
-            val payments =
-                snapshot.plan.payments
-                    .orEmpty()
-                    .filter { window.contains(it.dueOn) || window.contains(it.displayDate) }
-            return snapshot.copy(plan = snapshot.plan.copy(payments = payments))
-        }
-        val snapshots =
-            database.withTransaction {
-                (1..12).mapNotNull { month ->
-                    val key = PaymentWindow(window.month.withMonth(month)).key
-                    cache.plan(access.account, access.home, key)?.takeIf { valid(access, it) }?.let(::decode)
+            val snapshots =
+                cache.plans(access.account, access.home).filter { valid(access, it) }.mapNotNull { row ->
+                    val snapshot = decode(row) ?: return@mapNotNull null
+                    val source = PaymentWindow(YearMonth.from(LocalDate.parse(row.first)), '/' in row.period)
+                    DownloadedPaymentPlan(source, snapshot)
                 }
-            }
-        val latest = snapshots.maxByOrNull { it.plan.revision } ?: return null
-        val schedules = snapshots.flatMap { it.plan.schedules.orEmpty() }.distinctBy(PaymentSchedule::id)
-        val payments =
-            snapshots
-                .flatMap { it.plan.payments.orEmpty() }
-                .groupBy { it.scheduleId to it.month }
-                .values
-                .mapNotNull { entries -> entries.maxByOrNull(Payment::version) }
-        return PaymentSnapshot(
-            latest.plan.copy(schedules = schedules, payments = payments),
-            snapshots.size == 12 && snapshots.all { it.complete && it.plan.revision == latest.plan.revision },
-        )
-    }
+            mergePaymentPlans(window, snapshots)
+                ?.takeIf { current(access) && it.plan.generation == auth.homeGeneration.value }
+        }
 
     suspend fun refresh(window: PaymentWindow): PurchaseResult<PaymentSnapshot> =
         exchange.withLock { stored(PurchaseResult.Unavailable) { refreshLocked(window) } }
@@ -131,7 +103,7 @@ internal class PaymentRepository(
     private suspend fun refreshLocked(window: PaymentWindow): PurchaseResult<PaymentSnapshot> {
         val access = access() ?: return PurchaseResult.Unavailable
         val row = cache.plan(access.account, access.home, window.key)?.takeIf { valid(access, it) }
-        val old = row?.takeIf { decode(it) != null }
+        val old = row?.takeIf { it.complete && decode(it) != null }
         val response = api.load(access.token, window, old)
         if (response !is PurchaseResult.Success) return failure(response)
         val payload = response.value
@@ -165,10 +137,12 @@ internal class PaymentRepository(
                 System.currentTimeMillis(),
             )
         database.withTransaction {
-            cache.removeOtherGenerations(access.account, access.home, updated.generation)
-            cache.write(updated)
+            if (current(access) && auth.homeGeneration.value == plan.generation) {
+                cache.removeOtherGenerations(access.account, access.home, updated.generation)
+                cache.write(updated)
+            }
         }
-        val snapshot = decode(updated) ?: return PurchaseResult.Unknown
+        val snapshot = read(window) ?: return PurchaseResult.Unknown
         return if (current(access) && auth.homeGeneration.value == plan.generation) {
             PurchaseResult.Success(snapshot)
         } else {
@@ -211,12 +185,22 @@ internal class PaymentRepository(
             if (result is PurchaseResult.Success) {
                 stored(Unit) {
                     database.withTransaction {
-                        cache.plans(access.account, access.home).filter { valid(access, it) }.forEach { row ->
+                        if (!current(access) || generation != auth.homeGeneration.value) return@withTransaction
+                        for (row in cache.plans(access.account, access.home).filter { valid(access, it) }) {
+                            val document = JSONObject(row.document)
+                            val catalog = document.optJSONArray("schedules") ?: continue
+                            val schedule = result.value
+                            if ((0 until catalog.length()).any { catalog.getJSONObject(it).getLong("id") == schedule.id }) continue
+                            catalog.put(schedule.document())
                             val first = LocalDate.parse(row.first)
                             val last = LocalDate.parse(row.last)
-                            if (draft.first <= last && (draft.ends == null || draft.ends >= first)) {
-                                cache.write(row.copy(digest = null, complete = false))
-                            }
+                            cache.write(
+                                row.copy(
+                                    digest = null,
+                                    complete = row.complete && !schedule.occursBetween(first, last),
+                                    document = document.toString(),
+                                ),
+                            )
                         }
                     }
                 }
@@ -246,6 +230,7 @@ internal class PaymentRepository(
         access: Access,
         result: PaymentChange,
     ) = database.withTransaction {
+        if (!current(access) || result.generation != auth.homeGeneration.value) return@withTransaction
         for (row in cache.plans(access.account, access.home).filter { valid(access, it) }) {
             val first = LocalDate.parse(row.first)
             val last = LocalDate.parse(row.last)

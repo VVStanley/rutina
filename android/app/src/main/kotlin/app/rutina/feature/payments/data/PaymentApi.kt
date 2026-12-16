@@ -202,6 +202,17 @@ internal fun parsePaymentPlan(body: JSONObject): PaymentPlan? {
     )
 }
 
+internal fun PaymentSchedule.document(): JSONObject =
+    JSONObject()
+        .put("id", id)
+        .put("name", name)
+        .put("cadence", cadence.wireName)
+        .put("first_on", firstOn.toString())
+        .put("ends_on", endsOn?.toString())
+        .put("amount_kopecks", amount)
+        .put("category", category)
+        .put("recipient", recipient)
+
 private fun parseSchedule(body: JSONObject): PaymentSchedule? {
     return PaymentSchedule(
         body.readId("id") ?: return null,

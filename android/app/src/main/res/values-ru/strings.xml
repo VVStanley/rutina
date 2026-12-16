@@ -397,6 +397,10 @@
     <string name="payment_open_schedule">Открыть расписание</string>
     <string name="payment_date_invalid">Проверьте даты.</string>
     <string name="payment_recipient_invalid">Выберите доступного получателя.</string>
+    <string name="payment_result_unavailable">Сервер больше не может проверить этот запрос. Изменение могло сохраниться.</string>
+    <string name="payment_leave_form">Закрыть форму</string>
+    <string name="payment_refresh_schedules">Обновить список расписаний</string>
+    <string name="payment_start_new_schedule">Начать создание нового расписания</string>
     <string name="payment_show_current">Посмотреть актуальную запись</string>
     <string name="payment_use_current">Редактировать актуальную</string>
     <string name="payment_missing">Платежа больше нет в этом периоде.</string>

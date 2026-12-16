@@ -9,6 +9,8 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import app.rutina.R
 import app.rutina.core.network.ErrorCode
+import app.rutina.feature.auth.data.PurchaseAccessEpoch
+import app.rutina.feature.auth.data.SessionAccess
 import app.rutina.feature.payments.data.PayDraft
 import app.rutina.feature.payments.data.Payment
 import app.rutina.feature.payments.data.PaymentRepository
@@ -71,42 +73,89 @@ internal class PaymentViewModel(
     )
 
     private var pending: Pending? = null
+    var page by mutableStateOf<PaymentPage?>(null)
+        private set
+    private var access: Pair<SessionAccess, PurchaseAccessEpoch>? = null
+    private var generation: UUID? = null
+    private var observing: Job? = null
     private var refreshing: Job? = null
     private var writing: Job? = null
+    private var loadingOptions: Job? = null
+
+    fun bind(
+        session: SessionAccess,
+        epoch: PurchaseAccessEpoch,
+        generation: UUID?,
+    ) {
+        if (isBound(session, epoch, generation)) return
+        access = session to epoch
+        this.generation = generation
+        clear()
+    }
+
+    fun isBound(
+        session: SessionAccess,
+        epoch: PurchaseAccessEpoch,
+        generation: UUID?,
+    ): Boolean = access?.first === session && access?.second === epoch && this.generation == generation
+
+    fun navigate(
+        target: PaymentPage?,
+        discardUnchecked: Boolean = false,
+    ) {
+        if ((unknown || conflicting) && !discardUnchecked) return
+        clearForm()
+        page = target
+        if (discardUnchecked) refresh()
+    }
+
+    var submittedSchedule by mutableStateOf<ScheduleDraft?>(null)
+        private set
 
     fun load(window: PaymentWindow) {
-        if (refreshing?.isActive == true && load?.window == window) return
+        val sameWindow = load?.window == window
+        if (sameWindow && refreshing?.isActive == true) return
         refreshing?.cancel()
-        load = if (load?.window == window) load?.copy(loading = true) else PaymentLoad(window, loading = true)
+        if (!sameWindow) {
+            observing?.cancel()
+            load = PaymentLoad(window)
+            observing =
+                viewModelScope.launch {
+                    payments.observe(window).collect { cached -> load = load?.copy(snapshot = cached) }
+                }
+        }
+        val checkConflict = conflicting
+        load = load?.copy(loading = true)
         refreshing =
             viewModelScope.launch {
-                val cached = payments.read(window)
-                if (cached != null) load = load?.copy(snapshot = cached)
                 val remote = payments.refresh(window)
                 val online = remote is PurchaseResult.Success
                 val missing = remote is PurchaseResult.Rejected && remote.routeMissing
-                val snapshot = if (online) remote.value else payments.read(window)
-                load = PaymentLoad(window, snapshot, online, unsupported = missing)
-                if (conflicting) conflictChecked = online
+                load = load?.copy(loading = false, online = online, unsupported = missing)
+                if (checkConflict && conflicting) conflictChecked = online
             }
     }
 
     fun loadOptions() {
-        options = null
-        viewModelScope.launch { purchases.form { if (it is PurchaseResult.Success) options = it.value } }
+        loadingOptions?.cancel()
+        loadingOptions = viewModelScope.launch { purchases.form { if (it is PurchaseResult.Success) options = it.value } }
     }
 
-    fun clear() {
+    private fun clear() {
         refreshing?.cancel()
+        observing?.cancel()
         writing?.cancel()
+        loadingOptions?.cancel()
+        page = null
         load = null
         options = null
         busy = false
         clearForm()
     }
 
-    fun clearForm() {
+    private fun clearForm() {
         pending = null
+        submittedSchedule = null
         message = null
         advanceOn = null
         conflicting = false
@@ -134,7 +183,12 @@ internal class PaymentViewModel(
         generation: UUID,
         draft: ScheduleDraft,
         saved: () -> Unit,
-    ) = submit(generation, Operation.Create(draft), saved)
+    ) {
+        if (!busy && !conflicting && !unknown) {
+            submittedSchedule = draft
+            submit(generation, Operation.Create(draft), saved)
+        }
+    }
 
     fun change(
         generation: UUID,
@@ -153,10 +207,11 @@ internal class PaymentViewModel(
         operation: Operation,
         saved: () -> Unit,
     ) {
-        if (busy || conflicting || (unknown && pending?.operation != operation)) return
+        if (busy || conflicting || this.generation != generation || (unknown && pending?.operation != operation)) return
         busy = true
         message = null
         advanceOn = null
+        val submittedAccess = access
         writing =
             viewModelScope.launch {
                 try {
@@ -201,7 +256,7 @@ internal class PaymentViewModel(
                         }
                     }
                 } finally {
-                    busy = false
+                    if (access === submittedAccess) busy = false
                 }
             }
     }
@@ -234,7 +289,7 @@ internal class PaymentViewModel(
 
                         ErrorCode.PURCHASE_RESULT_UNAVAILABLE -> {
                             conflicting = true
-                            R.string.purchase_unknown
+                            R.string.payment_result_unavailable
                         }
 
                         ErrorCode.PURCHASE_DATE_OUT_OF_RANGE -> {

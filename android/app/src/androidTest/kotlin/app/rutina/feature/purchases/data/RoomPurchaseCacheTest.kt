@@ -637,7 +637,6 @@ class RoomPurchaseCacheTest {
         runBlocking(Dispatchers.IO) {
             database.close()
             context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { legacy ->
-                removePaymentSchema(legacy)
                 legacy.execSQL(
                     "CREATE TABLE cached_purchases (account_id INTEGER NOT NULL, home_id INTEGER NOT NULL, purchase_id INTEGER NOT NULL, " +
                         "name TEXT NOT NULL, amount_kopecks INTEGER NOT NULL, purchased_on_epoch_day INTEGER NOT NULL, comment TEXT, " +

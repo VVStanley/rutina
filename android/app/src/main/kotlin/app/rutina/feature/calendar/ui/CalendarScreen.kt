@@ -37,6 +37,7 @@ import app.rutina.feature.notes.data.Note
 import app.rutina.feature.notes.data.NoteList
 import app.rutina.feature.notes.ui.noteDate
 import app.rutina.feature.payments.data.Payment
+import app.rutina.feature.payments.data.occurrence
 import app.rutina.feature.payments.ui.PaymentLoad
 import app.rutina.feature.purchases.data.Purchase
 import app.rutina.feature.tasks.data.TaskRecord
@@ -113,22 +114,30 @@ internal fun CalendarScreen(
     val paymentPlan = paymentLoad?.takeIf { !it.window.yearly && it.window.month == month }
     val snapshot = paymentPlan?.snapshot?.takeIf { it.plan.generation == generation }
     val payments = snapshot?.plan?.payments.orEmpty()
-    val paymentIds = payments.mapNotNull(Payment::purchaseId).toSet()
-    val byDate =
-        buildList {
-            tasks?.tasks?.forEach { task -> task.fields.plannedOn?.let { add(DayEntry.Task(task, it)) } }
-            purchases?.purchases?.forEach { purchase ->
-                if (purchase.id in paymentIds || (snapshot?.complete == true && purchase.scheduleId != null)) return@forEach
-                (purchase.purchasedOn ?: purchase.dueOn)?.let { add(DayEntry.Shopping(purchase, it)) }
-            }
-            payments.forEach { add(DayEntry.Scheduled(it)) }
-            memo?.entries?.forEach { note -> note.date?.let { add(DayEntry.Memo(note, it)) } }
-        }.filter { YearMonth.from(it.date) == month }.groupBy(DayEntry::date)
-    val loading = active == null || active.loading || notesLoading
     val purchasePosition = purchases?.position
     val purchasePeriod = purchasePosition?.periods?.find { it.month == month }
     val future = zone != null && month > YearMonth.from(today)
     val purchaseCovered = purchasePosition?.plansRefreshedAt != null && (future || purchasePeriod != null)
+    val purchaseRevision = purchasePosition?.revision ?: -1
+    val materialized = purchases?.purchases.orEmpty()
+    val materializedOccurrences = materialized.mapNotNull(Purchase::scheduleOccurrence).toSet()
+    val byDate =
+        buildList {
+            tasks?.tasks?.forEach { task -> task.fields.plannedOn?.let { add(DayEntry.Task(task, it)) } }
+            materialized.forEach { purchase ->
+                val planRevision = snapshot?.paymentRevisions?.get(purchase.scheduleOccurrence) ?: snapshot?.coverageRevision
+                if (purchase.scheduleId != null && planRevision != null && planRevision >= purchaseRevision) return@forEach
+                (purchase.purchasedOn ?: purchase.dueOn)?.let { add(DayEntry.Shopping(purchase, it)) }
+            }
+            payments.forEach { payment ->
+                val purchasesNewer = purchaseRevision > (snapshot?.paymentRevisions?.get(payment.occurrence) ?: -1)
+                val newerPurchase = payment.occurrence in materializedOccurrences
+                val movedPurchase = purchaseCovered && payment.purchaseId != null && YearMonth.from(payment.displayDate) == month
+                if (!purchasesNewer || (!newerPurchase && !movedPurchase)) add(DayEntry.Scheduled(payment))
+            }
+            memo?.entries?.forEach { note -> note.date?.let { add(DayEntry.Memo(note, it)) } }
+        }.filter { YearMonth.from(it.date) == month }.groupBy(DayEntry::date)
+    val loading = active == null || active.loading || notesLoading
     val complete = tasks?.complete == true && purchaseCovered && memo != null
     val completePayments = snapshot?.complete == true || paymentPlan?.unsupported == true
     val updated =
@@ -304,3 +313,6 @@ private fun Instant.label(zone: ZoneId): String {
             .format(this)
     return stringResource(R.string.purchase_updated, formatted)
 }
+
+private val Purchase.scheduleOccurrence: Pair<Long, YearMonth>?
+    get() = scheduleId?.let { id -> dueOn?.let { id to YearMonth.from(it) } }

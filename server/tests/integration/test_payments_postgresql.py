@@ -113,6 +113,11 @@ def test_schedule_plan_and_payment_share_one_purchase(database: Settings) -> Non
             "2027-03-31",
         ]
         assert all(item["purchase_id"] is None for item in planned["payments"])
+        partial_month = {"first": "2027-01", "last": "2027-01-15"}
+        assert (
+            client.post("/payments/plan", headers=second, json=partial_month).json()["payments"]
+            == []
+        )
         repeated = client.post(
             "/payments/plan",
             headers=second,
@@ -194,6 +199,80 @@ def test_schedule_plan_and_payment_share_one_purchase(database: Settings) -> Non
         balance = client.post("/purchases/sync", headers=admin, json={"income_cursors": []}).json()
         assert balance["finances"]["current_kopecks"] == "50000"
 
+        assert (
+            client.post("/payments/plan", headers=second, json=partial_month).json()["payments"]
+            == []
+        )
+        repay = command | {"version": restored["version"], "submission_id": issue(admin)}
+        paid_again = client.post("/payments/transition", headers=admin, json=repay).json()[
+            "payment"
+        ]
+        edited = client.post(
+            f"/purchases/{purchase_id}/edit",
+            headers=admin,
+            json={
+                "submission_id": issue(admin),
+                "expected_generation": generation,
+                "expected_version": paid_again["version"],
+                "name": "Связь, уточнённая сумма",
+                "amount_kopecks": 12000,
+                "purchased_on": "2027-01-01",
+                "category_id": category,
+                "recipient_id": recipient,
+            },
+        )
+        assert edited.status_code == 200, edited.json()
+        updated = client.post("/payments/plan", headers=second, json=partial_month).json()[
+            "payments"
+        ]
+        assert [(item["purchase_id"], item["amount_kopecks"]) for item in updated] == [
+            (purchase_id, 12000)
+        ]
+        refund = client.post(
+            f"/finance/purchases/{purchase_id}/refunds",
+            headers=second,
+            json={
+                "submission_id": issue(second),
+                "generation": generation,
+                "version": updated[0]["version"],
+                "amount_kopecks": 2000,
+                "received_on": "2027-01-01",
+            },
+        )
+        assert refund.status_code == 201, refund.json()
+        refunded = client.post("/payments/plan", headers=second, json=partial_month).json()[
+            "payments"
+        ][0]
+        assert refunded["refund_id"] == refund.json()["id"]
+        assert refunded["purchased_on"] == "2027-01-01"
+        blocked = client.post(
+            "/payments/transition",
+            headers=admin,
+            json=undo | {"version": refunded["version"], "submission_id": issue(admin)},
+        )
+        assert blocked.json()["code"] == "purchase_version_conflict"
+        report = client.post(
+            "/purchases/sync",
+            headers=second,
+            json={
+                "income_cursors": [],
+                "refund_cursors": [],
+                "requested_range": {"first": "2027-01", "last": "2027-01"},
+            },
+        ).json()
+        january = next(month for month in report["months"] if month["month"] == "2027-01")
+        assert [(item["id"], item["amount_kopecks"]) for item in january["purchases"]] == [
+            (purchase_id, 12000)
+        ]
+        january_refunds = next(
+            month for month in report["finances"]["refund_months"] if month["month"] == "2027-01"
+        )
+        assert [
+            (item["purchase_id"], item["purchase_kopecks"], item["amount_kopecks"])
+            for item in january_refunds["refunds"]
+        ] == [(purchase_id, 12000, 2000)]
+        assert report["finances"]["current_kopecks"] == "40000"
+
         annual_input = create | {
             "name": "Страховка",
             "cadence": "yearly",
@@ -213,6 +292,12 @@ def test_schedule_plan_and_payment_share_one_purchase(database: Settings) -> Non
             "2029-02-28",
             0,
         )
+        assert (
+            client.post(
+                "/payments/plan", headers=second, json={"first": "2029-02", "last": "2029-02-15"}
+            ).json()["payments"]
+            == []
+        )
         zero = command | {
             "submission_id": issue(admin),
             "schedule_id": annual,
@@ -229,9 +314,21 @@ def test_schedule_plan_and_payment_share_one_purchase(database: Settings) -> Non
             ]
             == "2027-01-01"
         )
+        cross_year = client.post("/payments/plan", headers=second, json=partial_month).json()[
+            "payments"
+        ]
+        assert any(
+            item["schedule_id"] == annual and item["due_on"] == "2029-02-28" for item in cross_year
+        )
+        assert (
+            client.post(
+                "/payments/plan", headers=second, json={"first": "2029-02", "last": "2029-02-15"}
+            ).json()["payments"]
+            == []
+        )
         assert (
             client.post("/purchases/sync", headers=admin, json={"income_cursors": []}).json()[
                 "finances"
             ]["current_kopecks"]
-            == "50000"
+            == "40000"
         )

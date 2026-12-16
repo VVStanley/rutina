@@ -43,7 +43,6 @@ import app.rutina.feature.payments.data.PaymentCadence
 import app.rutina.feature.payments.data.PaymentSchedule
 import app.rutina.feature.payments.data.PaymentWindow
 import app.rutina.feature.payments.data.ScheduleDraft
-import app.rutina.feature.purchases.data.PurchaseOption
 import app.rutina.feature.purchases.ui.parseKopecks
 import java.math.BigDecimal
 import java.math.BigInteger
@@ -102,10 +101,31 @@ internal fun PaymentScreen(
     val snapshot = load?.snapshot?.takeIf { it.plan.generation == generation }
     val data = snapshot?.plan
     val online = load?.online == true && generation != null && data != null
-    val back = { if (!viewModel.busy) navigate(page.back()) }
+    var leavingUnchecked by remember { mutableStateOf(false) }
+    val back = {
+        if (!viewModel.busy) {
+            if (viewModel.unknown || viewModel.conflicting) leavingUnchecked = true else navigate(page.back())
+        }
+    }
     val onSaved = { saved(if (page is PaymentPage.Create) PaymentPage.Schedules else page.back()) }
     LaunchedEffect(window, generation) { viewModel.load(window) }
     BackHandler(onBack = back)
+    if (leavingUnchecked) {
+        AlertDialog(
+            onDismissRequest = { leavingUnchecked = false },
+            title = { Text(stringResource(R.string.payment_leave_form)) },
+            text = { Text(stringResource(viewModel.message ?: R.string.purchase_unknown)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    leavingUnchecked = false
+                    viewModel.navigate(page.back(), discardUnchecked = true)
+                }) { Text(stringResource(R.string.payment_leave_form)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { leavingUnchecked = false }) { Text(stringResource(R.string.purchase_cancel)) }
+            },
+        )
+    }
 
     Column(
         Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
@@ -186,7 +206,7 @@ internal fun PaymentScreen(
 
             PaymentPage.Create -> {
                 LaunchedEffect(Unit) { viewModel.loadOptions() }
-                ScheduleForm(selected, generation, online, viewModel, onSaved)
+                ScheduleForm(selected, generation, online, data?.schedules.orEmpty(), viewModel, onSaved)
             }
         }
     }
@@ -337,14 +357,17 @@ private fun PaymentDetail(
         }
         val id = item.purchaseId
         if (id != null && generation != null) {
-            TextButton(onClick = { openPurchase(id, generation) }, enabled = !viewModel.busy && !viewModel.unknown) {
+            TextButton(
+                onClick = { openPurchase(id, generation) },
+                enabled = !viewModel.busy && !viewModel.unknown && !viewModel.conflicting,
+            ) {
                 Text(stringResource(R.string.payment_open_purchase))
             }
         }
     }
     TextButton(
         onClick = openSchedule,
-        enabled = !viewModel.busy && !viewModel.unknown,
+        enabled = !viewModel.busy && !viewModel.unknown && !viewModel.conflicting,
     ) { Text(stringResource(R.string.payment_open_schedule)) }
 
     val advance = viewModel.advanceOn
@@ -385,20 +408,35 @@ private fun ScheduleForm(
     selected: LocalDate,
     generation: UUID?,
     online: Boolean,
+    schedules: List<PaymentSchedule>,
     viewModel: PaymentViewModel,
     saved: () -> Unit,
 ) {
-    var name by remember { mutableStateOf("") }
-    var amount by remember { mutableStateOf("") }
-    var first by remember { mutableStateOf(selected) }
-    var end by remember { mutableStateOf<LocalDate?>(null) }
-    var cadence by remember { mutableStateOf(PaymentCadence.MONTHLY) }
-    var category by remember { mutableStateOf<PurchaseOption?>(null) }
-    var recipient by remember { mutableStateOf<PurchaseOption?>(null) }
+    val submitted = viewModel.submittedSchedule
+    var name by remember { mutableStateOf(submitted?.name.orEmpty()) }
+    var amount by remember { mutableStateOf(submitted?.amount?.let { BigDecimal.valueOf(it, 2).toPlainString() }.orEmpty()) }
+    var first by remember { mutableStateOf(submitted?.first ?: selected) }
+    var end by remember { mutableStateOf(submitted?.ends) }
+    var cadence by remember { mutableStateOf(submitted?.cadence ?: PaymentCadence.MONTHLY) }
+    var categoryId by remember { mutableStateOf(submitted?.categoryId) }
+    var recipientId by remember { mutableStateOf(submitted?.recipientId) }
     val options = viewModel.options
+    val category = options?.categories?.find { it.id == categoryId }
+    val recipient = options?.recipients?.find { it.id == recipientId }
     val editable = !viewModel.busy && !viewModel.unknown
     val cents = parseKopecks(amount)
     Text(stringResource(R.string.payment_create), style = MaterialTheme.typography.titleLarge)
+    if (viewModel.conflicting) {
+        TextButton(onClick = viewModel::refresh) { Text(stringResource(R.string.payment_refresh_schedules)) }
+        if (viewModel.conflictChecked) {
+            if (schedules.isEmpty()) Text(stringResource(R.string.payment_schedules_empty))
+            schedules.forEach { Text("${it.name} · ${it.firstOn.noteDate()}") }
+        }
+        TextButton(
+            onClick = viewModel::useCurrent,
+            enabled = online && viewModel.conflictChecked && viewModel.load?.loading == false,
+        ) { Text(stringResource(R.string.payment_start_new_schedule)) }
+    }
     OutlinedTextField(name, { name = it }, label = { Text(stringResource(R.string.purchase_name)) }, singleLine = true, enabled = editable)
     Choice(
         R.string.payment_cadence,
@@ -418,25 +456,27 @@ private fun ScheduleForm(
             category?.name ?: stringResource(R.string.purchase_choose_category),
             options.categories.map { it to it.name },
             editable,
-        ) { category = it }
+        ) { categoryId = it.id }
         val family = stringResource(R.string.purchase_family)
         Choice(
             R.string.purchase_recipient,
             recipient?.name ?: family,
             listOf(null to family) + options.recipients.map { it to it.name },
             editable,
-        ) { recipient = it }
+        ) { recipientId = it?.id }
     }
     val ends = end
     if (ends != null && ends < first) Text(stringResource(R.string.payment_date_invalid))
-    val categoryId = category?.id
+    val validCategoryId = category?.id
+    val validRecipient = recipientId == null || recipient != null
     Button(
         enabled =
             editable && online && generation != null && !viewModel.conflicting && options != null &&
-                name.isNotBlank() && categoryId != null && (amount.isBlank() || cents != null) && (ends == null || ends >= first),
+                name.isNotBlank() && validCategoryId != null && validRecipient && (amount.isBlank() || cents != null) &&
+                (ends == null || ends >= first),
         onClick = {
-            if (generation != null && categoryId != null) {
-                viewModel.create(generation, ScheduleDraft(name.trim(), cadence, first, ends, cents, categoryId, recipient?.id), saved)
+            if (generation != null && validCategoryId != null) {
+                viewModel.create(generation, ScheduleDraft(name.trim(), cadence, first, ends, cents, validCategoryId, recipient?.id), saved)
             }
         },
     ) { Text(stringResource(R.string.purchase_save)) }
